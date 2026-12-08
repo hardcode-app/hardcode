@@ -2,4 +2,4 @@
 # macOS, Windows and Python 3.9. PyYAML is the optional YAML library
 # (pyproject.toml's "yaml" extra); the build image and the release's builds
 # have it from images/build/uv.lock.
-pyyaml==6.0.3
+pyyaml==6.0.4
