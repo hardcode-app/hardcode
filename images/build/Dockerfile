@@ -107,9 +107,11 @@ RUN set -eu; \
 # checking them each time it makes an AppImage, one from a moving tag:
 # AppRun and linuxdeploy at the release tags this Tauri CLI names, and
 # linuxdeploy's AppImage plugin at a numbered release rather than its
-# "continuous" one. In /opt/tauri-tools under the names the CLI looks for;
-# app/build.sh gives them to it, and fails a bundle for which it fetched
-# anything itself. GitHub's digests where it publishes them; the plugin's
+# "continuous" one. In /opt/tauri-tools at the paths this CLI looks for
+# them (AppRun-<arch>; linuxdeploy-<commit>-<arch>/ and
+# linuxdeploy-plugin-appimage-<arch>/, folders of their own since Tauri
+# CLI 2.13); app/build.sh gives them to it, and fails a bundle for which
+# it fetched anything itself. GitHub's digests where it publishes them; the plugin's
 # release predates those, so its are the files' own, taken when it was
 # pinned. They move with the Tauri CLI, by hand: pins.py ages dates them.
 #
@@ -137,18 +139,22 @@ RUN set -eu; \
     esac; \
     tauri="https://github.com/tauri-apps/binary-releases/releases/download"; \
     plugin="https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download"; \
+    apprun="AppRun-${arch}"; \
+    linuxdeploy="${LINUXDEPLOY_TAG}-${arch}/${LINUXDEPLOY_TAG}-${arch}.AppImage"; \
+    appimage_plugin="linuxdeploy-plugin-appimage-${arch}/linuxdeploy-plugin-appimage.AppImage"; \
     mkdir -p /opt/tauri-tools; \
     cd /opt/tauri-tools; \
-    curl -fsSLo "AppRun-${arch}" "${tauri}/${APPRUN_TAG}/AppRun-${arch}"; \
-    curl -fsSLo "${LINUXDEPLOY_TAG}-${arch}.AppImage" "${tauri}/${LINUXDEPLOY_TAG}/linuxdeploy-${arch}.AppImage"; \
-    curl -fsSLo linuxdeploy-plugin-appimage.AppImage "${plugin}/${LINUXDEPLOY_PLUGIN_APPIMAGE_TAG}/linuxdeploy-plugin-appimage-${arch}.AppImage"; \
+    mkdir "${LINUXDEPLOY_TAG}-${arch}" "linuxdeploy-plugin-appimage-${arch}"; \
+    curl -fsSLo "$apprun" "${tauri}/${APPRUN_TAG}/AppRun-${arch}"; \
+    curl -fsSLo "$linuxdeploy" "${tauri}/${LINUXDEPLOY_TAG}/linuxdeploy-${arch}.AppImage"; \
+    curl -fsSLo "$appimage_plugin" "${plugin}/${LINUXDEPLOY_PLUGIN_APPIMAGE_TAG}/linuxdeploy-plugin-appimage-${arch}.AppImage"; \
     printf '%s  %s\n' \
-      "$apprun_sha" "AppRun-${arch}" \
-      "$linuxdeploy_sha" "${LINUXDEPLOY_TAG}-${arch}.AppImage" \
-      "$plugin_sha" linuxdeploy-plugin-appimage.AppImage \
+      "$apprun_sha" "$apprun" \
+      "$linuxdeploy_sha" "$linuxdeploy" \
+      "$plugin_sha" "$appimage_plugin" \
       | sha256sum -c -; \
-    chmod 0755 ./*; \
-    bash /tmp/appimage-runtime.sh ./linuxdeploy-plugin-appimage.AppImage "runtime-${arch}"; \
+    chmod 0755 "$apprun" "$linuxdeploy" "$appimage_plugin"; \
+    bash /tmp/appimage-runtime.sh "./$appimage_plugin" "runtime-${arch}"; \
     rm /tmp/appimage-runtime.sh
 
 # uv, from PyPI as uv/requirements.txt pins it, every file checked against its

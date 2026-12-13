@@ -308,9 +308,22 @@ def check_appimage_runtime(suite: Suite) -> None:
         'runtime="$tools/runtime-$(uname -m)"' in script and 'LDAI_RUNTIME_FILE="$runtime"' in script,
     )
 
+    # The pinned tools at the paths the Tauri CLI looks for them (each tool
+    # in a folder of its own since 2.13), and the runtime beside them.
     tools = Path("/opt/tauri-tools")
-    runtime = tools / f"runtime-{platform.machine()}"
-    plugin = tools / "linuxdeploy-plugin-appimage.AppImage"
+    machine = platform.machine()
+    dockerfile = (ROOT / "images" / "build" / "Dockerfile").read_text(encoding="utf-8")
+    linuxdeploy_tag = re.search(r"^ARG LINUXDEPLOY_TAG=(\S+)$", dockerfile, re.MULTILINE).group(1)
+    linuxdeploy = tools / f"{linuxdeploy_tag}-{machine}" / f"{linuxdeploy_tag}-{machine}.AppImage"
+    plugin = tools / f"linuxdeploy-plugin-appimage-{machine}" / "linuxdeploy-plugin-appimage.AppImage"
+    pinned = [tools / f"AppRun-{machine}", linuxdeploy, plugin]
+    suite.check(
+        "the build image has the AppImage's tools where the Tauri CLI looks for them",
+        all(path.is_file() and os.access(path, os.X_OK) for path in pinned),
+        "\n".join(f"{path}: {path.is_file()}" for path in pinned),
+    )
+
+    runtime = tools / f"runtime-{machine}"
     suite.require("the build image has the runtime, beside the pinned plugin", runtime.is_file(), str(runtime))
 
     # Nowhere to download from: a proxy on a port nothing listens on.

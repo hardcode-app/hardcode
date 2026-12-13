@@ -35,11 +35,13 @@ The steps of a release that aren't a build: the release workflow
         pull each image the build published at TAG, and its chart at VERSION,
         without a token, as a cluster or helm install does: GHCR makes a
         package private as it is first pushed, and nobody can pull it then
-    release/release.py helm-index --repository OWNER/REPO OUT
+    release/release.py helm-index --repository OWNER/REPO [--chart FILE --site URL] OUT
         OUT/index.yaml, the Helm repository's index (GitHub Pages serves it,
         for helm repo add): the chart of every published release, and of
         the development build, each where its release keeps it, indexed by
-        helm repo index; GITHUB_TOKEN, when set, goes to GitHub's API alone
+        helm repo index; with --chart, this run's chart too, which no
+        release carries yet, copied into OUT and indexed at the site's URL;
+        GITHUB_TOKEN, when set, goes to GitHub's API alone
 
 Standard library only: it runs in the build image and on the macOS and
 Windows runners alike.
@@ -704,20 +706,46 @@ def helm_index(
     fetch: Fetch = _fetch,
     token: str = "",
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    chart: Optional[Path] = None,
+    site: str = "",
 ) -> list[str]:
     """
     Write *out*/index.yaml, the Helm repository's index: every published
     release's chart (``published_charts``), each downloaded and indexed by
     ``helm repo index`` at its own release's download address, so that Helm
     reads each chart's own Chart.yaml and records its sha256 as it is. The
-    versions indexed.
+    versions indexed, newest first.
+
+    *chart*, when given, is this run's own package, which no release
+    carries yet: it is copied into *out*, beside the index, and indexed at
+    *site*, the address *out* is served from, so that it can be installed
+    before the rest of its release is built. A release that already
+    carries a chart of its name keeps it: that one is indexed, once. A
+    development build's chart of this run's replaces the other development
+    builds', which its release retires as it is published.
 
     A development build's chart (X.Y.Z-dev.N) is in it while its build is
     published; Helm installs it only when asked (``--devel``, or its
     version). Downloads carry no token: the releases are public.
     """
     charts = published_charts(repository, fetch, token)
-    if not charts:
+
+    # This run's chart, unless a release already carries it.
+    own: Optional[Path] = None
+    if chart is not None:
+        if not CHART_ASSET.match(chart.name):
+            raise ReleaseError(f"{chart.name} isn't a chart's package (hardcode-X.Y.Z.tgz)")
+        if not site:
+            raise ReleaseError("a chart of this run's needs the site it is served from (--site)")
+        if chart.name not in {name for name, _ in charts}:
+            own = chart
+
+    # A development build's chart replaces the other development builds':
+    # its release retires theirs as it is published (the dev-release job).
+    if own is not None and "-dev." in own.name:
+        charts = [(name, url) for name, url in charts if "-dev." not in name]
+
+    if not charts and own is None:
         raise ReleaseError(f"no published release of {repository} carries a chart")
 
     versions = []
@@ -746,8 +774,28 @@ def helm_index(
             index = folder / "index.yaml"
             versions.append(CHART_ASSET.match(name).group(1))
 
+        # This run's chart last, at the site's address, served beside the
+        # index; the newest, so first among the versions.
+        if own is not None:
+            folder = Path(temporary) / "site"
+            folder.mkdir()
+            shutil.copyfile(own, folder / own.name)
+
+            command = ["helm", "repo", "index", str(folder), "--url", site.rstrip("/")]
+            if index is not None:
+                command += ["--merge", str(index)]
+            try:
+                runner(command, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as error:
+                raise ReleaseError(f"helm couldn't index {own.name}: {(error.stderr or '').strip()}") from error
+
+            index = folder / "index.yaml"
+            versions.insert(0, CHART_ASSET.match(own.name).group(1))
+
         out.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(index, out / "index.yaml")
+        if own is not None:
+            shutil.copyfile(own, out / own.name)
 
     return versions
 
@@ -803,6 +851,8 @@ def main(argv: list[str]) -> int:
 
     command = commands.add_parser("helm-index", help="OUT/index.yaml, the Helm repository's index")
     command.add_argument("--repository", required=True)
+    command.add_argument("--chart", type=Path, help="this run's chart, which no release carries yet")
+    command.add_argument("--site", default="", help="the address OUT is served from, for --chart")
     command.add_argument("out", type=Path)
 
     command = commands.add_parser("public", help="pull the build's images and chart without a token")
@@ -856,7 +906,13 @@ def main(argv: list[str]) -> int:
 
         elif arguments.command == "helm-index":
             token = os.environ.get("GITHUB_TOKEN", "")
-            versions = helm_index(arguments.repository, arguments.out, token=token)
+            versions = helm_index(
+                arguments.repository,
+                arguments.out,
+                token=token,
+                chart=arguments.chart,
+                site=arguments.site,
+            )
             print(f"index.yaml: {', '.join(versions)}")
 
         elif arguments.command == "public":

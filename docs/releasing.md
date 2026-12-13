@@ -59,13 +59,18 @@ the repository's visibility, so a new image stops the build here until it
 is made public ([the repository's settings](development.md#repository-settings)).
 
 **The Helm repository** (`helm repo add hardcode https://<owner>.github.io/hardcode`)
-is one file on GitHub Pages, `index.yaml`, which the *Helm repository* job
-makes again after each release or development build is published
-(`release/release.py helm-index`): it downloads the chart of every
-published release, and of the development build, and has `helm repo
-index` list each at its own release's download address, with its sha256.
-The charts stay on the Releases page, where they are attested; a retired
-development build leaves the index with the next one.
+is `index.yaml` on GitHub Pages, which the *Helm repository* job makes
+again as soon as a run's chart and the images it names can be pulled
+without a token (the *Public, as published* job), without waiting for
+the desktop app's builds (`release/release.py helm-index`). It downloads
+the chart of every published release, and of the development build, and
+has `helm repo index` list each at its own release's download address,
+with its sha256. The run's own chart, which no release carries yet, is
+served from Pages beside the index until the next run lists it at its
+release instead; a development build's replaces the other development
+builds', as its release retires theirs. If the rest of the run fails,
+its chart stays in the index until the next run, without a release of
+its own.
 
 The release's description is [`release/notes.md`](../release/notes.md)
 (how to install each of these), followed by GitHub's generated notes: the

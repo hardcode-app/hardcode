@@ -1066,6 +1066,78 @@ def check_helm_index(suite: Suite) -> None:
             str(read),
         )
 
+        # This run's chart, which no release carries yet: indexed first, at
+        # the site's address, and served beside the index; a development
+        # build's in place of the other development builds'.
+        site = "https://example-owner.github.io/hardcode"
+        built = scratch / "built"
+        built.mkdir()
+        charts["1.2.5-dev.8"] = package_chart(built, "1.2.5-dev.8")
+        charts["1.2.6"] = package_chart(built, "1.2.6")
+
+        early = scratch / "pages-early"
+        indexed = release.helm_index(REPOSITORY, early, fetch, chart=built / "hardcode-1.2.5-dev.8.tgz", site=site)
+        index = yaml.safe_load((early / "index.yaml").read_text(encoding="utf-8"))
+        entries = {entry["version"]: entry for entry in index["entries"]["hardcode"]}
+        suite.check(
+            "this run's chart, which no release carries yet, is indexed first, at the site's address, beside the index",
+            indexed == ["1.2.5-dev.8", "1.2.3"]
+            and entries["1.2.5-dev.8"]["urls"] == [f"{site}/hardcode-1.2.5-dev.8.tgz"]
+            and entries["1.2.5-dev.8"]["digest"] == hashlib.sha256(charts["1.2.5-dev.8"]).hexdigest()
+            and (early / "hardcode-1.2.5-dev.8.tgz").read_bytes() == charts["1.2.5-dev.8"],
+            f"indexed {indexed}; {json.dumps(entries.get('1.2.5-dev.8'), default=str)[:300]}",
+        )
+        suite.check(
+            "...a development build's in place of the other development build's, which its release retires",
+            sorted(entries) == ["1.2.3", "1.2.5-dev.8"]
+            and entries["1.2.3"]["urls"] == [f"{download}/v1.2.3/hardcode-1.2.3.tgz"],
+            str(sorted(entries)),
+        )
+        read = helm_reads(early, scratch / "helm-early")
+        suite.check("...and Helm reads it as helm repo add does", read == ["1.2.3", "1.2.5-dev.8"], str(read))
+
+        tagged = scratch / "pages-tagged"
+        indexed = release.helm_index(REPOSITORY, tagged, fetch, chart=built / "hardcode-1.2.6.tgz", site=site)
+        suite.check(
+            "a release's chart of this run's keeps the development build's beside it",
+            indexed == ["1.2.6", "1.2.4-dev.7", "1.2.3"] and (tagged / "hardcode-1.2.6.tgz").exists(),
+            str(indexed),
+        )
+
+        (built / "hardcode-1.2.3.tgz").write_bytes(charts["1.2.3"])
+        again = scratch / "pages-again"
+        indexed = release.helm_index(REPOSITORY, again, fetch, chart=built / "hardcode-1.2.3.tgz", site=site)
+        entries = {
+            entry["version"]: entry
+            for entry in yaml.safe_load((again / "index.yaml").read_text(encoding="utf-8"))["entries"]["hardcode"]
+        }
+        suite.check(
+            "a chart its release already carries is indexed once, where the release keeps it, and not copied",
+            indexed == ["1.2.4-dev.7", "1.2.3"]
+            and entries["1.2.3"]["urls"] == [f"{download}/v1.2.3/hardcode-1.2.3.tgz"]
+            and not (again / "hardcode-1.2.3.tgz").exists(),
+            f"indexed {indexed}",
+        )
+
+        def no_releases(url: str, headers: dict) -> tuple[int, dict, bytes]:
+            return 200, {}, b"[]"
+
+        first = scratch / "pages-first"
+        indexed = release.helm_index(REPOSITORY, first, no_releases, chart=built / "hardcode-1.2.6.tgz", site=site)
+        suite.check("the first chart of all, with no release yet, is indexed alone", indexed == ["1.2.6"], str(indexed))
+
+        refusals = [
+            ("a file that isn't a chart's package", built / "chart.tgz", site, "isn't a chart's package"),
+            ("a chart of this run's without the site's address", built / "hardcode-1.2.6.tgz", "", "--site"),
+        ]
+        for number, (name, chart, where, said) in enumerate(refusals):
+            nowhere = scratch / f"refused-{number}"
+            try:
+                release.helm_index(REPOSITORY, nowhere, fetch, chart=chart, site=where)
+                suite.check(f"{name}: no index", False)
+            except release.ReleaseError as error:
+                suite.check(f"{name}: no index, saying so", said in str(error) and not nowhere.exists(), str(error))
+
         # Nothing to index, or a chart that can't be downloaded: no index.
         cases = [
             ("no release carries a chart", [], "carries a chart"),
@@ -1086,19 +1158,24 @@ def check_helm_index(suite: Suite) -> None:
             except release.ReleaseError as error:
                 suite.check(f"{name}: no index, saying so", said in str(error) and not nowhere.exists(), str(error))
 
-    # The workflow: made again after each publish, deployed by GitHub's own
-    # Pages actions, from a job that can write Pages and nothing else.
+    # The workflow: made as soon as the run's chart and images can be pulled,
+    # not after the desktop app's builds, with the run's chart; deployed by
+    # GitHub's own Pages actions, from a job that can write Pages and
+    # nothing else.
     jobs = workflow("release.yml")["jobs"]
     pages = jobs["helm-repo"]
     uses = [item.get("uses", "") for item in pages["steps"]]
+    index_run = step(pages, "The index (in the build image)")["run"]
     suite.check(
-        "the index is made after a release or a development build is published, and deployed to Pages",
-        set(pages["needs"]) == {"version", "release", "dev-release"}
-        and "needs.dev-release.result == 'success'" in pages["if"]
-        and "needs.release.result == 'success'" in pages["if"]
+        "the index is made with the run's chart as soon as it can be pulled, and deployed to Pages",
+        set(pages["needs"]) == {"version", "chart", "public"}
+        and "if" not in pages
+        and any(item.get("with", {}).get("name") == "chart" for item in pages["steps"])
+        and '--chart "dist/hardcode-$CHART.tgz"' in index_run
+        and '--site "$site"' in index_run
         and pages["permissions"] == {"contents": "read", "pages": "write", "id-token": "write"}
         and pages["environment"]["name"] == "github-pages"
-        and "release/release.py helm-index" in step(pages, "The index (in the build image)")["run"]
+        and "release/release.py helm-index" in index_run
         and any(item.startswith("actions/upload-pages-artifact@") for item in uses)
         and any(item.startswith("actions/deploy-pages@") for item in uses),
         str(pages),

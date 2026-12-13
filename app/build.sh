@@ -107,17 +107,18 @@ bundle() {
   fi
 
   # The AppImage's tools: the Tauri CLI downloads them unchecked unless its
-  # tools folder (XDG_CACHE_HOME/tauri) has them. A fresh folder each time,
-  # with the build image's pinned copies (images/build/Dockerfile), copied
-  # since the CLI patches linuxdeploy in place; the AppImage runtime, taken
-  # out of the pinned plugin, is with them.
+  # tools folder (XDG_CACHE_HOME/tauri) has them, at its paths. A fresh
+  # folder each time, with the build image's pinned copies
+  # (images/build/Dockerfile), so that nothing the CLI writes there lands
+  # in the image's; the AppImage runtime, taken out of the pinned plugin,
+  # is with them.
   # TOOLS_CACHE is global, for the trap, which runs after this returns.
   local tools
   TOOLS_CACHE="$(mktemp -d)"
   trap 'rm -rf "$TOOLS_CACHE"' EXIT
   tools="$TOOLS_CACHE/tauri"
   mkdir "$tools"
-  cp /opt/tauri-tools/* "$tools/"
+  cp -R /opt/tauri-tools/. "$tools/"
 
   # The runtime the AppImage starts with, which the AppImage plugin's
   # appimagetool would otherwise download, unchecked, from a moving release:
@@ -132,23 +133,21 @@ bundle() {
   # Arguments after -- go to cargo build.
   (cd "$ROOT/app" && XDG_CACHE_HOME="$TOOLS_CACHE" LDAI_RUNTIME_FILE="$runtime" cargo tauri build "${configs[@]}" -- --locked)
 
-  # Afterwards, nothing but those, the two plugin scripts the CLI carries,
-  # and Tauri's GStreamer plugin: anything else is a tool it fetched itself
-  # (a newer CLI naming a new one), unchecked, so the bundle is refused
-  # until that tool is pinned. The GStreamer plugin, which the bundler puts
-  # in the deb and rpm, is the one download that is checked: against the
-  # SHA-256 the CLI itself pins, so the pinned CLI pins it too. The app
-  # never loads it: only with Tauri's asset protocol, which it is built without.
+  # Afterwards, nothing but those and Tauri's GStreamer plugin: anything
+  # else is a tool it fetched itself, unchecked (a newer CLI naming a new
+  # one, or looking for one at a new path), so the bundle is refused until
+  # that tool is pinned where it looks. The GStreamer plugin, which the
+  # bundler puts in the deb and rpm, is the one download that is checked:
+  # against the SHA-256 the CLI itself pins, so the pinned CLI pins it
+  # too. The app never loads it: only Tauri's asset protocol would, and
+  # the app is built without it.
   # Every file, folders' included, as a path in the tools folder.
   local fetched
   fetched="$(
     cd "$tools" \
       && find . ! -type d -printf '%P\n' \
       | grep -vxF -f <(cd /opt/tauri-tools && find . ! -type d -printf '%P\n') \
-      | grep -vxF \
-        -e linuxdeploy-plugin-gtk.sh \
-        -e linuxdeploy-plugin-gstreamer.sh \
-        -e "gstreamer-1.0/$(uname -m)/libgsttauriasset.so" \
+      | grep -vxF -e "gstreamer-1.0/$(uname -m)/libgsttauriasset.so" \
       || true
   )"
   if [ -n "$fetched" ]; then

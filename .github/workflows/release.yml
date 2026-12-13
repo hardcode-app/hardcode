@@ -775,14 +775,15 @@ jobs:
               done
 
   # The Helm repository, for helm repo add hardcode https://<owner>.github.io/hardcode:
-  # index.yaml on GitHub Pages, listing every published release's chart and the
-  # development build's (release.py helm-index), each where its release keeps
-  # it. Made again after each publish, from the releases as they are then, so a
-  # retired development build leaves it.
+  # index.yaml on GitHub Pages (release.py helm-index), made as soon as this
+  # run's chart and the images it names can be pulled (public), without
+  # waiting for the desktop app's builds. This run's chart is served from
+  # Pages beside the index, every published release's from its release; a
+  # development build's chart replaces the other development builds', as its
+  # release retires theirs.
   helm-repo:
     name: Helm repository
-    needs: [version, release, dev-release]
-    if: ${{ !cancelled() && (needs.release.result == 'success' || needs.dev-release.result == 'success') }}
+    needs: [version, chart, public]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -800,12 +801,25 @@ jobs:
       - uses: ./.github/actions/build-image
         with:
           cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chart
+          path: dist
+      # The site's address as GitHub Pages serves a project's: the owner's
+      # name in lower case.
       - name: The index (in the build image)
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
+          CHART: ${{ needs.version.outputs.chart }}
           BUILD_ENV: GITHUB_TOKEN REPOSITORY
-        run: images/build/run.sh release/release.py helm-index --repository "$REPOSITORY" pages
+        run: |
+          site="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${REPOSITORY#*/}"
+          images/build/run.sh release/release.py helm-index \
+            --repository "$REPOSITORY" \
+            --chart "dist/hardcode-$CHART.tgz" \
+            --site "$site" \
+            pages
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: pages
