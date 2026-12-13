@@ -261,6 +261,7 @@ than in these files; keep it so:
 | Secret scanning and push protection | a push carrying a known kind of secret is refused |
 | Private vulnerability reporting | people report a way out of the sandbox privately (the *Security* tab) |
 | Organisation: public packages | the organisation's *Package creation* setting allows public packages |
+| Pages | built and deployed by GitHub Actions (*Source: GitHub Actions*): the Helm repository's `index.yaml`. Its `github-pages` environment lets `main` and the `v*` tags deploy, so that a release's run can too |
 | The packages are public | the five images (`hardcode-{vscode,squid,gateway,admin,docker}`) and the chart (`charts/hardcode`), so that a cluster and `helm install` pull them without a token. GHCR makes a package private as it is first pushed, whatever the repository's visibility: a new image is made public by hand once (the organisation's Packages, the package, *Package settings*, *Change visibility*), and until it is the release workflow publishes nothing (`release.py public`) |
 
 A new CI job that should gate merges goes into the second ruleset's

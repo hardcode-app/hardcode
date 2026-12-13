@@ -45,14 +45,18 @@ spec:                                 team-a-squid              Deployment + Ser
 ## Install
 
 1. **Install the chart**, with the first admin's email and password (12
-   characters or more):
+   characters or more), from HardCode's Helm repository:
 
    ```sh
-   helm install hardcode oci://ghcr.io/hardcode-app/charts/hardcode --version <version> \
+   helm repo add hardcode https://hardcode-app.github.io/hardcode
+   helm install hardcode hardcode/hardcode --version <version> \
      --namespace hardcode --create-namespace \
      --set admin.email=you@example.com --set admin.password='a long password'
    ```
 
+   or straight from the registry, the same chart:
+   `helm install hardcode oci://ghcr.io/hardcode-app/charts/hardcode --version <version> …`.
+   `helm repo update` brings the repository's list up to date.
    `--devel` instead of `--version` installs the newest development build
    (`X.Y.Z-dev.N`, with its `sha-<commit>` images). From a checkout,
    `helm install hardcode ./helm/hardcode …` works too, with

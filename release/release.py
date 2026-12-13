@@ -35,6 +35,11 @@ The steps of a release that aren't a build: the release workflow
         pull each image the build published at TAG, and its chart at VERSION,
         without a token, as a cluster or helm install does: GHCR makes a
         package private as it is first pushed, and nobody can pull it then
+    release/release.py helm-index --repository OWNER/REPO OUT
+        OUT/index.yaml, the Helm repository's index (GitHub Pages serves it,
+        for helm repo add): the chart of every published release, and of
+        the development build, each where its release keeps it, indexed by
+        helm repo index; GITHUB_TOKEN, when set, goes to GitHub's API alone
 
 Standard library only: it runs in the build image and on the macOS and
 Windows runners alike.
@@ -47,6 +52,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -150,6 +156,13 @@ REFUSALS = {
     403: "private, or no such package",
     404: "no such tag",
 }
+
+# Where GitHub's API lists a repository's releases, a page at a time.
+RELEASES_API = "https://api.github.com/repos/{repository}/releases?per_page=100&page={page}"
+
+# The chart a release carries: hardcode-<version>.tgz, the version a
+# release's (X.Y.Z) or a development build's (X.Y.Z-dev.N).
+CHART_ASSET = re.compile(r"^hardcode-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)\.tgz$")
 
 # One HTTPS GET, given the URL and the headers: the status, the headers
 # (their names in lower case) and the body. Tests stand in for it.
@@ -653,6 +666,92 @@ def check_public(prefix: str, tag: str, chart: str, fetch: Fetch = _fetch) -> li
     return references
 
 
+def published_charts(repository: str, fetch: Fetch = _fetch, token: str = "") -> list[tuple[str, str]]:
+    """
+    The chart of each release of *repository* that is published (not a
+    draft), a development build's included: its file's name and where it is
+    downloaded from, newest release first. *token*, when given, goes to
+    GitHub's API with each request, and nowhere else.
+    """
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    charts = []
+    page = 1
+    while True:
+        status, _, body = fetch(RELEASES_API.format(repository=repository, page=page), headers)
+        if status != 200:
+            raise ReleaseError(f"GitHub's API didn't list {repository}'s releases ({status})")
+
+        releases = json.loads(body)
+        if not releases:
+            return charts
+
+        for item in releases:
+            if item.get("draft"):
+                continue
+            for asset in item.get("assets") or []:
+                if CHART_ASSET.match(asset.get("name", "")):
+                    charts.append((asset["name"], asset["browser_download_url"]))
+
+        page += 1
+
+
+def helm_index(
+    repository: str,
+    out: Path,
+    fetch: Fetch = _fetch,
+    token: str = "",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> list[str]:
+    """
+    Write *out*/index.yaml, the Helm repository's index: every published
+    release's chart (``published_charts``), each downloaded and indexed by
+    ``helm repo index`` at its own release's download address, so that Helm
+    reads each chart's own Chart.yaml and records its sha256 as it is. The
+    versions indexed.
+
+    A development build's chart (X.Y.Z-dev.N) is in it while its build is
+    published; Helm installs it only when asked (``--devel``, or its
+    version). Downloads carry no token: the releases are public.
+    """
+    charts = published_charts(repository, fetch, token)
+    if not charts:
+        raise ReleaseError(f"no published release of {repository} carries a chart")
+
+    versions = []
+    with tempfile.TemporaryDirectory(prefix="helm-index-") as temporary:
+        index: Optional[Path] = None
+
+        for number, (name, url) in enumerate(charts):
+            status, _, data = fetch(url, {})
+            if status != 200:
+                raise ReleaseError(f"{url} couldn't be downloaded ({status})")
+
+            # A folder for each release's chart, indexed at that release's
+            # download address and merged into the index so far.
+            folder = Path(temporary) / str(number)
+            folder.mkdir()
+            (folder / name).write_bytes(data)
+
+            command = ["helm", "repo", "index", str(folder), "--url", url.rsplit("/", 1)[0]]
+            if index is not None:
+                command += ["--merge", str(index)]
+            try:
+                runner(command, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as error:
+                raise ReleaseError(f"helm couldn't index {name}: {(error.stderr or '').strip()}") from error
+
+            index = folder / "index.yaml"
+            versions.append(CHART_ASSET.match(name).group(1))
+
+        out.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(index, out / "index.yaml")
+
+    return versions
+
+
 def main(argv: list[str]) -> int:
     """
     The command line; see the module's docstring.
@@ -702,6 +801,10 @@ def main(argv: list[str]) -> int:
     command = commands.add_parser("checksums", help="DIR/SHA256SUMS")
     command.add_argument("directory", type=Path)
 
+    command = commands.add_parser("helm-index", help="OUT/index.yaml, the Helm repository's index")
+    command.add_argument("--repository", required=True)
+    command.add_argument("out", type=Path)
+
     command = commands.add_parser("public", help="pull the build's images and chart without a token")
     command.add_argument("--prefix", required=True)
     command.add_argument("--tag", required=True)
@@ -750,6 +853,11 @@ def main(argv: list[str]) -> int:
 
         elif arguments.command == "checksums":
             (arguments.directory / "SHA256SUMS").write_text(checksums(arguments.directory), encoding="utf-8")
+
+        elif arguments.command == "helm-index":
+            token = os.environ.get("GITHUB_TOKEN", "")
+            versions = helm_index(arguments.repository, arguments.out, token=token)
+            print(f"index.yaml: {', '.join(versions)}")
 
         elif arguments.command == "public":
             for reference in check_public(arguments.prefix, arguments.tag, arguments.chart):

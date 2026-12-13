@@ -8,7 +8,9 @@ installers signed for real, with a throwaway key), the release's and the
 development build's descriptions, the checksums, the known vulnerabilities'
 section, whether a nightly run builds and when a development build is
 published, that nothing is published before its images and chart can be
-pulled without a token (against a stand-in for GHCR), and what builds a
+pulled without a token (against a stand-in for GHCR), the Helm repository's
+index (charts packaged and indexed by the real Helm, which reads the index
+back as helm repo add does), and what builds a
 release: the pinned BuildKit, the actions and secrets each job gets, and the
 macOS and Windows builds' toolchains. And the command as a release ships it,
 one file frozen with PyInstaller: an applier it starts in the background
@@ -18,6 +20,9 @@ outlives it.
 from __future__ import annotations
 
 import base64
+import functools
+import hashlib
+import http.server
 import importlib.util
 import json
 import os
@@ -26,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -941,6 +947,164 @@ def check_public(suite: Suite) -> None:
     )
 
 
+def package_chart(folder: Path, version: str) -> bytes:
+    """
+    The chart, packaged by Helm at *version* (its appVersion too, as the
+    release workflow packages it): the .tgz's bytes.
+    """
+    built = harness.run(
+        [
+            "helm",
+            "package",
+            ROOT / "helm" / "hardcode",
+            "--version",
+            version,
+            "--app-version",
+            version,
+            "--destination",
+            folder,
+        ]
+    )
+    if not built.ok:
+        raise RuntimeError(built.text)
+
+    return (folder / f"hardcode-{version}.tgz").read_bytes()
+
+
+def helm_reads(out: Path, scratch: Path) -> list[str]:
+    """
+    What Helm makes of the index in *out*, served over HTTP as GitHub Pages
+    serves it: the versions ``helm search repo`` lists, development builds
+    included, after ``helm repo add``, in a Helm home of its own.
+    """
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(out))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    environment = {
+        **os.environ,
+        "HELM_CONFIG_HOME": str(scratch / "config"),
+        "HELM_CACHE_HOME": str(scratch / "cache"),
+        "HELM_DATA_HOME": str(scratch / "data"),
+        "NO_PROXY": "127.0.0.1",
+        "no_proxy": "127.0.0.1",
+    }
+    try:
+        address = f"http://127.0.0.1:{server.server_address[1]}"
+        added = harness.run(["helm", "repo", "add", "hardcode-test", address], env=environment)
+        if not added.ok:
+            return [added.text]
+
+        found = harness.run(
+            ["helm", "search", "repo", "hardcode-test/hardcode", "--devel", "--versions", "-o", "json"],
+            env=environment,
+        )
+        return sorted(item["version"] for item in json.loads(found.text)) if found.ok else [found.text]
+    finally:
+        server.shutdown()
+
+
+def check_helm_index(suite: Suite) -> None:
+    with tempfile.TemporaryDirectory(prefix="hc-helm-index-") as temporary:
+        scratch = Path(temporary)
+        charts = {version: package_chart(scratch, version) for version in ("1.2.3", "1.2.4-dev.7", "1.2.2")}
+        download = "https://github.com/Example-Owner/hardcode/releases/download"
+
+        # Releases as GitHub's API lists them: the development build, a
+        # release, a draft (left out), and a release with no chart.
+        releases = [
+            {"tag_name": "dev-7", "draft": False, "prerelease": True, "assets": [
+                {"name": "hardcode-1.2.4-dev.7.tgz", "browser_download_url": f"{download}/dev-7/hardcode-1.2.4-dev.7.tgz"},
+                {"name": "SHA256SUMS", "browser_download_url": f"{download}/dev-7/SHA256SUMS"},
+            ]},
+            {"tag_name": "v1.2.3", "draft": False, "prerelease": False, "assets": [
+                {"name": "hardcode-1.2.3.tgz", "browser_download_url": f"{download}/v1.2.3/hardcode-1.2.3.tgz"},
+            ]},
+            {"tag_name": "v1.2.2", "draft": True, "prerelease": False, "assets": [
+                {"name": "hardcode-1.2.2.tgz", "browser_download_url": f"{download}/v1.2.2/hardcode-1.2.2.tgz"},
+            ]},
+            {"tag_name": "v1.0.0", "draft": False, "prerelease": False, "assets": []},
+        ]  # fmt: skip
+        requests: list[tuple[str, dict]] = []
+
+        def fetch(url: str, headers: dict) -> tuple[int, dict, bytes]:
+            requests.append((url, dict(headers)))
+            if url.startswith("https://api.github.com/repos/Example-Owner/hardcode/releases?"):
+                page = int(re.search(r"page=(\d+)$", url).group(1))
+                return 200, {}, json.dumps(releases if page == 1 else []).encode()
+            name = url.rsplit("/", 1)[1]
+            version = release.CHART_ASSET.match(name).group(1)
+            return 200, {}, charts[version]
+
+        out = scratch / "pages"
+        indexed = release.helm_index(REPOSITORY, out, fetch, token="t0ken")
+        index = yaml.safe_load((out / "index.yaml").read_text(encoding="utf-8"))
+        entries = {entry["version"]: entry for entry in index["entries"]["hardcode"]}
+
+        suite.check(
+            "the index has every published release's chart and the development build's, not a draft's",
+            indexed == ["1.2.4-dev.7", "1.2.3"] and sorted(entries) == ["1.2.3", "1.2.4-dev.7"],
+            f"indexed {indexed}, entries {sorted(entries)}",
+        )
+        suite.check(
+            "each where its own release keeps it, with its sha256 as published",
+            entries["1.2.3"]["urls"] == [f"{download}/v1.2.3/hardcode-1.2.3.tgz"]
+            and entries["1.2.4-dev.7"]["urls"] == [f"{download}/dev-7/hardcode-1.2.4-dev.7.tgz"]
+            and all(entries[version]["digest"] == hashlib.sha256(charts[version]).hexdigest() for version in entries),
+            json.dumps(entries, default=str)[:600],
+        )
+        suite.check(
+            "the token goes to GitHub's API alone",
+            all(("Authorization" in headers) == url.startswith("https://api.github.com/") for url, headers in requests)
+            and any(headers.get("Authorization") == "Bearer t0ken" for _, headers in requests),
+            "\n".join(f"{url} {sorted(headers)}" for url, headers in requests),
+        )
+        read = helm_reads(out, scratch / "helm")
+        suite.check(
+            "Helm reads it as helm repo add does, the development build with --devel",
+            read == ["1.2.3", "1.2.4-dev.7"],
+            str(read),
+        )
+
+        # Nothing to index, or a chart that can't be downloaded: no index.
+        cases = [
+            ("no release carries a chart", [], "carries a chart"),
+            ("a chart that can't be downloaded", releases[:1], "couldn't be downloaded (404)"),
+        ]
+        for number, (name, listed, said) in enumerate(cases):
+
+            def broken(url: str, headers: dict, listed=listed) -> tuple[int, dict, bytes]:
+                if url.startswith("https://api.github.com/"):
+                    page = int(re.search(r"page=(\d+)$", url).group(1))
+                    return 200, {}, json.dumps(listed if page == 1 else []).encode()
+                return 404, {}, b""
+
+            nowhere = scratch / f"broken-{number}"
+            try:
+                release.helm_index(REPOSITORY, nowhere, broken)
+                suite.check(f"{name}: no index", False)
+            except release.ReleaseError as error:
+                suite.check(f"{name}: no index, saying so", said in str(error) and not nowhere.exists(), str(error))
+
+    # The workflow: made again after each publish, deployed by GitHub's own
+    # Pages actions, from a job that can write Pages and nothing else.
+    jobs = workflow("release.yml")["jobs"]
+    pages = jobs["helm-repo"]
+    uses = [item.get("uses", "") for item in pages["steps"]]
+    suite.check(
+        "the index is made after a release or a development build is published, and deployed to Pages",
+        set(pages["needs"]) == {"version", "release", "dev-release"}
+        and "needs.dev-release.result == 'success'" in pages["if"]
+        and "needs.release.result == 'success'" in pages["if"]
+        and pages["permissions"] == {"contents": "read", "pages": "write", "id-token": "write"}
+        and pages["environment"]["name"] == "github-pages"
+        and "release/release.py helm-index" in step(pages, "The index (in the build image)")["run"]
+        and any(item.startswith("actions/upload-pages-artifact@") for item in uses)
+        and any(item.startswith("actions/deploy-pages@") for item in uses),
+        str(pages),
+    )
+
+
 def check_build_supply(suite: Suite) -> None:
     workflows = {name: workflow(name) for name in ("ci.yml", "release.yml", "dependencies.yml")}
     actions = sorted((ROOT / ".github" / "actions").glob("*/action.yml"))
@@ -1129,6 +1293,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("published images and chart, pulled without a token")
     check_public(suite)
+
+    suite.section("the Helm repository's index")
+    check_helm_index(suite)
 
     suite.section("what builds a release")
     check_build_supply(suite)

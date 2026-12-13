@@ -773,3 +773,41 @@ jobs:
                   gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
                 fi
               done
+
+  # The Helm repository, for helm repo add hardcode https://<owner>.github.io/hardcode:
+  # index.yaml on GitHub Pages, listing every published release's chart and the
+  # development build's (release.py helm-index), each where its release keeps
+  # it. Made again after each publish, from the releases as they are then, so a
+  # retired development build leaves it.
+  helm-repo:
+    name: Helm repository
+    needs: [version, release, dev-release]
+    if: ${{ !cancelled() && (needs.release.result == 'success' || needs.dev-release.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # GitHub's Pages actions: a token proving the run, and the right to deploy.
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-image
+        with:
+          cache: false
+      - name: The index (in the build image)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BUILD_ENV: GITHUB_TOKEN REPOSITORY
+        run: images/build/run.sh release/release.py helm-index --repository "$REPOSITORY" pages
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: pages
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
