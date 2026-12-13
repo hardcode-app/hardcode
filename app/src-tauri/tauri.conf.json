@@ -24,7 +24,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["deb", "rpm", "appimage", "app", "dmg", "msi", "nsis"],
     "category": "DeveloperTool",
     "shortDescription": "Sandboxed development environments",
     "icon": [
