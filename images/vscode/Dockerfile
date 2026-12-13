@@ -274,11 +274,16 @@ RUN if [ "${INSTALL_KUBERNETES}" = "true" ]; then \
       && curl -fsSLo "/tmp/${helm_tarball}" "https://get.helm.sh/${helm_tarball}" \
       && echo "$(curl -fsSL "https://get.helm.sh/${helm_tarball}.sha256sum" | cut -d ' ' -f 1)  /tmp/${helm_tarball}" | sha256sum -c - \
       && tar -xzf "/tmp/${helm_tarball}" -C /usr/local/bin --strip-components=1 "linux-${arch}/helm" \
-      # kind, from its GitHub release: GitHub's API names the newest, and
-      # the .sha256sum asset beside the binary holds the digest, then the name.
+      # kind, from its GitHub release: the releases' "latest" page redirects
+      # to the newest one's tag, whose name ends the address (GitHub's API
+      # says the same, but refuses an address after 60 requests an hour
+      # without a token, and runners share addresses: it failed a
+      # development build). The .sha256sum asset beside the binary holds
+      # the digest, then the name.
       && kind_release="v${KIND_VERSION}" \
       && if [ "${KIND_VERSION}" = "latest" ]; then \
-           kind_release="$(curl -fsSL https://api.github.com/repos/kubernetes-sigs/kind/releases/latest | jq -r .tag_name)"; \
+           kind_release="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/kubernetes-sigs/kind/releases/latest)"; \
+           kind_release="${kind_release##*/}"; \
          fi \
       && kind_url="https://github.com/kubernetes-sigs/kind/releases/download/${kind_release}/kind-linux-${arch}" \
       && curl -fsSLo /tmp/kind "${kind_url}" \
