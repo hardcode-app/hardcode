@@ -474,18 +474,26 @@ def check_locks(suite: Suite) -> None:
     crates = next(item for item in refresh["steps"] if item.get("name") == "The crates")
     copied = next(item for item in propose["steps"] if item.get("name") == "Propose them")["run"]
     config = tomllib.loads((ROOT / "app/src-tauri/.cargo/config.toml").read_text(encoding="utf-8"))
+
+    # Cargo has min-publish-age from Rust 1.100: an older one would ignore
+    # the setting, and take crates of any age.
+    toolchain = tomllib.loads((ROOT / "app/src-tauri/rust-toolchain.toml").read_text(encoding="utf-8"))
+    channel = toolchain["toolchain"]["channel"]
+    rust = tuple(int(part) for part in channel.split("."))
+
     suite.check(
-        "the nightly refresh only reads: Cargo as rust-toolchain.toml pins it, with a week's min-publish-age, "
-        "and uv without a cache",
+        "the nightly refresh only reads: Cargo as rust-toolchain.toml pins it (1.100 or later), "
+        "with a week's min-publish-age, and uv without a cache",
         "permissions" not in refresh
+        and rust >= (1, 100)
         and config["registry"]["global-min-publish-age"] == "7 days"
-        and crates["run"] == "cargo -Zmin-publish-age update"
-        and crates["env"] == {"RUSTC_BOOTSTRAP": "1"}
+        and crates["run"] == "cargo update"
+        and "env" not in crates
         and "app/src-tauri/rust-toolchain.toml" in runs
         and "uv lock --upgrade --project images/admin" in runs
         and "uv lock --upgrade --project images/build" in runs
         and {"uses": "./.github/actions/build-image", "with": {"cache": False}} in refresh["steps"],
-        runs,
+        f"Rust {channel}\n{runs}",
     )
     suite.check(
         "...and the job that proposes it takes only the three lock files, by name, and runs no third-party action",

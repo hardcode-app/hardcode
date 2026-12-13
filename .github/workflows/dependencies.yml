@@ -114,20 +114,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Cargo as app/src-tauri/rust-toolchain.toml pins it.
+      # Cargo as app/src-tauri/rust-toolchain.toml pins it: 1.100 or later,
+      # whose min-publish-age is stable (tests/maintenance.py checks).
       - id: rust
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' app/src-tauri/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: ${{ steps.rust.outputs.channel }}
-      # min-publish-age is unstable in Rust 1.99: RUSTC_BOOTSTRAP lets this
-      # stable Cargo take -Zmin-publish-age. Both go once rust-toolchain.toml
-      # is at 1.100, where it is stable. Choosing versions runs no crate's code.
+      # The week's min-publish-age is in app/src-tauri/.cargo/config.toml.
+      # Choosing versions runs no crate's code.
       - name: The crates
         working-directory: app/src-tauri
-        env:
-          RUSTC_BOOTSTRAP: "1"
-        run: cargo -Zmin-publish-age update
+        run: cargo update
       # No cache: a lock this job writes is proposed to main.
       - uses: ./.github/actions/build-image
         with:
