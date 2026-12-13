@@ -602,6 +602,18 @@ def check_python_environments(suite: Suite) -> None:
         str(ignored),
     )
 
+    # The CLI runs on Python 3.9, which its tests outside the build image
+    # run on too, and PyYAML 6.0.4 needs 3.10.
+    pip = next(update for update in updates if update["package-ecosystem"] == "pip")
+    held = [rule for rule in pip.get("ignore") or [] if rule["dependency-name"] == "pyyaml"]
+    requirements = (ROOT / "cli" / "requirements.txt").read_text(encoding="utf-8")
+    suite.check(
+        "...but not the CLI tests' PyYAML past 6.0.3, the last that runs on Python 3.9",
+        held == [{"dependency-name": "pyyaml", "versions": [">=6.0.4"]}]
+        and re.search(r"^pyyaml==6\.0\.3$", requirements, re.MULTILINE) is not None,
+        str(held),
+    )
+
 
 # ---------------------------------------------------------------------------
 # The build image's vendor binaries

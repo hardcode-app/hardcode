@@ -42,6 +42,13 @@ updates:
     commit-message: { prefix: build, include: scope }
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+    # cli/requirements.txt is the CLI's tests' PyYAML outside the build image,
+    # Python 3.9 among them (the CLI runs on 3.9 and later), and PyYAML 6.0.4
+    # needs 3.10: 6.0.3, the last that runs on 3.9, stays. The build image's
+    # PyYAML is its uv.lock's, which moves.
+    ignore:
+      - dependency-name: pyyaml
+        versions: [">=6.0.4"]
     groups:
       python: { patterns: ["*"] }
   # The images' Python packages, as their uv.lock files lock them; the
