@@ -15,6 +15,9 @@
 # "Dependencies").
 FROM ubuntu:resolute-20261006@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+# The archive's versioned Rust keeps its rustc, cargo and rustfmt in a folder
+# of its own (installed below): first on PATH, as the build's Rust.
+ENV PATH="/usr/lib/rust-1.97/bin:$PATH"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -23,8 +26,11 @@ RUN apt-get update \
       # iproute2's ip for tests/proxy.py, which routes squid to its origins
       ca-certificates curl git file jq openssl openssh-client xvfb iproute2 \
       python3 python3-venv libpython3.14 \
-      # the app: Rust (and rustfmt) and Tauri's libraries; patchelf and squashfs for the AppImage
-      rustc cargo rustfmt build-essential pkg-config libssl-dev patchelf squashfs-tools \
+      # the app: Rust (and rustfmt) and Tauri's libraries; patchelf and squashfs for the AppImage.
+      # Rust is the archive's versioned 1.97 (resolute-updates), as Tauri's plugins
+      # need 1.94 and the archive's default rustc is 1.93; a newer one when the
+      # archive has it, by hand (its bin folder is on PATH, below).
+      rustc-1.97 cargo-1.97 rustfmt-1.97 build-essential pkg-config libssl-dev patchelf squashfs-tools \
       libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev \
       # the Docker CLI, buildx and compose, talking to the host's daemon over its socket
       docker.io docker-buildx docker-compose-v2 \

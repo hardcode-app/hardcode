@@ -29,7 +29,8 @@ and removes what a suite started.
 ## Running them here
 
 Everything runs in the **build image**, `images/build/Dockerfile`: Ubuntu
-26.04 with the archive's Python, Flask, Rust, Tauri libraries, OpenSSH and
+26.04 with the archive's Python, Flask, Rust (its versioned 1.97, as Tauri's
+plugins need more than the default 1.93), Tauri libraries, OpenSSH and
 Docker CLI, plus pinned kind, kubectl, helm, the Tauri CLI, PyInstaller and
 ruff. The machine needs Docker and nothing else; every `tests/*.py` (and
 `app/build.sh`) re-runs itself in the image through `images/build/run.sh`,
