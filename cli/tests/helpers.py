@@ -45,6 +45,7 @@ def updated_catalogue(
 TEMPLATE_COMPOSE = """\
 # ${VSCODE_BIND:-127.0.0.1}:${VSCODE_PORT:-11111}  ${DEVNET_SUBNET:-172.31.253.0/24}  ${DNS_IP:-172.31.253.53}
 # ${ENABLE_DOCKER:-true}  ${DEV_USER:-dev}
+# ${VSCODE_MEMORY:-8g} ${VSCODE_PIDS:-4096} ${DOCKER_MEMORY:-4g} ${DOCKER_PIDS:-2048}
 name: ${HARDCODE_PROJECT}
 services: {}
 """
@@ -177,7 +178,8 @@ class FakeRunner:
     (``None``: no image), ``log_output`` is what ``docker compose logs``
     prints, ``networks`` are Docker's networks, with their subnets, and
     ``runtimes`` the runtimes ``docker info`` lists (``None``: it can't say,
-    the daemon isn't running). A command containing any string in
+    the daemon isn't running, and says nothing else either), and ``memory``
+    how much memory it says Docker has. A command containing any string in
     ``fail_on`` fails.
     """
 
@@ -191,6 +193,7 @@ class FakeRunner:
         self.log_output = ""
         self.networks: dict[str, str] = {}  # Docker's networks: name -> their subnets, space-separated
         self.runtimes: Optional[dict] = dict(RUNTIMES)  # what docker info lists; None: it can't say
+        self.memory = 16 * 1024**3  # how much memory docker info says Docker has
         self.fail_on: set[str] = set()
         self.stdout_targets: list = []  # where each command's stdout went: "captured", a file, or None (inherited)
 
@@ -230,7 +233,7 @@ class FakeRunner:
         elif argv[1:2] == ["info"]:
             if self.runtimes is None:
                 return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to the Docker daemon. Is it running?\n")
-            stdout = json.dumps(self.runtimes)
+            stdout = json.dumps(self.memory if "MemTotal" in joined else self.runtimes)
         elif argv[1:4] == ["network", "ls", "-q"]:
             stdout = "".join(f"{name}\n" for name in self.networks)
         elif argv[1:3] == ["network", "inspect"]:

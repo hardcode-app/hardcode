@@ -47,16 +47,16 @@ allowlist as it is now: after you edited `allowlist.txt` by hand, or when
 the proxy refused a change (hover over it for why).
 
 Some changes restart a container: VS Code's port, a port forward, a
-mount, the Docker daemon on or off, a device, a new token. The app saves
-the change at once and tells you what restarts, and when: *gateway
-restarts in 5 seconds*. The containers restart five seconds after your
-last such change, all at once, so several changes in a row are one
-restart; meanwhile the state counts down (*gateway, vscode in 3s*), then
-says *restarting*. If a container can't start with your changes (a port
-another program on your computer uses, say), they are undone: the app
-says which, and why, and the state shows *changes undone* until your next
-change. **Apply now**, on the Allowlist page, makes every change waiting
-at once.
+mount, the Docker daemon on or off, a device, a container's limits, a new
+token. The app saves the change at once and tells you what restarts, and
+when: *gateway restarts in 5 seconds*. The containers restart five
+seconds after your last such change, all at once, so several changes in
+a row are one restart; meanwhile the state counts down (*gateway, vscode
+in 3s*), then says *restarting*. If a container can't start with your
+changes (a port another program on your computer uses, say), they are
+undone: the app says which, and why, and the state shows *changes
+undone* until your next change. **Apply now**, on the Allowlist page,
+makes every change waiting at once.
 
 The app opens on the profile you used last. Closing the app doesn't stop
 any sandbox.
@@ -99,6 +99,22 @@ understand it weakens the sandbox
 ([devices of your computer](vscode-image.md#devices-of-your-computer)).
 While one is on, the header says **weakened**. A device this computer
 doesn't have is greyed out, with the reason.
+
+**Limits**, below the containers, says how much memory, and how many
+processes, the VS Code container and the Docker daemon may use, and how
+much memory your computer has. **Change…** opens one container's limits:
+
+![A container's limits](images/app-limits.png)
+
+Type its **Memory** (`16g` for 16 GB, `1536m` for 1536 MB; at least
+`512m`) and its number of **Processes** (at least 512), and **Save**: a
+running container restarts with them a few seconds later (the Docker
+daemon's containers stop as it restarts). **No memory limit** takes its
+memory limit away, once you tick that you understand it weakens the
+sandbox: code in it can then use all of your computer's memory. While a
+container has no memory limit, its row says so and the header says
+**weakened: no memory limit**; **Change…** gives it one back
+([memory and processes](profiles.md#memory-and-processes)).
 
 **The buttons under the containers:**
 

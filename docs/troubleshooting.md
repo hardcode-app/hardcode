@@ -272,10 +272,24 @@ VS Code updates its server from `update.code.visualstudio.com` and
 `vscode.download.prss.microsoft.com`, both on every profile's allowlist.
 Check **Blocked traffic** if you switched either off.
 
+### A build or a test stops with *Killed*, or VS Code reloads by itself
+
+The sandbox ran out of the memory it may use: the program that asked for
+more was stopped, not your computer. The Docker daemon's containers count
+against its own limit, so a big `docker build` or a database in a
+container can be what ran out. Give that profile more: on the app's
+Overview, **Limits**, **Change…**, or `hardcode limit vscode --memory 16g`
+(`docker` for the Docker daemon); `hardcode limits` says what each has,
+and how much your computer has. A program that says it can't start any
+more processes or threads needs more processes: `hardcode limit vscode
+--processes 8192` ([memory and processes](profiles.md#memory-and-processes)).
+
 ### Something ate all the memory
 
-Every container HardCode starts has a memory limit, unless a cluster's
-chart switches them off (`profileDefaults.builtInResources: false`, see
+Every container HardCode starts has a memory limit, unless you took one
+away (the app's header then says **weakened: no memory limit**, and
+`hardcode limits` names the container), or a cluster's chart switches
+them off (`profileDefaults.builtInResources: false`, see
 [Kubernetes](kubernetes.md#a-cluster-without-requests-or-limits)). The proxy, squid, sizes
 its tables from the number of files a process may open, which some
 container runtimes leave practically unlimited; `squid.conf` caps it

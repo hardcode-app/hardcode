@@ -131,8 +131,9 @@ proxy takes it by itself (`allowlist-watch`), and `ps --json` reads what
 the renderer said of it.
 
 A change that recreates containers (VS Code's port, a forward, a mount,
-the Docker daemon, a device, a new token) takes both locks, is checked
-(`docker compose config`) and written, and records itself in
+the Docker daemon, a device, a container's limits, a new token) takes
+both locks, is checked (`docker compose config`) and written, and records
+itself in
 `changes.json`: what it said, the containers it recreates, when they are
 due (five seconds on, pushed out by each change), and, for the first of a
 batch, the settings and files it touched as they were before it. Then it

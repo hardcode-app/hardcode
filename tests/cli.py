@@ -510,6 +510,79 @@ def check_devices(suite: Suite, home: Home) -> None:
     )
 
 
+def check_limits(suite: Suite, home: Home) -> None:
+    """
+    Memory and process limits, as the real ``docker compose config``
+    resolves the ``.env`` the command writes: a size and a number on the VS
+    Code container, no memory limit on the Docker daemon (``0``, which
+    Compose takes as none: no ``mem_limit`` or ``memswap_limit`` at all),
+    and the defaults back, which leave the ``.env`` as it was.
+    """
+    hc = home.hardcode
+    resolved_file = home.root.parent / "limits.json"
+
+    def resolved() -> dict:
+        """
+        The profile's services, as Compose resolves its files: {} when it can't.
+        """
+        output = hc("compose", "config", "--format", "json", "--output", resolved_file)
+        if not output.ok:
+            return {}
+        return json.loads(resolved_file.read_text(encoding="utf-8"))["services"]
+
+    def stored() -> list[str]:
+        """
+        The limits the profile's .env sets.
+        """
+        return re.findall(r"^(?:VSCODE|DOCKER)_(?:MEMORY|PIDS)=.*$", home.profile_file("default", ".env"), re.MULTILINE)
+
+    suite.section("limits")
+    suite.expect(
+        "limits lists both, at their defaults", hc("limits"), r"^vscode  8g \(default\) .*\ndocker  4g \(default\) "
+    )
+
+    suite.expect(
+        "limit vscode --memory 16g --processes 8192",
+        hc("limit", "vscode", "--memory", "16g", "--processes", "8192"),
+        r"^VS Code container: 16g of memory, 8192 processes",
+    )
+    suite.check(".env has them", stored() == ["VSCODE_MEMORY=16g", "VSCODE_PIDS=8192"], str(stored()))
+
+    vscode = resolved().get("vscode", {})
+    suite.check(
+        "the VS Code container gets them, with no swap on top",
+        (vscode.get("mem_limit"), vscode.get("memswap_limit"), vscode.get("pids_limit"))
+        == (str(16 * 1024**3), str(16 * 1024**3), 8192),
+        json.dumps({key: vscode.get(key) for key in ("mem_limit", "memswap_limit", "pids_limit")}),
+    )
+
+    suite.expect_failure(
+        "without a terminal, no memory limit needs --yes",
+        hc("limit", "docker", "--memory", "none"),
+        r"weakens the sandbox, and there is no terminal to ask on",
+    )
+    suite.expect(
+        "limit docker --memory none --yes",
+        hc("limit", "docker", "--memory", "none", "--yes"),
+        r"^Docker daemon: no memory limit, 2048 processes",
+    )
+
+    docker = resolved().get("docker", {})
+    suite.check(
+        "Compose takes 0 as no memory limit: none, and the process limit stays",
+        docker.get("mem_limit") in (None, "0", 0)
+        and docker.get("memswap_limit") in (None, "0", 0)
+        and docker.get("pids_limit") == 2048,
+        json.dumps({key: docker.get(key) for key in ("mem_limit", "memswap_limit", "pids_limit")}),
+    )
+    suite.expect("show says so", hc("show"), r"docker no memory limit \(weakens the sandbox\)")
+    suite.expect_failure("a process limit is never none", hc("limit", "docker", "--processes", "none"), r"always has")
+
+    suite.expect("the defaults back", hc("limit", "vscode", "--memory", "8g", "--processes", "4096"), r"^VS Code")
+    suite.expect("...for both", hc("limit", "docker", "--memory", "4096m"), r"^Docker daemon: 4g of memory")
+    suite.check("...leave nothing in .env", stored() == [], str(stored()))
+
+
 def check_mounts(suite: Suite, home: Home) -> None:
     hc = home.hardcode
 
@@ -752,6 +825,7 @@ def run_checks(suite: Suite) -> None:
         check_languages(suite, home)
         check_packages(suite, home)
         check_devices(suite, home)
+        check_limits(suite, home)
         check_image_steps(suite, home)
         check_removal(suite, home)
 

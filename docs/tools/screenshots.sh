@@ -121,6 +121,7 @@ declare -A SHOTS=(
   [app-new-profile]="$APP?view=new-profile"
   [app-console]="$APP?view=console"
   [app-logs]="$APP?view=logs"
+  [app-limits]="$APP?view=limits"
   [app-update]="$APP?view=overview&update=1"
   [admin-login]="$ADMIN?view=login"
   [admin-enrol]="$ADMIN?view=enrol"

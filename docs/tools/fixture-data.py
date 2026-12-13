@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
 
 from hardcode_admin import auth, manifests, totp  # noqa: E402
-from hardcode_cli import allowlist, blocked, devices, dockerfile, langs  # noqa: E402
+from hardcode_cli import allowlist, blocked, devices, dockerfile, langs, limits, stack  # noqa: E402
 
 # A few refusals of each kind: repeated URLs, an upload, refused tunnels.
 SQUID_LOG = """\
@@ -275,9 +275,20 @@ def main(stage: Path) -> None:
     # has no NVIDIA runtime.
     app_devices = devices.states([], device_host(), lambda: devices.Runtimes(("io.containerd.runc.v2", "runc")))
 
+    # Its limits: more memory for the VS Code container than the default,
+    # the rest as compose.yaml has them, on a computer with 32 GB, a little
+    # of which its Docker doesn't see.
+    app_limits = {
+        "containers": limits.states({"VSCODE_MEMORY": "12g"}, stack.defaults()),
+        "memory": 33485918208,
+        "minimum": {"memory": limits.MIN_MEMORY_TEXT, "processes": limits.MIN_PROCESSES},
+        "warning": limits.WARNING,
+    }
+
     app_data = {
         "allowlist": allowlist.as_dicts(allowlist.effective(text, chosen)),
         "devices": app_devices,
+        "limits": app_limits,
         "langs": app_langs,
         "extensions": langs.extension_sources(chosen, ["eamodio.gitlens", "somedev.handy-snippets"]),
         "image": image,
@@ -360,6 +371,7 @@ def main(stage: Path) -> None:
             "host": "team-a.code.example.com",
         },
         "requests": [item for item in REQUESTS if item["state"] == "pending"],
+        "builtInResources": manifests.built_in_resources(DEFAULTS),
     }
     catalogue = [
         {key: value for key, value in langs.describe(lang, False).items() if key != "enabled"}

@@ -381,3 +381,20 @@ tr.highlight td:first-child {
 .modal-card:has(#pm-role) {
     width: 520px;
 }
+
+/* A container's memory limit in the settings: its box, "no limit" where the
+   chart allows none, and what that means, on one line. */
+.memory-limit {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+}
+
+.memory-limit .check {
+    padding-bottom: 0;
+}
+
+.memory-limit input:disabled {
+    opacity: .45;
+}

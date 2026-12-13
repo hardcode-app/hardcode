@@ -51,6 +51,14 @@ hardcode forward 3000              # a server in the sandbox, at http://localhos
 hardcode unforward 3000
 ```
 
+**How much of your computer it may use** ([memory and processes](profiles.md#memory-and-processes)):
+
+```sh
+hardcode limits                                  # how much memory, and how many processes, each container may use
+hardcode limit vscode --memory 16g               # more memory for the VS Code container
+hardcode limit docker --processes 4096           # more processes for the Docker daemon
+```
+
 **More profiles** ([Profiles](profiles.md)):
 
 ```sh
@@ -182,12 +190,13 @@ the list, it keeps the rules it has, and `ps --json` says why
 refused, it fails (exit 1, the change kept) with the reason.
 
 A change that recreates containers (`port`, `forward`, `unforward`,
-`mount`, `unmount`, `docker on|off`, `device on|off`, `token rotate`) on a
-running profile is checked and written at once, and says which containers
-restart: `forwarding localhost:3000 -> vscode:3000 (gateway restarts in 5
-seconds; hardcode apply: now)`. They are recreated five seconds after the
-profile's last such change, all at once, by a process of HardCode's on
-this computer; each change pushes the time out. When they can't be
+`mount`, `unmount`, `docker on|off`, `device on|off`, `limit`, `token
+rotate`) on a running profile is checked and written at once, and says
+which containers restart: `forwarding localhost:3000 -> vscode:3000
+(gateway restarts in 5 seconds; hardcode apply: now)`. They are
+recreated five seconds after the profile's last such change, all at once,
+by a process of HardCode's on this computer; each change pushes the time
+out. When they can't be
 recreated with the changes (another program holds a port, say), the
 changes are undone: the files go back as they were, the containers are
 recreated from them, and `ps --json` says which were undone and why
@@ -212,7 +221,9 @@ with it.
 | `docker on\|off` | The Docker daemon beside the VS Code container. `off` leaves it out of the profile: nothing privileged runs for it, and there is no `docker` inside (the harder sandbox). On a running profile it applies a few seconds later: the daemon's container is stopped and removed (its data is kept for `on`), the VS Code container is recreated, and nothing recreates the daemon while it is off. `down` always covers it. |
 | `devices` | The devices of this computer the VS Code container may use (`kvm`, `gpu`, `nvidia`): each one on or off, and whether this computer has it. |
 | `device on\|off <name> [--yes]` | Give the VS Code container a device of this computer, or take it away; the container restarts a few seconds later. `on` asks first, since it weakens the sandbox, and needs `--yes` without a terminal. Linux only ([devices of your computer](vscode-image.md#devices-of-your-computer)). |
-| `show` | The profile's languages, extensions, allowlist, forwards and mounts at a glance, and whether the image needs a rebuild. |
+| `limits` | How much memory, and how many processes, the VS Code container (`vscode`) and the Docker daemon (`docker`) may use, each marked when it is the default, and how much memory this computer's Docker has (on macOS and Windows, its virtual machine's) when Docker can say. A container without a memory limit is named, with the command that puts one back. |
+| `limit vscode\|docker [--memory SIZE] [--processes N] [--yes]` | Change a container's memory limit, its process limit, or both, in the profile's `.env` (`VSCODE_MEMORY`, `VSCODE_PIDS`, `DOCKER_MEMORY`, `DOCKER_PIDS`); a limit set to its default is taken out of the `.env` again. `SIZE` is a size such as `16g` or `1536m` (`16G` and `16GiB` are `16g`), at least `512m`: less is refused, as a container doesn't start in it. `--memory none` takes the memory limit away (`0` in the `.env`, which Compose takes as none); it weakens the sandbox, so it asks first, and needs `--yes` without a terminal. `N` is from 512 to 4194304: a process limit is never taken away. The container restarts a few seconds later if the profile runs (the Docker daemon's containers stop with it); while the Docker daemon is off, its limits wait for it. One profile at a time: no `--all`. |
+| `show` | The profile's languages, extensions, allowlist, forwards and mounts, devices and limits at a glance, and whether the image needs a rebuild. |
 
 ### Environment variables
 
@@ -249,9 +260,10 @@ Queries print their own objects:
 |---|---|
 | `profiles` / `status` | `{"home": "<folder>", "version": "<as --version says it>", "profiles": [{"name", "port", "subnet", "state", "running"}]}` |
 | `ps` | `{"services": [{"service", "state", "status", "health"}], "docker": true, "error": "", "extensions": {"state", "installed", "total"}, "proxy": {"reloading", "due", "behind", "error"}, "changes": {"changes", "services", "token", "due", "applying", "undone", "error"}}` (`docker: false` when the Docker CLI isn't found; `error` says why Compose couldn't list the containers, such as a daemon that isn't running, and is empty when it could; `extensions` is how far the running VS Code container's extensions have got, `state` `installing` or `done`, and `null` when it isn't running; `proxy` is `{"reloading", "due", "behind", "error"}`: whether the running proxy is about to reload with a change, and when (`due`, in seconds since the epoch), whether it hasn't the allowlist the files say, and while it hasn't, why the list was refused, `""` when it wasn't; `changes` is what waits to recreate containers: what each change said, the containers, whether VS Code gets a new token, when (`due`), whether they are being recreated now (`applying`), and the last changes undone, with why, until the next change) |
-| `show` | `{"profile", "env": {…}, "vscodePort", "allowlist": [entries], "forwards": [{port, host, target}], "mounts": [{local, remote, mode}], "langs": [languages], "extensions": [extensions], "lan": [pins], "packages": [names], "dockerfile": {"path", "exists"}, "image": {"built", "languages", "packages", "dockerfile"}, "rebuildNeeded", "rebuildReasons", "docker": bool, "profiles": [{name, port}]}` (`image.built` is `false` with no image and `null` when Docker can't say; `image.languages` is `[]` with no image, the image's languages and tools when it has the label, `null` when nobody can tell; `rebuildNeeded` is `null` when nobody can tell) |
+| `show` | `{"profile", "env": {…}, "vscodePort", "allowlist": [entries], "forwards": [{port, host, target}], "mounts": [{local, remote, mode}], "langs": [languages], "extensions": [extensions], "lan": [pins], "packages": [names], "dockerfile": {"path", "exists"}, "image": {"built", "languages", "packages", "dockerfile"}, "rebuildNeeded", "rebuildReasons", "docker": bool, "devices": [devices], "limits": {limits}, "profiles": [{name, port}]}` (`image.built` is `false` with no image and `null` when Docker can't say; `image.languages` is `[]` with no image, the image's languages and tools when it has the label, `null` when nobody can tell; `rebuildNeeded` is `null` when nobody can tell; `devices` and `limits` as `devices` and `limits` print them) |
 | `languages` | `{"languages": [languages], "rebuildNeeded": bool}` |
 | `devices` | `{"devices": [{"key", "name", "summary", "warning", "enabled", "available", "reason"}]}` |
+| `limits` | `{"containers": [{"key", "name", "memory", "memoryBytes", "unlimited", "processes", "memoryDefault", "processesDefault"}], "memory", "minimum": {"memory", "processes"}, "warning"}`: each container's limits as the profile has them (`memory` and `processes` as the `.env` says them, or compose.yaml's default; `memory` is `"none"` and `unlimited` `true` without a memory limit; `memoryBytes` in bytes, `null` without one), the VS Code container first; `memory`, how much this computer's Docker has, in bytes (`null` when Docker can't say); the smallest limits `limit` takes; and `warning`, what taking a memory limit away lets code in the sandbox do |
 | `packages` | `{"packages": [names], "image": [names the image was built with], "rebuildNeeded", "rebuildReasons"}` |
 | `image` | `{"path", "exists", "dockerfile", "starter", "base", "rebuildNeeded", "rebuildReasons", …}` |
 | `extensions` | `{"extensions": [extensions], "refused": [ids], "status": {"state", "total", "installed", "pending": [ids], "refused": [ids], "failed": [ids], "updated"}}` (`status` is what the running VS Code container's extension sync last wrote; `null` when it isn't running) |
@@ -298,6 +310,7 @@ hardcode extension add eamodio.gitlens                 # an extension of the pro
 hardcode profile add client-x --from default
 hardcode -p client-x allow api.client-x.example rw
 hardcode -p client-x docker off                        # no Docker daemon for this one: nothing privileged
+hardcode -p client-x limit vscode --memory 4g          # ... and a smaller share of this computer's memory
 hardcode --all allow docs.ourcompany.example
 hardcode --json blocked --since 24h | jq '.blocked[] | select(.count > 10)'
 hardcode compose exec vscode id                        # anything docker compose can do

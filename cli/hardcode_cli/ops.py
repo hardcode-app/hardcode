@@ -30,6 +30,7 @@ from . import (
     envfile,
     lan,
     langs,
+    limits,
     override,
     packages,
     profiles,
@@ -1065,6 +1066,133 @@ class Ops:
             envfile.set_value(self.profile.env_file, devices.ENV_KEY, devices.join(keys))
         else:
             envfile.unset(self.profile.env_file, devices.ENV_KEY)
+
+    # -- memory and process limits ---------------------------------------------
+
+    def memory_total(self) -> Optional[int]:
+        """
+        How much memory this computer's Docker has, in bytes, as ``docker
+        info`` says (on macOS and Windows, its virtual machine's); ``None``
+        when it can't say (no docker command, no daemon).
+        """
+        try:
+            result = self.compose.run_docker("info", "--format", "{{json .MemTotal}}", timeout=30)
+        except (ComposeError, bounded.OutputTooLarge, OSError, subprocess.TimeoutExpired):
+            return None
+
+        if result.returncode != 0:
+            return None
+
+        try:
+            total = json.loads(result.stdout or "null")
+        except json.JSONDecodeError:
+            return None
+
+        if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+            return None
+        return total
+
+    def limits(self) -> dict:
+        """
+        The VS Code container's and the Docker daemon's limits
+        (``limits.states``), with how much memory this computer's Docker
+        has (``memory``, ``None`` when it can't say), the smallest limits
+        the command takes, and what switching a memory limit off gives
+        code in the sandbox (``warning``).
+        """
+        env = envfile.read(self.profile.env_file)
+
+        return {
+            "containers": limits.states(env, stack.defaults()),
+            "memory": self.memory_total(),
+            "minimum": {"memory": limits.MIN_MEMORY_TEXT, "processes": limits.MIN_PROCESSES},
+            "warning": limits.WARNING,
+        }
+
+    def set_limits(
+        self,
+        key: str,
+        memory: Optional[str],
+        processes: Optional[str],
+        confirm: Callable[[limits.Container], bool],
+    ) -> Result:
+        """
+        Change a container's memory limit (*memory*: a size, or ``none``
+        for no limit), its process limit (*processes*), or both:
+        ``VSCODE_MEMORY`` and the rest in the ``.env``, unset when it is
+        compose.yaml's default, and the container recreated with them a few
+        seconds later if the profile is running (``applier``). Its
+        containers stop with the Docker daemon as it is recreated.
+
+        Switching a memory limit off weakens the sandbox, and needs
+        *confirm*'s yes, asked with the container; anything else asks
+        nothing. Either the whole change happens, or none of it: when the
+        container can't be recreated with it, the applier puts the settings
+        back and recreates it from them again.
+        """
+        container = limits.check_container(key)
+        if memory is None and processes is None:
+            raise limits.LimitError(
+                f"say which limit to change: hardcode limit {container.key} --memory SIZE (or {limits.NONE}) "
+                "--processes NUMBER"
+            )
+
+        wanted = {}
+        if memory is not None:
+            wanted[container.memory_key] = limits.check_memory(memory)
+        if processes is not None:
+            wanted[container.processes_key] = limits.check_processes(processes)
+
+        env_file = self.profile.env_file
+        defaults = stack.defaults()
+        env = envfile.read(env_file)
+
+        def current(env_key: str) -> str:
+            return env.get(env_key) or defaults.get(env_key, "")
+
+        # Only what differs from what the profile has now is a change.
+        differs = {}
+        for env_key, value in wanted.items():
+            same = limits.same_memory if env_key == container.memory_key else limits.same_processes
+            if not same(value, current(env_key)):
+                differs[env_key] = value
+
+        # What the container has once the change is made, in words.
+        memory_after = wanted.get(container.memory_key) or current(container.memory_key)
+        processes_after = wanted.get(container.processes_key) or current(container.processes_key)
+        words = f"{limits.memory_words(memory_after)}, {processes_after} processes"
+        message = f"{container.name}: {words}"
+
+        if not differs:
+            return Result(self.profile.name, f"the {container.name} has {words} already", changed=False)
+
+        switching_off = container.memory_key in differs and limits.unlimited(differs[container.memory_key])
+        if switching_off and not confirm(container):
+            return Result(self.profile.name, f"the {container.name} keeps its memory limit", changed=False)
+
+        before = applier.snapshot(self.profile)
+        self._write_limits(container, differs, defaults)
+
+        # The Docker daemon's, while it is off: nothing runs to take them,
+        # and it starts with them when it is switched on.
+        if container.key == "docker" and not self.compose.docker_enabled():
+            return Result(self.profile.name, f"{message} (the Docker daemon is off: it has them when switched on)")
+
+        return self._made(message, [container.key], before)
+
+    def _write_limits(self, container: limits.Container, values: dict[str, str], defaults: dict[str, str]) -> None:
+        """
+        Record a container's limits in the ``.env``: each one that is
+        compose.yaml's default is unset, as a profile stores only what
+        differs.
+        """
+        for env_key, value in values.items():
+            same = limits.same_memory if env_key == container.memory_key else limits.same_processes
+
+            if same(value, defaults.get(env_key, "")):
+                envfile.unset(self.profile.env_file, env_key)
+            else:
+                envfile.set_value(self.profile.env_file, env_key, value)
 
     # -- languages -------------------------------------------------------------
 

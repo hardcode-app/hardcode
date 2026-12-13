@@ -167,6 +167,7 @@ class OwnProfilesTests(MemberTestCase):
             ("home", {"size": "100Gi"}),
             ("docker", {"enabled": True}),
             ("resources", {"limits": {"memory": "64Gi"}}),
+            ("memoryLimit", {"vscode": "64Gi"}),
             ("env", {"X": "1"}),
             ("extraVolumes", []),
             ("allowlist", "example.com\n"),

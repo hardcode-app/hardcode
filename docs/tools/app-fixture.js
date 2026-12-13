@@ -3,12 +3,14 @@
  * the documentation screenshots: `window.hardcode` answers from fixture data
  * (fixture-data.json, written by fixture-data.py) instead of running the CLI.
  *
- * `?view=<a nav view | new-profile | console | logs | device>` and
+ * `?view=<a nav view | new-profile | console | logs | device | limits>` and
  * `&scope=all` choose what is shown; `&q=` types into the allowlist's search
  * box. The nav views are overview, langs, extensions, allowlist, blocked,
  * forwards and mounts; device is the Overview with the dialog that turns KVM
- * on. On the overview and extensions, the VS Code container is still
- * installing extensions, so the status pill and the Extensions view show it.
+ * on, and limits the Overview with the VS Code container's limits dialog,
+ * No memory limit ticked. On the overview and extensions, the VS Code
+ * container is still installing extensions, so the status pill and the
+ * Extensions view show it.
  */
 'use strict';
 
@@ -27,8 +29,8 @@
     notes: 'https://github.com/you/hardcode/releases/tag/v0.3.0',
   };
 
-  // The profile the page shows; the allowlist, languages, extensions, image
-  // and devices come from the fixture.
+  // The profile the page shows; the allowlist, languages, extensions, image,
+  // devices and limits come from the fixture.
   const state = {
     home: '/home/you/.config/hardcode',
     profile: 'default',
@@ -54,6 +56,7 @@
     rebuildNeeded: null,
     docker: true,
     devices: [],
+    limits: null,
     busy: null,
   };
 
@@ -123,6 +126,7 @@
     state.packages = data.packages;
     state.lan = data.lan;
     state.devices = data.devices;
+    state.limits = data.limits;
     return state;
   }
 
@@ -278,6 +282,14 @@
     if (view === 'device') {
       await waitFor(() => $('[data-device="kvm"]'));
       $('[data-device="kvm"]').click();
+      return;
+    }
+
+    // Change… opens the dialog, and No memory limit shows its warning.
+    if (view === 'limits') {
+      await waitFor(() => $('[data-limits="vscode"]'));
+      $('[data-limits="vscode"]').click();
+      $('#lm-none').click();
       return;
     }
 

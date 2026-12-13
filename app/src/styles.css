@@ -414,6 +414,11 @@ input.mono {
   padding-bottom: 8px;
 }
 
+/* A box shown only at times (the limits dialog's): hidden means hidden. */
+.check[hidden] {
+  display: none;
+}
+
 /* switch */
 .switch {
   position: relative;
@@ -490,14 +495,16 @@ input.mono {
   gap: 14px;
 }
 
-/* The Overview's right-hand column: VS Code, and the devices under it. */
+/* The Overview's two columns: the profile and its limits under it; VS Code,
+   and the devices under it. */
 .overview-side {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
-/* The Devices card: a row per device, what it gives and its switch. */
+/* The Devices and Limits cards: a row per device or container, what it
+   gives or may use, and its switch or button. */
 .device-list {
   display: flex;
   flex-direction: column;
@@ -1185,6 +1192,26 @@ td.actions {
 
 .modal-card.device-card .callout {
   margin: 0;
+}
+
+/* The dialog that changes a container's limits: room for the warning. */
+.modal-card.limits-card {
+  width: 520px;
+}
+
+.modal-card.limits-card .callout {
+  margin: 0;
+}
+
+.modal-card.limits-card .check {
+  padding-bottom: 0;
+}
+
+/* The memory box while No memory limit is ticked: there, but not in use. */
+.modal-card.limits-card input:disabled {
+  opacity: .45;
+  border-color: var(--border-2);
+  box-shadow: none;
 }
 
 /* The logs dialog: wide and tall, the log scrolling inside it. */

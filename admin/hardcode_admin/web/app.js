@@ -86,6 +86,13 @@ const TAB_TITLES = {
   settings: 'Settings',
 };
 
+// The containers whose memory limit the settings change: the key the API
+// names each with (memoryLimit), its resources block in the spec, and its name.
+const MEMORY_LIMITS = {
+  vscode: { block: 'resources', name: 'VS Code container' },
+  docker: { block: 'dockerResources', name: 'Docker sidecar' },
+};
+
 // Debian's rule for a package's name, which the API checks too (hardcode_cli/packages.py):
 // lower-case letters, digits, +, - and ., at least two characters, starting with a letter or digit.
 const PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]+$/;
@@ -1044,7 +1051,7 @@ function ownerOptions(selected) {
   return nobody + gone + people;
 }
 
-/** An admin's settings of a profile: who owns it, its image, its host, its home volume and its Docker sidecar. */
+/** An admin's settings of a profile: who owns it, its image, its host, its home volume, its Docker sidecar and the memory limits. */
 function adminSettings(profile) {
   const spec = profile.spec;
   const effective = spec.effective;
@@ -1053,7 +1060,33 @@ function adminSettings(profile) {
       <div class="k">Image</div><div><input type="text" class="mono" id="st-image" value="${esc(spec.image || '')}" placeholder="${esc(effective.image)}" style="width:100%"></div>
       <div class="k">VS Code host (Ingress)</div><div><input type="text" class="mono" id="st-host" value="${esc(spec.vscodeHost || '')}" placeholder="none: use port-forward" style="width:100%"></div>
       <div class="k">Home volume</div><div><input type="text" class="mono" id="st-home" value="${esc((spec.home && spec.home.size) || '')}" placeholder="${esc(effective.home.size)}" style="width:120px"> <span class="muted small">(an existing volume is grown when its StorageClass allows; it can't shrink)</span></div>
-      <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>`;
+      <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
+      <div class="k">VS Code memory limit</div><div>${memoryLimitField(profile, 'vscode')}</div>
+      <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>`;
+}
+
+/** A container's memory limit as the operator gives it (*container*: vscode, docker); '' for none. */
+function memoryLimitOf(profile, container) {
+  const block = profile.spec.effective[MEMORY_LIMITS[container].block] || {};
+  return (block.limits && block.limits.memory) || '';
+}
+
+/**
+ * A container's memory limit in the settings: a box with the limit it has,
+ * which is sent only when it changes. "No limit" is offered only where the
+ * cluster's chart has switched its built-in resources off: while they are
+ * on, every container has one, and the box says so.
+ */
+function memoryLimitField(profile, container) {
+  const limit = memoryLimitOf(profile, container);
+  const input = `<input type="text" class="mono" id="st-memory-${container}" value="${esc(limit)}" data-was="${esc(limit)}" placeholder="no limit" style="width:120px" ${limit ? '' : 'disabled'}>`;
+
+  if (profile.builtInResources) {
+    return `<div class="memory-limit">${input}<span class="muted small">(a size such as 16Gi; the cluster's chart gives every container a memory limit)</span></div>`;
+  }
+
+  const none = `<label class="check"><input type="checkbox" id="st-nolimit-${container}" data-no-limit="${container}" ${limit ? '' : 'checked'}> no limit</label>`;
+  return `<div class="memory-limit">${input}${none}<span class="muted small">(no limit: it can take all of its node's memory)</span></div>`;
 }
 
 /** A member's view of the settings an admin decides, as they are. */
@@ -1065,6 +1098,7 @@ function memberSettings(profile) {
       <div class="k">VS Code host</div><div class="mono small">${esc(host)}</div>
       <div class="k">Home volume</div><div class="mono small">${esc(effective.home.size)}</div>
       <div class="k">Docker sidecar</div><div class="small">${effective.docker.enabled ? 'on' : 'off'}</div>
+      <div class="k">Memory limits</div><div class="small">VS Code container <span class="mono">${esc(memoryLimitOf(profile, 'vscode') || 'none')}</span>, Docker sidecar <span class="mono">${esc(memoryLimitOf(profile, 'docker') || 'none')}</span></div>
       <div class="k"></div><div class="muted small">An admin decides these.</div>`;
 }
 
@@ -1644,6 +1678,51 @@ function allowlistOutcome(answer, done) {
   toast(`${done}${restartNote(answer)}`, 'ok');
 }
 
+/**
+ * The memory limits the settings form changes, as the API's memoryLimit
+ * takes them: a size, or null for none, by container; only those that
+ * differ from what the form was drawn with. A box emptied without ticking
+ * "no limit" changes nothing.
+ */
+function changedMemoryLimits() {
+  const changed = {};
+
+  for (const container of Object.keys(MEMORY_LIMITS)) {
+    const box = $(`#st-memory-${container}`);
+    const none = $(`#st-nolimit-${container}`);
+    const was = box.dataset.was;
+    const value = none && none.checked ? '' : box.value.trim() || was;
+
+    if (value !== was) {
+      changed[container] = value || null;
+    }
+  }
+
+  return changed;
+}
+
+/**
+ * Ask before taking the memory limit away from the containers *names*
+ * says: what that lets code in the sandbox do. Resolves to the answer.
+ */
+function confirmNoMemoryLimit(names) {
+  const which = names.join(' and the ');
+  const html = `<h2>No memory limit on the ${esc(which)}?</h2><p>Without one, code in the sandbox can use all of its node's memory: a runaway build, a program that leaks or code that means harm can starve the other pods on the node, and Kubernetes evicts pods, this one's or others', when the node runs out.</p><div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="no-limit-yes">Take the limit away</button></div>`;
+
+  return new Promise((resolve) => {
+    modal(html, (card) => {
+      card.querySelector('[data-close]').onclick = () => {
+        closeModal();
+        resolve(false);
+      };
+      card.querySelector('#no-limit-yes').onclick = () => {
+        closeModal();
+        resolve(true);
+      };
+    });
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Actions, by the data-act of the button that starts them
 // ---------------------------------------------------------------------------
@@ -1817,6 +1896,19 @@ const actions = {
     const home = $('#st-home').value.trim();
     if (home) {
       body.home = { size: home };
+    }
+
+    // The memory limits, sent only when they changed, as the sidecar's box
+    // is: what the form shows is what the containers have, maybe the
+    // chart's. Taking one away asks first.
+    const memoryLimit = changedMemoryLimits();
+    if (Object.keys(memoryLimit).length) {
+      body.memoryLimit = memoryLimit;
+    }
+
+    const takenAway = Object.keys(memoryLimit).filter((container) => memoryLimit[container] === null);
+    if (takenAway.length && !(await confirmNoMemoryLimit(takenAway.map((container) => MEMORY_LIMITS[container].name)))) {
+      return;
     }
 
     const answer = await call('PATCH', profilePath(), body);
@@ -1993,6 +2085,18 @@ function bind() {
 
   each('[data-remove]', (button) => {
     button.onclick = () => editAllowlist('remove', button.dataset.remove, button.dataset.flag);
+  });
+
+  // "no limit" leaves the memory limit's box out; unticked, it is back,
+  // with the limit the container had.
+  each('[data-no-limit]', (box) => {
+    box.onchange = () => {
+      const input = $(`#st-memory-${box.dataset.noLimit}`);
+      input.disabled = box.checked;
+      if (!box.checked && !input.value) {
+        input.value = input.dataset.was;
+      }
+    };
   });
 
   // The names come from logs the sandbox produced: pre-fill the form for a

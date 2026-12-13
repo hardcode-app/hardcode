@@ -986,6 +986,105 @@ class WebTests(unittest.TestCase):
         removed = self.client.post("/api/profiles/team-a/packages", json={"op": "remove", "names": ["jq"]}).json
         self.assertNotIn("restarts", removed)
 
+    def with_chart(self, **overrides):
+        """
+        The API with the chart's profileDefaults (*overrides* merged in), as
+        the operator is given them, signed in, and a profile team-a.
+        """
+        app = create_app(
+            self.k8s,
+            self.users,
+            chart_defaults({"image": "img:1", **overrides}),
+            cookie_secure="never",
+            template_allowlist=TEMPLATE,
+            clock=lambda: self.now[0],
+        )
+        app.testing = True
+        self.client = app.test_client()
+        self.sign_in()
+        self.client.post("/api/profiles", json={"name": "team-a"})
+
+    def memory_limit(self, **asked):
+        """
+        A PATCH of team-a's memory limits.
+        """
+        return self.client.patch("/api/profiles/team-a", json={"memoryLimit": asked})
+
+    def test_a_memory_limit_keeps_the_rest_of_the_containers_resources(self):
+        self.with_chart()
+        shown = self.client.get("/api/profiles/team-a").json
+        self.assertTrue(shown["builtInResources"])
+        self.assertEqual(shown["spec"]["effective"]["resources"]["limits"]["memory"], "8Gi")
+
+        # No block of its own: the one it has now, the chart's, with the new limit.
+        answer = self.memory_limit(vscode="16Gi").json
+        self.assertEqual((answer["restarts"], answer["due"]), (["vscode"], self.now[0] + operator.QUIET_SECONDS))
+        self.assertEqual(
+            self.stored_spec("team-a")["resources"],
+            {"requests": {"cpu": "250m", "memory": "1Gi"}, "limits": {"memory": "16Gi"}},
+            "the requests stay: a limit alone would be taken for the request",
+        )
+
+        answer = self.memory_limit(docker="6Gi").json
+        self.assertEqual(answer["restarts"], ["vscode"], "the sidecar is in the VS Code pod")
+        self.assertEqual(
+            self.stored_spec("team-a")["dockerResources"],
+            {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"memory": "6Gi"}},
+        )
+
+        # A block of its own: only its memory limit changes.
+        own = {"requests": {"cpu": "2"}, "limits": {"cpu": "4", "memory": "8Gi"}}
+        self.k8s.merge_patch(f"{PROFILE_PATH}/team-a", {"spec": {"resources": None}})
+        self.k8s.merge_patch(f"{PROFILE_PATH}/team-a", {"spec": {"resources": own}})
+        self.memory_limit(vscode="12Gi")
+        self.assertEqual(
+            self.stored_spec("team-a")["resources"],
+            {"requests": {"cpu": "2"}, "limits": {"cpu": "4", "memory": "12Gi"}},
+        )
+
+        unchanged = self.memory_limit(vscode="12288Mi").json
+        self.assertNotIn("restarts", unchanged, "the same limit, said another way, changes nothing")
+
+    def test_a_memory_limit_is_checked(self):
+        self.with_chart()
+        self.k8s.merge_patch(f"{PROFILE_PATH}/team-a", {"spec": {"dockerResources": {"requests": {"memory": "2Gi"}}}})
+
+        for asked, why in (
+            ({"vscode": None}, "the cluster's chart gives every container a memory limit"),
+            ({"vscode": ""}, "the cluster's chart gives every container a memory limit"),
+            ({"vscode": "lots"}, "a size such as 16Gi"),
+            ({"vscode": "100Mi"}, "at least 512Mi"),
+            ({"docker": "1Gi"}, "1Gi is less than the 2Gi it asks for"),
+            ({"squid": "1Gi"}, "memoryLimit:"),
+        ):
+            response = self.memory_limit(**asked)
+            self.assertEqual(response.status_code, 400, asked)
+            self.assertIn(why, response.json["error"])
+
+        both = self.client.patch("/api/profiles/team-a", json={"memoryLimit": {"vscode": "16Gi"}, "resources": {}})
+        self.assertEqual(both.status_code, 400)
+        self.assertIn("resources and memoryLimit.vscode: change one or the other", both.json["error"])
+        self.assertNotIn("resources", self.stored_spec("team-a"))
+
+    def test_no_memory_limit_where_the_chart_switched_its_own_off(self):
+        self.with_chart(builtInResources=False)
+        self.assertFalse(self.client.get("/api/profiles/team-a").json["builtInResources"])
+
+        answer = self.memory_limit(vscode=None).json
+        self.assertEqual(answer["restarts"], ["vscode"])
+        self.assertEqual(
+            self.stored_spec("team-a")["resources"],
+            {"requests": {"cpu": "250m", "memory": "1Gi"}, "limits": {}},
+            "the chart's block, without its memory limit",
+        )
+        effective = self.client.get("/api/profiles/team-a").json["spec"]["effective"]["resources"]
+        self.assertNotIn("memory", effective["limits"])
+
+        self.assertNotIn("restarts", self.memory_limit(vscode=None).json, "none already")
+
+        self.memory_limit(vscode="8Gi")
+        self.assertEqual(self.stored_spec("team-a")["resources"]["limits"], {"memory": "8Gi"})
+
     def test_extensions_are_checked(self):
         self.sign_in()
         self.client.post("/api/profiles", json={"name": "team-a"})

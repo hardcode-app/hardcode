@@ -246,8 +246,9 @@ languages while the chart's `profileDefaults.languages` is empty.
 
 ### Your computer's resources
 
-- **Nothing can eat the host.** Every container has a hard memory limit:
-  on Compose, the VS Code container (`VSCODE_MEMORY`, 8g) and the Docker
+- **Nothing can eat the host.** Every container has a hard memory limit,
+  unless you take one away (below): on Compose, the VS Code container
+  (`VSCODE_MEMORY`, 8g) and the Docker
   daemon (`DOCKER_MEMORY`, 4g) from the profile's `.env`, squid 512m,
   the allowlist's renderer 256m (squid's parser, which checks each
   policy, sizes its tables for squid's descriptors), CoreDNS 128m, the
@@ -263,7 +264,11 @@ languages while the chart's `profileDefaults.languages` is empty.
   65536`; an unlimited container limit once made it allocate tens of
   GB). The VS Code
   container and the Docker daemon also have a process limit
-  (`VSCODE_PIDS`, `DOCKER_PIDS`).
+  (`VSCODE_PIDS`, `DOCKER_PIDS`, from 512 to 4194304), which nothing can
+  take away. A profile can change its two memory limits (at least 512m)
+  and its process limits (`hardcode limit`, the app's Limits card, an
+  admin's settings on Kubernetes), and can take a memory limit away
+  ([not covered](#not-covered)).
 - **What your computer reads from a sandbox is bounded.** Every
   container's log is rotated (at most 3 files of 10 MB, `x-logging` in
   `compose.yaml`), so a sandbox can't fill your disk through the proxy's
@@ -383,6 +388,25 @@ languages while the chart's `profileDefaults.languages` is empty.
   ask before switching one on, and the app marks the profile *weakened*
   while one is on. Only the VS Code container gets them, never the
   containers of the Docker daemon.
+- **A memory limit you take away weakens the sandbox.** `hardcode limit
+  vscode --memory none` (or `docker`) writes `0` for the container's
+  memory limit, which Compose takes as none: no `mem_limit` and no
+  `memswap_limit`, so Docker records no limit on either
+  (`HostConfig.Memory` and `.MemorySwap` both 0). Code in that container
+  can then use all of your computer's memory, and swap: a runaway build, a
+  leak or code that means harm can slow your computer to a crawl, and the
+  kernel's out-of-memory killer may stop your own programs rather than the
+  sandbox's. The limits stay on by default; the app and the command
+  ask before taking one away, which is asked for by name (`none`), never
+  by a number; the app marks the profile *weakened* while a container has
+  none; and a copy of the profile gets the limit back. The process limits
+  can't be taken away, and the proxy, DNS server and gateway keep their
+  fixed limits. On Kubernetes, a container can be without a memory limit
+  only where the chart switched the operator's own resources off
+  (`profileDefaults.builtInResources: false`); while they are on, the
+  operator gives every container one, whatever a profile's spec says, and
+  the admin's settings offer none. Where they are off, the admin's
+  settings ask before taking one away.
 - **`rw` and `ssh` entries can receive data.** With credentials, anything
   allowed `rw` (the Claude API, a git namespace you push to) can be
   written to, and an `ssh` entry is a whole host with nothing inspected.

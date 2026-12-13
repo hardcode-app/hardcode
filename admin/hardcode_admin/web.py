@@ -16,13 +16,14 @@ A member sees only the profiles they own (``spec.owner``), and another's is
 blocked traffic, delete, and create up to their limit), and what their
 rights say with the allowlist: nothing, ask (each change that would let the
 sandbox reach more waits for an admin), or edit. The image, the Docker
-sidecar, the Ingress host, the volumes and the rest of the settings, the
-bulk allowlist and the accounts are an admin's.
+sidecar, the memory limits, the Ingress host, the volumes and the rest of
+the settings, the bulk allowlist and the accounts are an admin's.
 """
 
 from __future__ import annotations
 
 import base64
+import copy
 import ipaddress
 import json
 import os
@@ -40,7 +41,7 @@ from urllib.parse import urlsplit
 from flask import Flask, g, jsonify, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from hardcode_cli import allowlist, blocked, lan, langs, packages
+from hardcode_cli import allowlist, blocked, lan, langs, limits, packages
 
 from . import manifests, operator, totp
 from .approvals import APPROVED, DENIED, PENDING, ApprovalError, Approvals, NoSuchRequest
@@ -168,8 +169,15 @@ EDITABLE_FIELDS = (
     "allowlist",
 )
 
+# The containers whose memory limit PATCH /api/profiles/<name> may change
+# (``memoryLimit``), by the key it names them with: the resources block of
+# theirs in a profile's spec, and their name. A pod has no process limit per
+# container, so there is none to change.
+MEMORY_LIMITS = {"vscode": ("resources", "VS Code container"), "docker": ("dockerResources", "Docker sidecar")}
+
 # What a member may change with PATCH /api/profiles/<name> on a profile of
-# theirs; everything else in EDITABLE_FIELDS, and the owner, is an admin's.
+# theirs; everything else in EDITABLE_FIELDS, the memory limits and the
+# owner are an admin's.
 MEMBER_EDITABLE = ("suspended", "languages")
 
 # What a member's copy of one of their profiles takes from it: what a member
@@ -931,6 +939,122 @@ class AdminApi:
         return spec
 
     @staticmethod
+    def memory_limits_asked(data: dict) -> dict:
+        """
+        The memory limits a PATCH asks for (``memoryLimit``): a container's
+        key (``vscode``, ``docker``) and a size, or ``None`` for no limit;
+        ``{}`` when it asks for none. 400 for anything else, and for one
+        asked with the whole resources block it is in.
+        """
+        asked = data.get("memoryLimit")
+        if asked is None:
+            return {}
+
+        if not isinstance(asked, dict) or not set(asked) <= set(MEMORY_LIMITS):
+            raise HttpError(
+                400, 'memoryLimit: {"vscode": a size such as 16Gi, or null for no limit; "docker": the same}'
+            )
+
+        for container in asked:
+            key = MEMORY_LIMITS[container][0]
+            if key in data:
+                raise HttpError(400, f"{key} and memoryLimit.{container}: change one or the other")
+
+        return asked
+
+    def memory_limit(self, name: str, value: object, block: dict) -> Optional[str]:
+        """
+        A container's new memory limit, checked: a Kubernetes quantity of at
+        least the CLI's smallest (``limits.MIN_MEMORY``) and no less than
+        the memory the container asks for (its *block*'s request), which
+        Kubernetes refuses; or ``None``, no limit, which only a chart that
+        switched its built-in resources off allows (while they are on, the
+        operator would put one back).
+        """
+        if value is None or str(value).strip() == "":
+            if manifests.built_in_resources(self.defaults):
+                raise HttpError(
+                    400,
+                    f"{name}: the cluster's chart gives every container a memory limit "
+                    "(profileDefaults.builtInResources), so it can't have none",
+                )
+            return None
+
+        size = str(value).strip()
+        if not manifests.is_quantity(size):
+            raise HttpError(400, f"{name}'s memory limit: a size such as 16Gi or 1536Mi")
+        if manifests.quantity_bytes(size) < limits.MIN_MEMORY:
+            raise HttpError(400, f"{name}'s memory limit: at least 512Mi, or the container can't start")
+
+        request = self.block_memory(block, "requests")
+        if request and manifests.quantity_bytes(size) < manifests.quantity_bytes(request):
+            raise HttpError(
+                400,
+                f"{name}'s memory limit: {size} is less than the {request} it asks for (its memory request), "
+                "which Kubernetes refuses",
+            )
+
+        return size
+
+    def memory_limit_patch(self, profile: dict, asked: dict) -> dict:
+        """
+        The spec patch that gives the containers *asked* names
+        (``memory_limits_asked``) their new memory limit, and nothing else.
+
+        A profile with a resources block of its own has its memory limit
+        changed in it, a JSON merge patch on ``limits.memory`` that keeps
+        the rest of the block. One without gets one: the block its
+        container has now (the chart's, or the operator's own), with the new
+        limit. A limit alone would go without the requests the block had,
+        and Kubernetes would take the limit for the request, so that a pod
+        whose limit was raised could find no node with that much free.
+        A container that has the limit asked for already is left out.
+        """
+        spec = profile.get("spec") or {}
+        effective = manifests.effective_spec(profile, self.defaults)
+        patch: dict = {}
+
+        for container, value in asked.items():
+            key, name = MEMORY_LIMITS[container]
+            block = effective[key]
+            limit = self.memory_limit(name, value, block)
+
+            current = self.block_memory(block, "limits")
+            if limit is None and current is None:
+                continue
+            if limit and current and manifests.quantity_bytes(limit) == manifests.quantity_bytes(current):
+                continue
+
+            if isinstance(spec.get(key), dict):
+                patch[key] = {"limits": {"memory": limit}}
+                continue
+
+            own = copy.deepcopy(block)
+            if not isinstance(own.get("limits"), dict):
+                own["limits"] = {}
+
+            if limit is None:
+                own["limits"].pop("memory", None)
+            else:
+                own["limits"]["memory"] = limit
+
+            patch[key] = own
+
+        return patch
+
+    @staticmethod
+    def block_memory(block: dict, part: str) -> Optional[str]:
+        """
+        A resources block's memory request or limit (*part*: ``requests``,
+        ``limits``); ``None`` when it has none, or one that isn't a quantity
+        the operator can read.
+        """
+        values = block.get(part)
+        memory = str(values.get("memory") or "") if isinstance(values, dict) else ""
+
+        return memory if manifests.is_quantity(memory) else None
+
+    @staticmethod
     def extension_edit(op: str, extension_id: str, spec: dict) -> tuple[Optional[list[str]], str]:
         """
         A profile's own extensions after one edit, and what to say about it;
@@ -1442,7 +1566,10 @@ class AdminApi:
         with installing them, and its ``packages`` its own Ubuntu packages,
         which the VS Code container installs as it starts. Its ``requests``
         are the members' requests for it still waiting for an admin: every
-        one to an admin, a member's own to them.
+        one to an admin, a member's own to them. ``builtInResources`` says
+        whether the chart gives every container a memory limit
+        (``profileDefaults.builtInResources``): only without, a container
+        may have none.
         """
         user = self.require("full")
         profile = self.own_profile(user, name)
@@ -1472,6 +1599,7 @@ class AdminApi:
                 "lan": self.lan_view(profile),
                 "access": self.vscode_access(profile),
                 "requests": requests,
+                "builtInResources": manifests.built_in_resources(self.defaults),
                 "version": profile["metadata"].get("generation"),
             }
         )
@@ -1488,14 +1616,17 @@ class AdminApi:
         again; any other patch that loses such a race is refused.
 
         An admin may also give the profile an ``owner`` (an account's email;
-        empty: nobody's). A member may change only ``MEMBER_EDITABLE``.
+        empty: nobody's), and change the VS Code container's and the Docker
+        sidecar's memory limits (``memoryLimit``: ``memory_limit_patch``).
+        A member may change only ``MEMBER_EDITABLE``.
         """
         user = self.require("full")
         self.own_profile(user, name)
         data = self.body()
 
         if not is_admin(user):
-            refused = [field for field in (*EDITABLE_FIELDS, "owner") if field in data and field not in MEMBER_EDITABLE]
+            fields = (*EDITABLE_FIELDS, "owner", "memoryLimit")
+            refused = [field for field in fields if field in data and field not in MEMBER_EDITABLE]
             if refused:
                 raise HttpError(403, f"only an admin can change {', '.join(refused)}")
 
@@ -1505,9 +1636,10 @@ class AdminApi:
 
         chosen = data.get("languages")
         languages = self.language_keys(chosen) if chosen is not None else None
+        memory = self.memory_limits_asked(data)
 
         # Only a patch that doesn't depend on what was read is made again.
-        languages_only = languages is not None and not spec
+        languages_only = languages is not None and not spec and not memory
         attempts = PATCH_RETRIES if languages_only else 1
 
         for attempt in range(attempts):
@@ -1517,6 +1649,7 @@ class AdminApi:
             patch = dict(spec)
             if languages is not None:
                 patch["languages"] = languages
+            patch.update(self.memory_limit_patch(profile, memory))
 
             try:
                 updated = self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, {"spec": patch}))

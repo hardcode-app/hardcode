@@ -257,7 +257,10 @@ them in place.
 
 Without a memory limit, only the node stops a sandbox that uses too much
 memory. Squid's descriptor table stays capped (`max_filedescriptors`)
-either way.
+either way. On such a cluster the admin's Settings offer **No limit** for
+a profile's VS Code container and Docker sidecar, after a warning; with
+the operator's own on, they don't, as the operator would give the
+container a limit again.
 
 ### The `Profile` resource
 
@@ -291,7 +294,7 @@ spec:
 | `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar |
-| `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given |
+| `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
 | `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount` |
 | `networkPolicy.enabled`, `.squidEgressCIDR`, `.squidEgressExcept` | `profileDefaults` | |

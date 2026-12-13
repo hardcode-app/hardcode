@@ -69,6 +69,7 @@ const state = {
   logsService: null, // the container whose logs the logs dialog shows
   logsTimer: null,
   deviceDialog: null, // the key of the device the dialog would turn on, while it is open
+  limitsDialog: null, // the container (vscode, docker) whose limits the dialog changes, while it is open
 };
 
 const TITLES = {
@@ -102,8 +103,8 @@ const ALLOWLIST_OUTCOME = { applied: '', waiting: 'applies when the sandbox star
 const EXTENSION_ADDED = { applied: 'installing in the background', waiting: 'applies when the sandbox starts' };
 const EXTENSION_REMOVED = { applied: 'removing in the background', waiting: 'applies when the sandbox starts' };
 // What recreates containers: VS Code's port, a forward, a mount, the Docker
-// daemon, a device, a new token. They restart a few seconds after the
-// profile's last such change.
+// daemon, a device, a container's limits, a new token. They restart a few
+// seconds after the profile's last such change.
 const CHANGE_OUTCOME = { applied: '', waiting: 'applies when the sandbox starts' };
 // The profile's own packages change nothing that runs: the image has them after its next rebuild.
 const PACKAGE_OUTCOME = { applied: '', waiting: '' };
@@ -160,6 +161,23 @@ const profileCount = () => (state.data ? state.data.profiles.length : 1);
 
 /** A promise that resolves after *milliseconds*. */
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+/**
+ * A size in bytes as people read one, counted as Docker counts it (1024
+ * megabytes to the gigabyte): "8 GB", "1536 MB", "61.1 GB".
+ */
+function sizeWords(bytes) {
+  const megabytes = bytes / 1024 ** 2;
+  const gigabytes = bytes / 1024 ** 3;
+
+  if (Number.isInteger(gigabytes)) {
+    return `${gigabytes} GB`;
+  }
+  if (Number.isInteger(megabytes)) {
+    return `${megabytes} MB`;
+  }
+  return `${gigabytes.toFixed(1)} GB`;
+}
 
 /** A count and the word that goes with it: "1 entry", "2 entries". */
 function counted(count, one, many) {
@@ -742,18 +760,33 @@ function showStatusPill() {
 
 /**
  * The header's mark of a weakened sandbox: while the profile shown has
- * devices of this computer on, "weakened: kvm, gpu", with what that means
- * in its tooltip; nothing while it has none, or there is no profile.
+ * devices of this computer on, or a container without a memory limit,
+ * "weakened: kvm, gpu, no memory limit", with what that means in its
+ * tooltip; nothing while it has neither, or there is no profile.
  */
 function showWeakened() {
   const badge = $('#weakened');
   const on = state.data ? state.data.devices.filter((device) => device.enabled) : [];
+  const unlimited = state.data ? state.data.limits.containers.filter((container) => container.unlimited) : [];
 
-  badge.hidden = !on.length;
-  badge.textContent = `weakened: ${on.map((device) => device.key).join(', ')}`;
-  badge.title = on.length
-    ? `This profile's VS Code container can use ${joinNames(on.map((device) => device.name))} of this computer, ` +
-      "and each one weakens the sandbox. The Overview's Devices card switches them off."
+  const marks = on.map((device) => device.key);
+  if (unlimited.length) {
+    marks.push('no memory limit');
+  }
+
+  // What each one means, a sentence each, for the tooltip.
+  const why = [];
+  if (on.length) {
+    why.push(`This profile's VS Code container can use ${joinNames(on.map((device) => device.name))} of this computer.`);
+  }
+  if (unlimited.length) {
+    why.push(`Its ${joinNames(unlimited.map((container) => container.name))} can use all of this computer's memory.`);
+  }
+
+  badge.hidden = !marks.length;
+  badge.textContent = `weakened: ${marks.join(', ')}`;
+  badge.title = marks.length
+    ? `${why.join(' ')} Each weakens the sandbox: the Overview's Devices and Limits cards change them.`
     : '';
 }
 
@@ -1074,6 +1107,115 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// The dialog that changes a container's limits
+// ---------------------------------------------------------------------------
+
+/** A container's limits, as the profile's state has them: vscode or docker. */
+function limitsOf(key) {
+  return state.data.limits.containers.find((container) => container.key === key);
+}
+
+/**
+ * Open the dialog for *container*'s limits: its memory and its number of
+ * processes as they are, the smallest the CLI takes, and how much memory
+ * this computer's Docker has.
+ */
+function openLimitsDialog(container) {
+  const limits = state.data.limits;
+  state.limitsDialog = container.key;
+
+  const restarts = container.key === 'docker'
+    ? 'A running Docker daemon restarts with them five seconds after your last change, and the containers it runs stop.'
+    : 'A running VS Code container restarts with them five seconds after your last change.';
+  const total = limits.memory ? ` This computer's Docker has ${sizeWords(limits.memory)}.` : '';
+
+  $('#lm-title').textContent = `The ${container.name}'s limits`;
+  $('#lm-summary').textContent = `How much memory it may use, and how many processes it may run. ${restarts}`;
+  $('#lm-memory').value = container.unlimited ? '' : container.memory;
+  $('#lm-memory').placeholder = container.memoryDefault;
+  $('#lm-processes').value = container.processes;
+  $('#lm-hint').textContent = `Memory: a size such as 16g or 1536m, at least ${limits.minimum.memory}.${total} Processes: at least ${limits.minimum.processes}.`;
+  $('#lm-none').checked = container.unlimited;
+  $('#lm-warning').textContent = limits.warning;
+  $('#lm-understand').checked = false;
+  $('#lm-error').textContent = '';
+
+  showNoLimit();
+  $('#limits-modal').classList.remove('hidden');
+  $('#lm-memory').focus();
+}
+
+/**
+ * Show what "No memory limit" means while it is ticked: the warning, and,
+ * when it would take a limit away, the box to tick that this is understood,
+ * without which Save does nothing.
+ */
+function showNoLimit() {
+  const none = $('#lm-none').checked;
+  const takesAway = none && !limitsOf(state.limitsDialog).unlimited;
+
+  $('#lm-memory').disabled = none;
+  $('#lm-warning').hidden = !none;
+  $('#lm-understand-row').hidden = !takesAway;
+  $('#lm-save').disabled = takesAway && !$('#lm-understand').checked;
+}
+
+/** Close the limits dialog, with nothing changed. */
+function closeLimitsDialog() {
+  state.limitsDialog = null;
+  $('#limits-modal').classList.add('hidden');
+}
+
+/**
+ * Save the dialog's limits; what the CLI says is shown in the dialog when
+ * it refuses them (too little memory, a number that isn't one).
+ */
+async function saveLimits() {
+  const key = state.limitsDialog;
+  if (!key || $('#lm-save').disabled) {
+    return;
+  }
+
+  const memory = $('#lm-none').checked ? 'none' : $('#lm-memory').value.trim();
+  const processes = $('#lm-processes').value.trim();
+
+  $('#lm-save').disabled = true;
+  try {
+    state.data = await api.invoke('limits:set', key, memory || null, processes || null);
+  } catch (error) {
+    $('#lm-error').textContent = errorText(error);
+    showNoLimit();
+    return;
+  }
+
+  closeLimitsDialog();
+  render();
+  reportOutcome(CHANGE_OUTCOME);
+  refreshStatus();
+}
+
+$('#lm-none').onchange = () => {
+  // Unticked with nothing in the box: the default limit, to keep or change.
+  if (!$('#lm-none').checked && !$('#lm-memory').value.trim()) {
+    $('#lm-memory').value = limitsOf(state.limitsDialog).memoryDefault;
+  }
+  showNoLimit();
+};
+$('#lm-understand').onchange = showNoLimit;
+$('#lm-save').onclick = saveLimits;
+$('#lm-cancel').onclick = closeLimitsDialog;
+$('#limits-modal').onkeydown = (event) => {
+  if (event.key === 'Enter' && event.target.tagName === 'INPUT' && event.target.type !== 'checkbox') {
+    saveLimits();
+  }
+};
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.limitsDialog) {
+    closeLimitsDialog();
+  }
+});
+
 /** Open VS Code in the browser, at the URL the VS Code container gave. */
 function openVscode() {
   if (state.vscodeUrl) {
@@ -1352,13 +1494,14 @@ function emptyServiceList() {
 }
 
 /**
- * The Overview: the profile's containers beside VS Code and the devices of
- * this computer it may use, what it is built around, and counts for the rest.
+ * The Overview: the profile's containers and their limits beside VS Code
+ * and the devices of this computer it may use, what it is built around, and
+ * counts for the rest.
  */
 function overview() {
   return `
     <div class="overview">
-      <div class="grid cols-2">${profileCard()}<div class="overview-side">${vscodeCard()}${devicesCard()}</div></div>
+      <div class="grid cols-2"><div class="overview-side">${profileCard()}${limitsCard()}</div><div class="overview-side">${vscodeCard()}${devicesCard()}</div></div>
       ${languagesCard()}
       <div class="grid cols-4">${extensionsCount()}${otherCounts()}</div>
     </div>`;
@@ -1446,6 +1589,40 @@ function deviceRow(device, busy) {
     `<div class="device-row${locked ? ' unavailable' : ''}">` +
     `<div class="device-text"><b>${esc(device.name)}</b> <span class="mono muted small">${esc(device.key)}</span><div class="muted small">${esc(note)}</div></div>` +
     `<label class="switch" title="${esc(help)}"><input type="checkbox" data-device="${esc(device.key)}" ${device.enabled ? 'checked' : ''} ${locked ? 'disabled' : busy}><span></span></label></div>`
+  );
+}
+
+/**
+ * The Overview's Limits card: how much memory, and how many processes, the
+ * VS Code container and the Docker daemon may use, each with Change… for
+ * the limits dialog; and how much memory this computer's Docker has, when
+ * it can say. No memory limit is marked: it weakens the sandbox.
+ */
+function limitsCard() {
+  const limits = state.data.limits;
+  const busy = state.running ? 'disabled' : '';
+  const rows = limits.containers.map((container) => limitRow(container, busy)).join('');
+  const total = limits.memory ? `this computer has ${sizeWords(limits.memory)} of memory` : '';
+
+  return `
+      <div class="card" id="limits-card">
+        <div class="card-head"><h2>Limits</h2><span class="muted small">${esc(total)}</span></div>
+        <div class="device-list">${rows}</div>
+      </div>`;
+}
+
+/** One container's row on the Limits card: its name, its memory and processes, and Change…. */
+function limitRow(container, busy) {
+  const memory = container.unlimited
+    ? '<span class="badge bad">no memory limit</span>'
+    : esc(`${container.memoryBytes ? sizeWords(container.memoryBytes) : container.memory} of memory`);
+  const off = container.key === 'docker' && !state.data.docker ? ' · off: it has these when switched on' : '';
+  const note = `${memory} · ${esc(container.processes)} processes${esc(off)}`;
+
+  return (
+    `<div class="device-row" data-limit-row="${esc(container.key)}">` +
+    `<div class="device-text"><b>${esc(container.name)}</b> <span class="mono muted small">${esc(container.key)}</span><div class="muted small">${note}</div></div>` +
+    `<button class="btn small" data-limits="${esc(container.key)}" title="Change the ${esc(container.name)}'s memory and process limits" ${busy}>Change…</button></div>`
   );
 }
 
@@ -2589,7 +2766,7 @@ function bindImage() {
   }
 }
 
-/** The Overview's Docker daemon and device switches, Copy button and container rows. */
+/** The Overview's Docker daemon and device switches, limits buttons, Copy button and container rows. */
 function bindOverview() {
   each('[data-docker]', (toggle) => {
     // The switch sits on the daemon's row, which opens its logs: a click on
@@ -2648,6 +2825,10 @@ function bindOverview() {
   if (changePort) {
     changePort.onclick = openPortDialog;
   }
+
+  each('[data-limits]', (button) => {
+    button.onclick = () => openLimitsDialog(limitsOf(button.dataset.limits));
+  });
 
   each('[data-logs]', (row) => {
     row.onclick = () => openLogs(row.dataset.logs);
@@ -3146,12 +3327,21 @@ async function waitUntil(condition, milliseconds) {
 }
 
 /**
- * What a view must show once it is open: the Languages / Tools view its
+ * What a view must show once it is open: the Overview the Limits card with
+ * a row and a Change… for each container, the Languages / Tools view its
  * name and a card for every language and tool, the Image view the Ubuntu
  * packages card with its form first, the Extensions view its groups and
  * its form.
  */
 function checkView(view, errors) {
+  if (view === 'overview') {
+    const rows = [...document.querySelectorAll('#limits-card [data-limit-row]')].map((row) => row.dataset.limitRow);
+    const buttons = document.querySelectorAll('#limits-card [data-limits]').length;
+    if (rows.join(',') !== 'vscode,docker' || buttons !== 2) {
+      errors.push(`the Overview's Limits card has rows for ${rows.join(', ') || 'nothing'} and ${buttons} Change… buttons`);
+    }
+  }
+
   if (view === 'langs') {
     const label = $('.nav-item[data-view="langs"]').textContent;
     if (!label.endsWith('Languages / Tools') || $('#view-title').textContent !== 'Languages / Tools') {
@@ -3442,6 +3632,93 @@ async function checkDevices(errors) {
   }
 }
 
+/**
+ * The Limits card and its dialog, through the bridge and the CLI for real:
+ * a row per container with its processes as the CLI says them; the dialog
+ * with the container's limits in, and, once No memory limit is ticked, the
+ * warning and a Save locked until the box is ticked too; limits the CLI
+ * refuses (too little memory, processes that aren't a number), said in
+ * the dialog; then real changes, there and back: a new
+ * memory limit, no memory limit, which the header marks as weakening the
+ * sandbox, and the defaults again, which leave the profile as it was.
+ */
+async function checkLimits(errors) {
+  const limits = state.data.limits;
+  if (!limits || limits.containers.map((container) => container.key).join(',') !== 'vscode,docker') {
+    errors.push(`the profile's limits are ${JSON.stringify(limits)}`);
+    return;
+  }
+
+  for (const container of limits.containers) {
+    const row = $(`#limits-card [data-limit-row="${container.key}"]`);
+    if (!row || !row.textContent.includes(`${container.processes} processes`)) {
+      errors.push(`the Limits card does not say the ${container.key} container's limits: ${row ? row.textContent : 'no row'}`);
+    }
+  }
+
+  const vscode = limitsOf('vscode');
+  openLimitsDialog(vscode);
+  if ($('#limits-modal').classList.contains('hidden') || $('#lm-memory').value !== vscode.memory || $('#lm-processes').value !== vscode.processes) {
+    errors.push(`the limits dialog opens with ${$('#lm-memory').value} and ${$('#lm-processes').value}, not the VS Code container's`);
+  }
+
+  $('#lm-none').click();
+  if ($('#lm-warning').hidden || $('#lm-warning').textContent !== limits.warning || !$('#lm-memory').disabled) {
+    errors.push('No memory limit does not show the warning, or leaves the memory box to type in');
+  }
+  if (!$('#lm-save').disabled) {
+    errors.push('No memory limit can be saved before its box is ticked');
+  }
+  $('#lm-understand').click();
+  if ($('#lm-save').disabled) {
+    errors.push("ticking the limits dialog's box does not let it be saved");
+  }
+
+  $('#lm-none').click();
+  $('#lm-memory').value = '8m';
+  await saveLimits();
+  if ($('#limits-modal').classList.contains('hidden') || !$('#lm-error').textContent.includes('too little memory')) {
+    errors.push(`a memory limit too small to start with: "${$('#lm-error').textContent}"`);
+  }
+  $('#lm-memory').value = vscode.memory;
+  $('#lm-processes').value = 'lots';
+  await saveLimits();
+  if ($('#limits-modal').classList.contains('hidden') || !$('#lm-error').textContent.includes('is not a number of processes')) {
+    errors.push(`a number of processes that isn't one: "${$('#lm-error').textContent}"`);
+  }
+
+  $('#lm-cancel').click();
+  if (!$('#limits-modal').classList.contains('hidden') || state.limitsDialog) {
+    errors.push('Cancel does not close the limits dialog');
+  }
+
+  const docker = limitsOf('docker');
+  try {
+    state.data = await api.invoke('limits:set', 'vscode', '16g', null);
+    if (limitsOf('vscode').memory !== '16g' || !state.data.lastResults[0].changed) {
+      errors.push(`limits:set vscode 16g: ${state.data.lastResults[0].message}`);
+    }
+
+    state.data = await api.invoke('limits:set', 'docker', 'none', null);
+    render();
+    if (!limitsOf('docker').unlimited || $('#weakened').hidden || !$('#weakened').textContent.includes('no memory limit')) {
+      errors.push(`no memory limit on the Docker daemon is not marked in the header: "${$('#weakened').textContent}"`);
+    }
+
+    state.data = await api.invoke('limits:set', 'vscode', vscode.memoryDefault, null);
+    state.data = await api.invoke('limits:set', 'docker', docker.memoryDefault, null);
+    render();
+    if (state.data.limits.containers.some((container) => container.memory !== container.memoryDefault)) {
+      errors.push(`the default limits back: ${JSON.stringify(state.data.limits.containers)}`);
+    }
+    if (!$('#weakened').hidden && !state.data.devices.some((device) => device.enabled)) {
+      errors.push("the header's weakened mark stays with every memory limit back");
+    }
+  } catch (error) {
+    errors.push(`limits:set: ${errorText(error)}`);
+  }
+}
+
 /** Whether *element* is on the screen: shown, not merely in the page. */
 function displayed(element) {
   return element.getClientRects().length > 0;
@@ -3586,8 +3863,10 @@ async function smoke() {
     errors.push('the Docker daemon switch does not show the profile state');
   }
 
-  // So must the devices of this computer it may use, beside it.
+  // So must the devices of this computer it may use, beside it, and the
+  // containers' limits.
   await checkDevices(errors);
+  await checkLimits(errors);
 
   // The logs dialog, through the bridge and the CLI for real (the smoke
   // run's profile has no containers, so the log is empty, not an error).

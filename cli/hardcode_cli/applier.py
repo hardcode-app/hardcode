@@ -3,12 +3,12 @@ Changes that recreate containers, made a few seconds after the last one.
 
 A change to a running profile that its containers take only by being
 recreated (VS Code's port, a forward, a mount, the Docker daemon on or off,
-a device, a new VS Code token) returns as soon as it is checked and its
-files are written, saying which containers restart, and when. They are
-recreated by a process of its own, ``hardcode _applier``, which the change
-starts when the profile has none: ``QUIET_SECONDS`` after the profile's last
-such change, all of them at once. A change made meanwhile pushes the time
-out, and adds its containers.
+a device, a container's limits, a new VS Code token) returns as soon as it
+is checked and its files are written, saying which containers restart, and
+when. They are recreated by a process of its own, ``hardcode _applier``,
+which the change starts when the profile has none: ``QUIET_SECONDS`` after
+the profile's last such change, all of them at once. A change made
+meanwhile pushes the time out, and adds its containers.
 
 What waits, and what became of the last changes, is in the profile's
 ``changes.json`` (``Waiting``), which ``ps`` and the app read; what the
@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, ContextManager, Optional
 
-from . import devices, envfile, profiles
+from . import devices, envfile, limits, profiles
 
 # How long a profile must go without a change before the containers its
 # changes recreate are recreated, and how often the time is looked at
@@ -59,7 +59,7 @@ COMMAND = "_applier"
 
 # The settings in the profile's .env that changes made here write, and the
 # files: what goes back when they can't be made.
-ENV_KEYS = ("VSCODE_PORT", "ENABLE_DOCKER", devices.ENV_KEY)
+ENV_KEYS = ("VSCODE_PORT", "ENABLE_DOCKER", devices.ENV_KEY, *limits.ENV_KEYS)
 FILES = ("compose.override.yaml", devices.FRAGMENT)
 
 # How long the applier's log may grow before its older half goes.

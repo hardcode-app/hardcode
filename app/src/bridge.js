@@ -124,7 +124,11 @@
    * `rebuildNeeded` and `rebuildReasons` whether the image was built with
    * the profile's languages, packages and steps, and what differs;
    * `devices` each device of this computer the VS Code container may be
-   * given ({key, name, summary, warning, enabled, available, reason}).
+   * given ({key, name, summary, warning, enabled, available, reason});
+   * `limits` the VS Code container's and the Docker daemon's memory and
+   * process limits ({containers: [{key, name, memory, memoryBytes,
+   * unlimited, processes, memoryDefault, processesDefault}], memory: how
+   * much this computer's Docker has, or null; minimum, warning}).
    */
   async function refresh() {
     state = await cli(['show']);
@@ -148,6 +152,7 @@
       rebuildReasons: state.rebuildReasons,
       docker: state.docker,
       devices: state.devices,
+      limits: state.limits,
       busy: null,
     };
   }
@@ -417,6 +422,18 @@
     async 'device:set'(key, enabled) {
       const confirmed = enabled ? ['--yes'] : [];
       return withResults(await cli(['device', enabled ? 'on' : 'off', ...confirmed, '--', key]));
+    },
+
+    // A container's limits: vscode or docker, its memory (a size such as
+    // 16g, or "none" for no limit) and its number of processes, either one
+    // null to leave it as it is. No memory limit weakens the sandbox: the
+    // page asks first, with the warning, so it is passed --yes. One profile
+    // at a time, always.
+    async 'limits:set'(container, memory, processes) {
+      const memoryArgs = memory ? [`--memory=${memory}`] : [];
+      const processArgs = processes ? [`--processes=${processes}`] : [];
+      const confirmed = memory === 'none' ? ['--yes'] : [];
+      return withResults(await cli(['limit', ...memoryArgs, ...processArgs, ...confirmed, '--', container]));
     },
 
     // -- the stack

@@ -178,6 +178,9 @@ host**, and read-only to `rw`. Nothing is allowed until you add it.
 - **Leave devices off.** A device you give a profile (KVM, a GPU) is a
   way out of the sandbox if it has a bug. Give one only to a profile for
   that work, and switch it off when you're done.
+- **Keep the memory limits.** When a sandbox needs more memory, give it
+  more rather than none: without a limit, code in it can take all of
+  your computer's memory ([memory and processes](profiles.md#memory-and-processes)).
 - Use one profile per level of trust: a client's code in its own profile
   with its own allowlist, an experiment with a tool you don't trust in
   another. Profiles don't share containers, networks, storage or

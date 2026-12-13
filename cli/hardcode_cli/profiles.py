@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional
 
-from . import allowlist, devices, dockerfile, envfile, lan, langs, override, stack, yamlio
+from . import allowlist, devices, dockerfile, envfile, lan, langs, limits, override, stack, yamlio
 
 # A DNS label of up to 32 characters, because the name ends up in container
 # and resource names. The admin and the CRD also want a leading letter
@@ -384,7 +384,9 @@ def create(
     A copy also gets its source's ``image/`` folder, its own Dockerfile
     steps, when it has one; a profile from the template has none. It gets
     none of its source's devices: each one weakens the sandbox, and is
-    turned on for a profile of its own, with its warning.
+    turned on for a profile of its own, with its warning. It keeps its
+    source's limits, but not a memory limit switched off, which weakens
+    the sandbox the same way: there, it has compose.yaml's.
     """
     if not valid_name(name):
         raise ProfileError(f"'{name}' is not a valid profile name ({NAME_RULE})")
@@ -435,6 +437,12 @@ def create(
 
         # A device weakens the sandbox: one profile's choice isn't another's.
         envfile.unset(target / ".env", devices.ENV_KEY)
+
+        # So does a memory limit switched off.
+        copied = envfile.read(target / ".env")
+        for key in limits.MEMORY_KEYS:
+            if limits.unlimited(copied.get(key, "")):
+                envfile.unset(target / ".env", key)
 
     port, subnet = _assign_network(root, name, target / ".env", warn, taken_subnets)
 

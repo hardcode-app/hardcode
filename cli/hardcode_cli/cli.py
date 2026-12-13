@@ -28,6 +28,7 @@ from . import (
     home,
     lan,
     langs,
+    limits,
     override,
     packages,
     profiles,
@@ -63,6 +64,8 @@ hardcode [-p NAME | --all] [--json] [--config DIR] <command> [args]
   docker on|off  (--all)    the Docker daemon beside the VS Code container (off: nothing privileged, no docker)
   devices                 this computer's devices the VS Code container may use (kvm, gpu, nvidia), on or off
   device on|off <name> [--yes]  switch one on (it weakens the sandbox: asks first, or --yes) or off
+  limits                  the memory and process limits of the VS Code container and the Docker daemon
+  limit vscode|docker [--memory SIZE|none] [--processes N] [--yes]  (none weakens the sandbox: asks first, or --yes)
   blocked [--since 30m]   what the proxy refused                     show     everything about the profile (--json)
 """
 
@@ -95,6 +98,7 @@ USER_ERRORS = (
     packages.PackageError,
     dockerfile.DockerfileError,
     devices.DeviceError,
+    limits.LimitError,
     ComposeError,
     yamlio.YamlError,
 )
@@ -850,6 +854,81 @@ def cmd_device(app: App, args: argparse.Namespace) -> int:
     return 1 if declined else code
 
 
+def cmd_limits(app: App, args: argparse.Namespace) -> int:
+    """
+    How much memory, and how many processes, the profile's VS Code container
+    and its Docker daemon may use, and how much memory this computer's
+    Docker has.
+    """
+    ops = app.ops(args.profile)
+    found = ops.limits()
+
+    if app.json_output:
+        app.out(json.dumps(found, indent=2))
+        return 0
+
+    docker_on = ops.compose.docker_enabled()
+
+    app.out(f"{'':<8}{'memory':<18}processes")
+    for row in found["containers"]:
+        memory = "no limit" if row["unlimited"] else row["memory"]
+        if not row["unlimited"] and limits.same_memory(row["memory"], row["memoryDefault"]):
+            memory += " (default)"
+
+        processes = row["processes"]
+        if limits.same_processes(processes, row["processesDefault"]):
+            processes += " (default)"
+
+        note = "   (off: it has them when switched on)" if row["key"] == "docker" and not docker_on else ""
+        app.out(f"{row['key']:<8}{memory:<18}{processes}{note}")
+
+    if found["memory"]:
+        app.out(f"\nthis computer's Docker has {limits.gib_text(found['memory'])} of memory")
+
+    off = [row for row in found["containers"] if row["unlimited"]]
+    for row in off:
+        app.out(
+            f"\nno memory limit on the {row['name']}, which weakens the sandbox "
+            f"(hardcode -p {args.profile} limit {row['key']} --memory {row['memoryDefault']} puts one back)"
+        )
+
+    return 0
+
+
+def cmd_limit(app: App, args: argparse.Namespace) -> int:
+    """
+    limit vscode|docker: a container's memory limit, its process limit, or
+    both. No memory limit says first, on a terminal, what that gives code in
+    the sandbox, and asks; without a terminal (the app, a script, --json) it
+    needs --yes, and refuses without it. Anything else asks nothing.
+    """
+    declined: list[str] = []
+
+    def confirm(container: limits.Container) -> bool:
+        if args.yes:
+            return True
+
+        if app.ask is None:
+            raise limits.LimitError(
+                f"no memory limit on the {container.name} weakens the sandbox, and there is no terminal to ask "
+                f"on: hardcode -p {args.profile} limit {container.key} --memory none --yes, once you have read why "
+                "(hardcode limits --json says)"
+            )
+
+        app.err(f"No memory limit on profile '{args.profile}''s {container.name} weakens its sandbox. {limits.WARNING}")
+        answer = app.ask(f"Take the {container.name}'s memory limit away for profile '{args.profile}'? [y/N] ")
+
+        agreed = answer.strip().lower() in ("y", "yes")
+        if not agreed:
+            declined.append(container.key)
+        return agreed
+
+    code = _for_each(app, args, lambda ops: ops.set_limits(args.container, args.memory, args.processes, confirm))
+
+    # A no is the user's, as it is for a device: not done.
+    return 1 if declined else code
+
+
 def cmd_allowlist(app: App, args: argparse.Namespace) -> int:
     """
     Without an action, every entry the profile's allowlist has; with one,
@@ -1026,8 +1105,12 @@ def cmd_rebuild(app: App, args: argparse.Namespace) -> int:
 def cmd_show(app: App, args: argparse.Namespace) -> int:
     """
     The profile's state: everything, for the app (``--json``), or a summary.
+    Its limits come with how much memory this computer's Docker has, which
+    only this asks Docker for.
     """
-    state = app.ops(args.profile).state()
+    ops = app.ops(args.profile)
+    state = ops.state()
+    state["limits"] = ops.limits()
     state["profiles"] = [
         {"name": name, "port": envfile.get(app.profile(name).env_file, "VSCODE_PORT")}
         for name in profiles.list_profiles(app.root)
@@ -1047,6 +1130,7 @@ def cmd_show(app: App, args: argparse.Namespace) -> int:
     extensions = [row["id"] for row in state["extensions"] if row["enabled"]]
     steps = state["dockerfile"]["path"] if state["dockerfile"]["exists"] else "none (HardCode's image as it is)"
     devices_on = [row["key"] for row in state["devices"] if row["enabled"]]
+    limit_words = [_limit_words(row) for row in state["limits"]["containers"]]
 
     app.out(f"profile {state['profile']}  (VS Code port {state['vscodePort']})")
     app.out("languages: " + (", ".join(languages) or "none"))
@@ -1059,8 +1143,18 @@ def cmd_show(app: App, args: argparse.Namespace) -> int:
     app.out("mounts:    " + (", ".join(mounts) or "none"))
     app.out("docker:      " + ("on" if state["docker"] else "off (no Docker daemon; nothing privileged)"))
     app.out("devices:   " + (f"{', '.join(devices_on)} (each weakens the sandbox)" if devices_on else "none"))
+    app.out("limits:    " + "; ".join(limit_words))
 
     return 0
+
+
+def _limit_words(row: dict) -> str:
+    """
+    One container's limits, as ``show`` says them: ``vscode 8g of memory,
+    4096 processes``, and no memory limit with what that does.
+    """
+    memory = "no memory limit (weakens the sandbox)" if row["unlimited"] else f"{row['memory']} of memory"
+    return f"{row['key']} {memory}, {row['processes']} processes"
 
 
 def cmd_blocked(app: App, args: argparse.Namespace) -> int:
@@ -1312,7 +1406,7 @@ def _add_image_commands(sub) -> None:
 
     show = sub.add_parser(
         "show",
-        help="the profile's allowlist, forwards, mounts, languages, packages, image and devices",
+        help="the profile's allowlist, forwards, mounts, languages, packages, image, devices and limits",
     )
     show.set_defaults(func=cmd_show)
 
@@ -1341,6 +1435,43 @@ def _add_device_commands(sub) -> None:
         help="on: don't ask (without a terminal, it is needed)",
     )
     device.set_defaults(func=cmd_device)
+
+
+def _add_limit_commands(sub) -> None:
+    """
+    ``limits``, and ``limit vscode|docker``: one profile's at a time, never
+    ``--all``, as devices are: how much of the computer each profile may
+    take is a choice made for it, and taking a memory limit away is asked
+    for one profile at a time.
+    """
+    limits_command = sub.add_parser(
+        "limits",
+        help="how much memory, and how many processes, the VS Code container and the Docker daemon may use",
+    )
+    limits_command.set_defaults(func=cmd_limits)
+
+    limit = sub.add_parser(
+        "limit",
+        help="change a container's memory limit or process limit (no memory limit weakens the sandbox)",
+    )
+    limit.add_argument("container", choices=list(limits.KEYS), help="vscode, or docker: the Docker daemon")
+    limit.add_argument(
+        "--memory",
+        metavar="SIZE",
+        help=f"a size such as 16g or 1536m, at least {limits.MIN_MEMORY_TEXT}; none: no limit (asks first)",
+    )
+    limit.add_argument(
+        "--processes",
+        metavar="N",
+        help=f"how many processes it may run, from {limits.MIN_PROCESSES} to {limits.MAX_PROCESSES}",
+    )
+    limit.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="--memory none: don't ask (without a terminal, it is needed)",
+    )
+    limit.set_defaults(func=cmd_limit)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1372,6 +1503,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_network_commands(sub)
     _add_image_commands(sub)
     _add_device_commands(sub)
+    _add_limit_commands(sub)
 
     return parser
 

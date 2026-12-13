@@ -106,6 +106,22 @@
       <div class="modal-actions"><button class="btn" id="dm-cancel">Cancel</button><button class="btn danger" id="dm-confirm" disabled>Turn it on</button></div>
     </div>
   </div>
+  <div id="limits-modal" class="modal hidden">
+    <div class="modal-card limits-card">
+      <h2 id="lm-title">Limits</h2>
+      <p class="muted small" id="lm-summary"></p>
+      <div class="form-row">
+        <div class="field grow"><label for="lm-memory">Memory</label><input type="text" id="lm-memory" class="mono" autocomplete="off"></div>
+        <div class="field grow"><label for="lm-processes">Processes</label><input type="text" id="lm-processes" class="mono" inputmode="numeric" autocomplete="off"></div>
+      </div>
+      <div class="muted small" id="lm-hint"></div>
+      <label class="check"><input type="checkbox" id="lm-none"> No memory limit</label>
+      <div class="callout" id="lm-warning" hidden></div>
+      <label class="check" id="lm-understand-row" hidden><input type="checkbox" id="lm-understand"> I understand this weakens the sandbox</label>
+      <div class="form-error" id="lm-error"></div>
+      <div class="modal-actions"><button class="btn" id="lm-cancel">Cancel</button><button class="btn primary" id="lm-save">Save</button></div>
+    </div>
+  </div>
   <div id="logs-modal" class="modal hidden">
     <div class="modal-card logs-card">
       <div class="logs-head">
