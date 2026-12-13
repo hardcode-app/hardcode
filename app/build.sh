@@ -132,15 +132,23 @@ bundle() {
   # Arguments after -- go to cargo build.
   (cd "$ROOT/app" && XDG_CACHE_HOME="$TOOLS_CACHE" LDAI_RUNTIME_FILE="$runtime" cargo tauri build "${configs[@]}" -- --locked)
 
-  # Afterwards, nothing but those and the two plugin scripts the CLI carries:
-  # anything else is a tool it fetched itself (a newer CLI naming a new
-  # one), unchecked, so the bundle is refused until that tool is pinned.
+  # Afterwards, nothing but those, the two plugin scripts the CLI carries,
+  # and Tauri's GStreamer plugin: anything else is a tool it fetched itself
+  # (a newer CLI naming a new one), unchecked, so the bundle is refused
+  # until that tool is pinned. The GStreamer plugin, which the bundler puts
+  # in the deb and rpm, is the one download that is checked: against the
+  # SHA-256 the CLI itself pins, so the pinned CLI pins it too. The app
+  # never loads it: only with Tauri's asset protocol, which it is built without.
+  # Every file, folders' included, as a path in the tools folder.
   local fetched
   fetched="$(
     cd "$tools" \
-      && ls -A \
-      | grep -vxF -f <(ls -A /opt/tauri-tools) \
-      | grep -vxF -e linuxdeploy-plugin-gtk.sh -e linuxdeploy-plugin-gstreamer.sh \
+      && find . ! -type d -printf '%P\n' \
+      | grep -vxF -f <(cd /opt/tauri-tools && find . ! -type d -printf '%P\n') \
+      | grep -vxF \
+        -e linuxdeploy-plugin-gtk.sh \
+        -e linuxdeploy-plugin-gstreamer.sh \
+        -e "gstreamer-1.0/$(uname -m)/libgsttauriasset.so" \
       || true
   )"
   if [ -n "$fetched" ]; then

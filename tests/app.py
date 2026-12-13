@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import tomllib
 from pathlib import Path
 from typing import Iterator
 
@@ -253,6 +254,46 @@ def check_updater(suite: Suite) -> None:
     suite.check("the debug build is built again without it", rebuilt.ok, rebuilt.tail(40))
 
 
+# The installers the app is bundled as, on Linux, macOS and Windows: listed,
+# so that a newer Tauri CLI's "all" can't add one (2.13's adds Arch's).
+BUNDLE_TARGETS = ["deb", "rpm", "appimage", "app", "dmg", "msi", "nsis"]
+
+
+def check_bundle(suite: Suite) -> None:
+    """
+    What the app is bundled as, and what the bundle takes from Tauri: the
+    installers listed, none added by a newer CLI; the GStreamer plugin the
+    bundler puts in the deb and rpm accepted by app/build.sh at its one
+    path, as the bundler's own download, checked against the SHA-256 the
+    pinned CLI carries; and the asset protocol, the only thing that would
+    load that plugin, left out of the app.
+    """
+    config = json.loads((APP / "tauri.conf.json").read_text(encoding="utf-8"))
+    targets = config["bundle"]["targets"]
+    suite.check("the bundle's installers are listed, not all of them", targets == BUNDLE_TARGETS, json.dumps(targets))
+
+    script = (ROOT / "app" / "build.sh").read_text(encoding="utf-8")
+    suite.check(
+        "app/build.sh accepts the bundler's GStreamer plugin at its one path, and nothing else beside the pinned tools",
+        '-e "gstreamer-1.0/$(uname -m)/libgsttauriasset.so"' in script and "find . ! -type d" in script,
+    )
+
+    # The asset protocol: a feature of the tauri crate, and a setting.
+    manifest = tomllib.loads((APP / "Cargo.toml").read_text(encoding="utf-8"))
+    features = manifest["dependencies"]["tauri"].get("features", [])
+    configs = [APP / "tauri.conf.json", APP / "tauri.release.conf.json"]
+    enabled = [
+        path.name
+        for path in configs
+        if json.loads(path.read_text(encoding="utf-8")).get("app", {}).get("security", {}).get("assetProtocol")
+    ]
+    suite.check(
+        "the app is built without the asset protocol, so the GStreamer plugin is never loaded",
+        "protocol-asset" not in features and not enabled,
+        f"tauri features {features}; assetProtocol set in {enabled}",
+    )
+
+
 def check_appimage_runtime(suite: Suite) -> None:
     """
     The runtime the app's AppImage starts with is the build image's, taken
@@ -333,6 +374,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("updater")
     check_updater(suite)
+
+    suite.section("the bundle")
+    check_bundle(suite)
 
     suite.section("the AppImage's runtime")
     check_appimage_runtime(suite)

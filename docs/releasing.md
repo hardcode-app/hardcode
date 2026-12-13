@@ -93,7 +93,18 @@ the plugin's appimagetool would otherwise download from type2-runtime's
 moving `continuous` release: the build image takes it out of the pinned
 plugin (`images/build/appimage-runtime.sh`), clearing what the plugin's
 own build wrote into it (its update information, digest and signature),
-and `app/build.sh` hands it over (`LDAI_RUNTIME_FILE`). A tagged release is published with `gh` on the
+and `app/build.sh` hands it over (`LDAI_RUNTIME_FILE`).
+
+The one download `app/build.sh bundle` lets the CLI make is Tauri's
+GStreamer plugin, which the bundler puts in the `.deb` and `.rpm` since
+Tauri CLI 2.13 (`/usr/lib/HardCode/gstreamer-1.0`), for audio and video
+over Tauri's asset protocol. The bundler checks it against the SHA-256
+the CLI carries, so the pinned CLI pins it too, and the app, built
+without that protocol, never loads it. The installers are listed in
+`tauri.conf.json` (the `.deb`, `.rpm` and AppImage; the macOS app and
+`.dmg`; the MSI and NSIS setup), so a newer CLI can't add one.
+
+A tagged release is published with `gh` on the
 runner, at the tag that was pushed (`--verify-tag`): no third-party action
 runs in a job that can write.
 
