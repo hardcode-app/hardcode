@@ -50,6 +50,14 @@ workflow built it from this commit (`actions/attest-build-provenance`):
 for an image. Only the repository's admins can push a `v*` tag, and no one
 can move or delete one (the *release tags* ruleset).
 
+Nothing is published until the images and the chart it pushed can be
+pulled by anyone, without a token, as a cluster or `helm install` pulls
+them: the *Public, as published* job asks the registry for each, as is
+(`release/release.py public`), and the release (or development build)
+waits for it. GHCR makes a package private as it is first pushed, whatever
+the repository's visibility, so a new image stops the build here until it
+is made public ([the repository's settings](development.md#repository-settings)).
+
 The release's description is [`release/notes.md`](../release/notes.md)
 (how to install each of these), followed by GitHub's generated notes: the
 pull requests merged since the last release, Dependabot's under their own

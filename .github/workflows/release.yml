@@ -492,6 +492,34 @@ jobs:
           name: chart
           path: dist/*.tgz
 
+  # The images and the chart, pulled as anyone would, without a token
+  # (release/release.py public): GHCR makes a package private as it is
+  # first pushed, whatever the repository's visibility, and a cluster or
+  # helm install can't pull it then. Neither a release nor a development
+  # build is published until they can.
+  public:
+    name: Public, as published
+    needs: [version, images, chart]
+    if: needs.version.outputs.image-tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-image
+        with:
+          cache: false
+      - name: Pull each image and the chart without a token
+        env:
+          PREFIX: ${{ needs.version.outputs.prefix }}
+          IMAGE_TAG: ${{ needs.version.outputs.image-tag }}
+          CHART: ${{ needs.version.outputs.chart }}
+          BUILD_ENV: PREFIX IMAGE_TAG CHART
+        run: images/build/run.sh release/release.py public --prefix "$PREFIX" --tag "$IMAGE_TAG" --chart "$CHART"
+
   # Known vulnerabilities in what the build is made from (the lock files)
   # and in the images that are HardCode's boundary, as published: squid,
   # the gateway, the admin, the Docker sidecar (Docker's image with
@@ -586,7 +614,7 @@ jobs:
     name: GitHub Release
     # After sign, which is skipped when the release has no updater.
     if: ${{ !failure() && !cancelled() && needs.version.outputs.version != '' }}
-    needs: [version, images, app-linux, app-native, cli-linux, cli-native, chart, sign, scan]
+    needs: [version, images, app-linux, app-native, cli-linux, cli-native, chart, public, sign, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -661,7 +689,7 @@ jobs:
   dev-release:
     name: Development build
     if: needs.version.outputs.dev == 'true'
-    needs: [version, images, app-linux, app-native, cli-linux, cli-native, chart, scan]
+    needs: [version, images, app-linux, app-native, cli-linux, cli-native, chart, public, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # One replacement at a time.

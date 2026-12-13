@@ -8,3 +8,9 @@ type: application
 version: 0.1.0
 appVersion: "0.1.0"
 keywords: [vscode, claude, sandbox, devcontainer, squid, egress]
+# Where the chart comes from: helm push labels the chart with it in the
+# registry (org.opencontainers.image.source, from the first source), which
+# GHCR links the chart's package to the repository by.
+home: https://github.com/hardcode-app/hardcode
+sources:
+  - https://github.com/hardcode-app/hardcode

@@ -31,6 +31,10 @@ The steps of a release that aren't a build: the release workflow
         the development build's description, from release/dev-notes.md
     release/release.py checksums DIR
         DIR/SHA256SUMS, for every file in DIR
+    release/release.py public --prefix ghcr.io/OWNER/hardcode --tag TAG --chart VERSION
+        pull each image the build published at TAG, and its chart at VERSION,
+        without a token, as a cluster or helm install does: GHCR makes a
+        package private as it is first pushed, and nobody can pull it then
 
 Standard library only: it runs in the build image and on the macOS and
 Windows runners alike.
@@ -46,6 +50,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -114,6 +121,39 @@ PAGE = "https://github.com/{repository}/releases/tag/v{version}"
 # Where the app looks for the newest release: GitHub redirects "latest" to
 # the newest release that is neither a draft nor a prerelease.
 LATEST = "https://github.com/{repository}/releases/latest/download/latest.json"
+
+
+# The images a published build pushes (release.yml's images job), by name:
+# ghcr.io/<owner>/hardcode-<name>. Its chart is ghcr.io/<owner>/charts/hardcode.
+IMAGES = ("vscode", "squid", "gateway", "admin", "docker")
+
+# What a registry is asked for, whichever kind of manifest a reference has:
+# an image's index or manifest, or a chart's.
+MANIFESTS = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ]
+)
+
+# How a registry says where to get a token for a pull: the parameters of
+# `WWW-Authenticate: Bearer realm="...",service="...",scope="..."`.
+CHALLENGE = re.compile(r'(\w+)="([^"]*)"')
+
+# What a registry's refusal of an anonymous pull means: GHCR answers 401
+# for a private package, 403 for one that doesn't exist, and 404 for a tag a
+# package doesn't have.
+REFUSALS = {
+    401: "private",
+    403: "private, or no such package",
+    404: "no such tag",
+}
+
+# One HTTPS GET, given the URL and the headers: the status, the headers
+# (their names in lower case) and the body. Tests stand in for it.
+Fetch = Callable[[str, dict], tuple[int, dict, bytes]]
 
 
 class ReleaseError(Exception):
@@ -528,6 +568,91 @@ def checksums(directory: Path) -> str:
     return "".join(lines)
 
 
+def _fetch(url: str, headers: dict) -> tuple[int, dict, bytes]:
+    """
+    One HTTPS GET: the status, the headers (their names in lower case) and
+    the body. An error status is an answer like any other.
+    """
+    request = urllib.request.Request(url, headers=headers)
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, {key.lower(): value for key, value in response.headers.items()}, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, {key.lower(): value for key, value in error.headers.items()}, error.read()
+
+
+def pullable(reference: str, fetch: Fetch = _fetch) -> int:
+    """
+    Whether anyone can pull *reference* (``registry/name:tag``) without a
+    token, as a cluster or ``helm install`` does: its manifest, asked for
+    as is, then with the anonymous token the registry hands out when it
+    asks for one. The status the registry answered with: 200 when it can.
+
+    The token is only asked for at the realm the registry names, over
+    HTTPS; nothing of ours is sent anywhere.
+    """
+    registry, rest = reference.split("/", 1)
+    name, tag = rest.rsplit(":", 1)
+    url = f"https://{registry}/v2/{name}/manifests/{tag}"
+    accept = {"Accept": MANIFESTS}
+
+    status, headers, _ = fetch(url, accept)
+    if status != 401:
+        return status
+
+    # A registry that hands out tokens says where, for which service and
+    # scope (GHCR: its /token, for repository:<name>:pull).
+    challenge = headers.get("www-authenticate", "")
+    asked = dict(CHALLENGE.findall(challenge))
+    realm = asked.get("realm", "")
+    if not challenge.lower().startswith("bearer ") or not realm.startswith("https://"):
+        return status
+
+    query = urllib.parse.urlencode({key: asked[key] for key in ("service", "scope") if key in asked})
+    status, _, body = fetch(f"{realm}?{query}", {})
+    if status != 200:
+        return status
+
+    answer = json.loads(body)
+    token = answer.get("token") or answer.get("access_token") or ""
+    status, _, _ = fetch(url, {**accept, "Authorization": f"Bearer {token}"})
+
+    return status
+
+
+def check_public(prefix: str, tag: str, chart: str, fetch: Fetch = _fetch) -> list[str]:
+    """
+    Pull each image a build published under *prefix* (``ghcr.io/<owner>/hardcode``)
+    at *tag*, and its chart at version *chart*, as anyone would, without a
+    token (``pullable``): the references, all of them pulled. Raises naming
+    each that can't be, with its status, and what to do.
+
+    GHCR makes a package private as it is first pushed, whatever the
+    repository's visibility: a new image, or the chart in a new place,
+    can't be pulled by a cluster or ``helm install`` until someone makes it
+    public, and the build that pushed it mustn't be published as if it
+    could.
+    """
+    references = [f"{prefix}-{name}:{tag}" for name in IMAGES]
+    references.append(f"{prefix.rsplit('/', 1)[0]}/charts/hardcode:{chart}")
+
+    refused = []
+    for reference in references:
+        status = pullable(reference, fetch)
+        if status != 200:
+            refused.append(f"{reference} ({status}: {REFUSALS.get(status, 'the registry refused it')})")
+
+    if refused:
+        raise ReleaseError(
+            f"can't be pulled without a token: {'; '.join(refused)}. A package GHCR made private as it was "
+            "first pushed is made public in the organisation's Packages (the package, Package settings, Change "
+            "visibility); then run the build again"
+        )
+
+    return references
+
+
 def main(argv: list[str]) -> int:
     """
     The command line; see the module's docstring.
@@ -577,6 +702,11 @@ def main(argv: list[str]) -> int:
     command = commands.add_parser("checksums", help="DIR/SHA256SUMS")
     command.add_argument("directory", type=Path)
 
+    command = commands.add_parser("public", help="pull the build's images and chart without a token")
+    command.add_argument("--prefix", required=True)
+    command.add_argument("--tag", required=True)
+    command.add_argument("--chart", required=True)
+
     arguments = parser.parse_args(argv)
 
     try:
@@ -620,6 +750,10 @@ def main(argv: list[str]) -> int:
 
         elif arguments.command == "checksums":
             (arguments.directory / "SHA256SUMS").write_text(checksums(arguments.directory), encoding="utf-8")
+
+        elif arguments.command == "public":
+            for reference in check_public(arguments.prefix, arguments.tag, arguments.chart):
+                print(f"pulled without a token: {reference}")
 
     except (ReleaseError, OSError) as error:
         print(f"release.py: {error}", file=sys.stderr)

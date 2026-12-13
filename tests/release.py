@@ -7,10 +7,12 @@ latest.json the app's updater reads (from
 installers signed for real, with a throwaway key), the release's and the
 development build's descriptions, the checksums, the known vulnerabilities'
 section, whether a nightly run builds and when a development build is
-published, and what builds a release: the pinned BuildKit, the actions and
-secrets each job gets, and the macOS and Windows builds' toolchains. And the
-command as a release ships it, one file frozen with PyInstaller: an applier
-it starts in the background outlives it.
+published, that nothing is published before its images and chart can be
+pulled without a token (against a stand-in for GHCR), and what builds a
+release: the pinned BuildKit, the actions and secrets each job gets, and the
+macOS and Windows builds' toolchains. And the command as a release ships it,
+one file frozen with PyInstaller: an applier it starts in the background
+outlives it.
 """
 
 from __future__ import annotations
@@ -813,6 +815,132 @@ def check_nightly(suite: Suite) -> None:
     )
 
 
+class FakeRegistry:
+    """
+    A stand-in for GHCR, answering ``release.pullable``'s requests as GHCR
+    does: a manifest asked for without a token is refused with where to get
+    one; the token is handed out for a public package, refused (401) for a
+    private one and (403) for one that doesn't exist; and a public package's
+    manifest is there (200) for its tags, not (404) for others. Every
+    request is kept, with its headers.
+    """
+
+    def __init__(self, public: dict, private: tuple = (), realm: str = "https://registry.test/token"):
+        self.public = public  # name -> its tags
+        self.private = set(private)
+        self.realm = realm
+        self.requests: list[tuple[str, dict]] = []
+
+    def __call__(self, url: str, headers: dict) -> tuple[int, dict, bytes]:
+        self.requests.append((url, dict(headers)))
+
+        if url.startswith(self.realm):
+            scope = re.search(r"scope=repository%3A(.+)%3Apull", url).group(1).replace("%2F", "/")
+            if scope in self.private:
+                return 401, {}, b'{"errors": [{"code": "UNAUTHORIZED"}]}'
+            if scope not in self.public:
+                return 403, {}, b'{"errors": [{"code": "DENIED"}]}'
+            return 200, {}, json.dumps({"token": f"anonymous-{scope}"}).encode()
+
+        name, tag = re.match(r"https://registry\.test/v2/(.+)/manifests/(.+)$", url).groups()
+        if headers.get("Authorization") != f"Bearer anonymous-{name}":
+            challenge = f'Bearer realm="{self.realm}",service="registry.test",scope="repository:{name}:pull"'
+            return 401, {"www-authenticate": challenge}, b""
+
+        return (200 if tag in self.public[name] else 404), {}, b"{}"
+
+
+def check_public(suite: Suite) -> None:
+    prefix = "registry.test/owner/hardcode"
+    images = [f"owner/hardcode-{name}" for name in release.IMAGES]
+    everything = {name: ["sha-2c419ae"] for name in images}
+    everything["owner/charts/hardcode"] = ["1.2.3-dev.7"]
+
+    registry = FakeRegistry(everything)
+    pulled = release.check_public(prefix, "sha-2c419ae", "1.2.3-dev.7", registry)
+    suite.check(
+        "every image and the chart, pulled without a token",
+        pulled
+        == [f"registry.test/{name}:sha-2c419ae" for name in images]
+        + ["registry.test/owner/charts/hardcode:1.2.3-dev.7"],
+        str(pulled),
+    )
+    manifests = [headers for url, headers in registry.requests if "/manifests/" in url]
+    tokens = [url for url, _ in registry.requests if "/manifests/" not in url]
+    suite.check(
+        "each manifest is asked for as is, then with the anonymous token, fetched where the registry said",
+        manifests[0] == {"Accept": release.MANIFESTS}
+        and sum("Authorization" in headers for headers in manifests) == 6
+        and len(tokens) == 6
+        and all(url.startswith("https://registry.test/token?service=registry.test&scope=") for url in tokens),
+        "\n".join(url for url, _ in registry.requests),
+    )
+
+    # A new image GHCR made private as it was first pushed, a chart that
+    # wasn't pushed, and a tag an image doesn't have: each named, and why.
+    newly = dict(everything)
+    newly["owner/charts/hardcode"] = ["1.2.2-dev.6"]
+    try:
+        release.check_public(
+            prefix, "sha-2c419ae", "1.2.3-dev.7", FakeRegistry(newly, private={"owner/hardcode-docker"})
+        )
+        suite.check("a private image or a chart not there stops the build", False)
+    except release.ReleaseError as error:
+        message = str(error)
+        suite.check(
+            "a private image or a chart not there stops the build, each named with why",
+            "registry.test/owner/hardcode-docker:sha-2c419ae (401: private)" in message
+            and "registry.test/owner/charts/hardcode:1.2.3-dev.7 (404: no such tag)" in message
+            and "hardcode-vscode" not in message
+            and "Change visibility" in message,
+            message,
+        )
+
+    missing = {name: tags for name, tags in everything.items() if name != "owner/hardcode-admin"}
+    try:
+        release.check_public(prefix, "sha-2c419ae", "1.2.3-dev.7", FakeRegistry(missing))
+        suite.check("an image never pushed stops it too", False)
+    except release.ReleaseError as error:
+        suite.check(
+            "an image never pushed stops it too",
+            "hardcode-admin:sha-2c419ae (403: private, or no such package)" in str(error),
+            str(error),
+        )
+
+    # A realm that isn't HTTPS gets nothing: the refusal is the answer.
+    plain = FakeRegistry(everything, realm="http://registry.test/token")
+    suite.check(
+        "no token is asked for anywhere but over HTTPS",
+        release.pullable("registry.test/owner/hardcode-squid:sha-2c419ae", plain) == 401
+        and not any(url.startswith("http://") for url, _ in plain.requests),
+        "\n".join(url for url, _ in plain.requests),
+    )
+
+    # The workflow: what it pushes is what is checked, and nothing is
+    # published before the check passes.
+    jobs = workflow("release.yml")["jobs"]
+    pushed = [item["name"] for item in jobs["images"]["strategy"]["matrix"]["image"]]
+    public = jobs["public"]
+    run = step(public, "Pull each image and the chart without a token")["run"]
+    suite.check(
+        "the images the workflow pushes are the ones checked",
+        pushed == list(release.IMAGES),
+        f"pushed {pushed}, checked {list(release.IMAGES)}",
+    )
+    suite.check(
+        "the check runs after the images and the chart are pushed, whenever they are",
+        set(public["needs"]) == {"version", "images", "chart"}
+        and public["if"] == "needs.version.outputs.image-tag != ''"
+        and "release/release.py public" in run
+        and public["permissions"] == {"contents": "read"},
+        str(public),
+    )
+    suite.check(
+        "neither a release nor a development build is published before it passes",
+        "public" in jobs["release"]["needs"] and "public" in jobs["dev-release"]["needs"],
+    )
+
+
 def check_build_supply(suite: Suite) -> None:
     workflows = {name: workflow(name) for name in ("ci.yml", "release.yml", "dependencies.yml")}
     actions = sorted((ROOT / ".github" / "actions").glob("*/action.yml"))
@@ -998,6 +1126,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the nightly development build")
     check_nightly(suite)
+
+    suite.section("published images and chart, pulled without a token")
+    check_public(suite)
 
     suite.section("what builds a release")
     check_build_supply(suite)
