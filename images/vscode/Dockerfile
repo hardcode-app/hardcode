@@ -337,10 +337,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       api="https://update.code.visualstudio.com/api/versions/${VSCODE_VERSION}/${platform}/stable"; \
     fi \
  # Tried again, up to three times, when a download breaks off: --retry
- # alone doesn't retry one cut short midway (curl's error 18), which once
- # failed a development build. The checksum is still checked after.
+ # alone doesn't retry one cut short midway (curl's error 18), which failed
+ # a development build twice, 2 MiB into the .deb. The .deb's retries pick
+ # up where it broke off (-C -, which Microsoft's server serves as byte
+ # ranges). The checksum is still checked after.
  && meta="$(curl -fsSL --retry 3 --retry-all-errors "${api}")" \
- && curl -fsSLo /tmp/code.deb --retry 3 --retry-all-errors "$(jq -r .url <<<"${meta}")" \
+ && curl -fsSLo /tmp/code.deb -C - --retry 3 --retry-all-errors "$(jq -r .url <<<"${meta}")" \
  && echo "$(jq -r .sha256hash <<<"${meta}")  /tmp/code.deb" | sha256sum -c - \
  # Don't let the .deb add packages.microsoft.com: it isn't on the allowlist.
  && echo "code code/add-microsoft-repo boolean false" | debconf-set-selections \
