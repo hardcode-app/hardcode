@@ -39,12 +39,16 @@ ANNOTATION_TOKEN_ROTATED = f"{GROUP}/token-rotated-at"
 # The components whose pods a change of a profile can restart.
 WORKLOADS = ("vscode", "squid", "coredns")
 
-# Hard memory limits on every container: a runaway build, a misbehaving proxy
-# or a nested container must be OOM-killed, never allowed to eat the node.
-# The VS Code container's and the Docker sidecar's can be raised by the chart
-# (profileDefaults) and by a profile; squid's and CoreDNS's by the chart only
-# (profileDefaults.squidResources, .corednsResources), as the CRD has no
-# fields for them. Nothing can leave a limit out.
+# The operator's own resources for each container: requests, and a hard
+# memory limit, so that a runaway build, a misbehaving proxy or a nested
+# container is OOM-killed, never allowed to eat the node. The chart replaces
+# any of them (profileDefaults.<key>, the keys in effective_spec), and a
+# profile the VS Code container's and the Docker sidecar's (spec.resources,
+# .dockerResources); the CRD has no fields for the others. While these are
+# on, a block without a memory limit still gets one. The chart switches all
+# of this off (profileDefaults.builtInResources: false) for clusters that
+# run their pods without requests or limits on purpose: then each container
+# has exactly the resources configured for it, or none.
 VSCODE_RESOURCES = {"requests": {"cpu": "250m", "memory": "1Gi"}, "limits": {"memory": "8Gi"}}
 DOCKER_RESOURCES = {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"memory": "4Gi"}}
 SQUID_RESOURCES = {"requests": {"cpu": "50m", "memory": "128Mi"}, "limits": {"memory": "512Mi"}}
@@ -239,6 +243,18 @@ def pinned_image(spec: dict, key: str, name: str) -> str:
     return image
 
 
+def built_in_resources(defaults: Optional[dict] = None) -> bool:
+    """
+    Whether the operator gives containers resources of its own: the
+    built-in requests and memory limits (``VSCODE_RESOURCES`` and the
+    rest) where nothing is configured, and a memory limit on any block
+    without one. On unless the chart says ``false``
+    (``profileDefaults.builtInResources``); a profile's spec can't switch
+    it off.
+    """
+    return (defaults or {}).get("builtInResources") is not False
+
+
 def with_memory_limit(resources: Any, default: dict) -> dict:
     """
     *resources* as given, but never without a memory limit.
@@ -365,13 +381,25 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     The Docker sidecar's and CoreDNS's images have no built-in default: the
     chart pins them (``profileDefaults``), and they are None without one
     (``pinned_image`` refuses to render them).
+
+    Each container's resources are the profile's block, else the chart's,
+    else the operator's own; with those switched off
+    (``built_in_resources``), the profile's or the chart's block as it is,
+    else ``{}``: no requests and no limits.
     """
     spec = profile.get("spec") or {}
+    own_resources = built_in_resources(defaults)
 
     def pick(*keys: str, fallback: Any = None) -> Any:
         return _pick(spec, defaults or {}, *keys, fallback=fallback)
 
     def resources(key: str, built_in: dict) -> dict:
+        # Without the operator's own, exactly what is configured: nothing is
+        # added to it, not even a memory limit.
+        if not own_resources:
+            configured = pick(key, fallback={})
+            return copy.deepcopy(configured) if isinstance(configured, dict) else {}
+
         # A profile's resources without a memory limit inherit the chart's
         # (profileDefaults), and only without one there the built-in limit.
         inherited = with_memory_limit((defaults or {}).get(key), built_in)
@@ -422,6 +450,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "dockerResources": resources("dockerResources", DOCKER_RESOURCES),
         "squidResources": resources("squidResources", SQUID_RESOURCES),
         "corednsResources": resources("corednsResources", COREDNS_RESOURCES),
+        "renderAllowlistResources": resources("renderAllowlistResources", RENDER_RESOURCES),
+        "seedHomeResources": resources("seedHomeResources", SEED_RESOURCES),
         "env": spec.get("env") or {},
         "extraVolumes": spec.get("extraVolumes") or [],
         "extraVolumeMounts": spec.get("extraVolumeMounts") or [],
@@ -612,7 +642,7 @@ def _render_allowlist_init(build: _Build) -> dict:
         "image": spec["squidImage"],
         "imagePullPolicy": spec["imagePullPolicy"],
         "command": ["/usr/local/bin/allowlist-render"],
-        "resources": RENDER_RESOURCES,
+        "resources": spec["renderAllowlistResources"],
         "securityContext": {"runAsUser": 0},
         "env": [
             {"name": "UPSTREAM_DNS", "value": spec["upstreamDNS"]},
@@ -966,7 +996,7 @@ def _vscode_statefulset(build: _Build) -> dict:
         "imagePullPolicy": spec["imagePullPolicy"],
         "command": ["bash", "-c", SEED_HOME, "seed-home", build.home, "/mnt/home"],
         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000},
-        "resources": SEED_RESOURCES,
+        "resources": spec["seedHomeResources"],
         "volumeMounts": [{"name": "home", "mountPath": "/mnt/home"}],
     }
 

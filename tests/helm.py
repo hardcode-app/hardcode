@@ -17,6 +17,18 @@ BOOTSTRAP_ADMIN = ["--set", "admin.email=a@b.co", "--set", "admin.password=secre
 # The languages team-a is declared with.
 TEAM_A_LANGUAGES = ["python", "go"]
 
+# The profileDefaults keys of the containers' resources: the VS Code
+# container's, the Docker sidecar's, squid's, CoreDNS's, and the init
+# containers' (render-allowlist, seed-home).
+RESOURCE_KEYS = [
+    "resources",
+    "dockerResources",
+    "squidResources",
+    "corednsResources",
+    "renderAllowlistResources",
+    "seedHomeResources",
+]
+
 # Every object the chart renders with a bootstrap admin, an Ingress for the
 # admin, and two profiles. What a profile turns into (its ConfigMaps,
 # Services, pods, ...) is the operator's to create, not the chart's:
@@ -221,16 +233,18 @@ def check_rendered_objects(suite: Suite, documents: list[dict]) -> None:
     )
 
 
-def render_admin(*settings: str) -> tuple[harness.Output, list[dict]]:
+def render_admin(*settings: str, options: tuple[str, ...] = ()) -> tuple[harness.Output, list[dict]]:
     """
     The admin's Deployment and Secrets the chart renders with *settings*
-    (``--set`` values): the output, and the documents.
+    (``--set`` values), and helm's *options* besides (``--set-json``, ...):
+    the output, and the documents.
     """
     import yaml
 
     command = ["helm", "template", "hc", CHART, "--namespace", "sandbox", "--show-only", "templates/operator.yaml"]
     for setting in settings:
         command += ["--set", setting]
+    command += options
 
     rendered = harness.run(command)
     documents = [document for document in yaml.safe_load_all(rendered.text) if document] if rendered.ok else []
@@ -339,6 +353,116 @@ def check_admin_email(suite: Suite) -> None:
     )
 
 
+def admin_container(documents: list[dict]) -> dict:
+    """
+    The admin's container in the rendered *documents*.
+    """
+    deployment = next(document for document in documents if document["kind"] == "Deployment")
+
+    return deployment["spec"]["template"]["spec"]["containers"][0]
+
+
+def profile_defaults(documents: list[dict]) -> dict:
+    """
+    The defaults the operator is given for every profile, from the admin's
+    environment in the rendered *documents*.
+    """
+    environment = {variable["name"]: variable for variable in admin_container(documents)["env"]}
+
+    return json.loads(environment["PROFILE_DEFAULTS_JSON"]["value"])
+
+
+def resource_keys(defaults: dict) -> list[str]:
+    """
+    The resources blocks among the profile *defaults*: every key named
+    for resources but the switch.
+    """
+    blocks = [key for key in defaults if key == "resources" or key.endswith("Resources")]
+
+    return sorted(key for key in blocks if key != "builtInResources")
+
+
+def check_resources(suite: Suite) -> None:
+    """
+    The containers' resources as the chart hands them to the operator: its
+    own on by default; switched off, with the blocks values.yaml sets given
+    as null, nothing of the kind at all; each container's block as given;
+    and the admin's own container without any.
+    """
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+
+    defaults = profile_defaults(documents)
+    suite.check(
+        "by default, the operator's own resources, and only the VS Code container's and the sidecar's set",
+        defaults["builtInResources"] is True and resource_keys(defaults) == ["dockerResources", "resources"],
+        json.dumps(defaults, indent=2),
+    )
+    suite.check(
+        "the admin's own container is capped by default",
+        admin_container(documents)["resources"]["limits"]["memory"] == "256Mi",
+        json.dumps(admin_container(documents).get("resources")),
+    )
+
+    rendered, documents = render_admin(
+        "profileDefaults.builtInResources=false",
+        "profileDefaults.resources=null",
+        "profileDefaults.dockerResources=null",
+        "admin.resources=null",
+    )
+    suite.require("the admin renders without resources", rendered.ok, rendered.text)
+
+    defaults = profile_defaults(documents)
+    suite.check(
+        "switched off and cleared, the operator gets no resources at all",
+        defaults["builtInResources"] is False and resource_keys(defaults) == [],
+        json.dumps(defaults, indent=2),
+    )
+    suite.check(
+        "admin.resources: null leaves the admin's requests and limits out",
+        "resources" not in admin_container(documents),
+        json.dumps(admin_container(documents).get("resources")),
+    )
+
+    # Helm merges an empty block with the chart's defaults: {} clears
+    # nothing, which is why the documentation says null.
+    rendered, documents = render_admin(options=("--set-json", "admin.resources={}"))
+    suite.check(
+        "admin.resources: {} keeps the defaults (Helm merges it), so null is the way to none",
+        rendered.ok and admin_container(documents)["resources"]["limits"]["memory"] == "256Mi",
+        rendered.text,
+    )
+
+    # A block for every container, CPU and memory, requests and limits,
+    # each value different.
+    blocks = {}
+    for number, key in enumerate(RESOURCE_KEYS, start=1):
+        blocks[key] = {
+            "requests": {"cpu": f"{number}01m", "memory": f"{number}02Mi"},
+            "limits": {"cpu": f"{number}03m", "memory": f"{number}04Mi"},
+        }
+
+    options = ()
+    for key, block in blocks.items():
+        options += ("--set-json", f"profileDefaults.{key}={json.dumps(block)}")
+
+    rendered, documents = render_admin("profileDefaults.builtInResources=false", options=options)
+    suite.require("the admin renders with a block for every container", rendered.ok, rendered.text)
+
+    defaults = profile_defaults(documents)
+    given = {key: defaults.get(key) for key in RESOURCE_KEYS}
+    suite.check("every container's block reaches the operator as given", given == blocks, json.dumps(given, indent=2))
+
+    # Only a real false switches them off: the operator would take a
+    # quoted "false" for on.
+    rendered, _ = render_admin(options=("--set-string", "profileDefaults.builtInResources=false"))
+    suite.check(
+        "a builtInResources that isn't true or false is refused",
+        not rendered.ok and "profileDefaults.builtInResources is true or false" in rendered.text,
+        rendered.text,
+    )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -357,6 +481,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the admins' emails")
     check_admin_email(suite)
+
+    suite.section("the containers' resources")
+    check_resources(suite)
 
 
 if __name__ == "__main__":

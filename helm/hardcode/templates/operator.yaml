@@ -152,6 +152,10 @@ spec:
               value: {{ .Values.admin.cookieSecure | quote }}
             - name: TRUSTED_PROXIES
               value: {{ .Values.admin.trustedProxies | join "," | quote }}
+            {{- /* Only false switches the operator's resources off: a quoted "false" would leave them on unnoticed. */}}
+            {{- if not (kindIs "bool" .Values.profileDefaults.builtInResources) }}
+            {{- fail "profileDefaults.builtInResources is true or false" }}
+            {{- end }}
             - name: PROFILE_DEFAULTS_JSON
               value: {{ .Values.profileDefaults | toJson | quote }}
             {{- with .Values.admin.url }}
@@ -215,8 +219,11 @@ spec:
               path: /healthz
               port: http
             periodSeconds: 20
+          {{- /* admin.resources: null leaves requests and limits out. */}}
+          {{- with .Values.admin.resources }}
           resources:
-            {{- toYaml .Values.admin.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
 ---
 apiVersion: v1
 kind: Service

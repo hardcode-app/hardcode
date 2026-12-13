@@ -15,11 +15,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 from hardcode_admin import manifests, operator
 from hardcode_admin.operator import Operator, _status_only, allowlist_hash, generate_ca, profiles_path
 from hardcode_cli import langs
 
-from .helpers import FakeK8s, chart_defaults, profile, ready_pod
+from .helpers import VALUES, FakeK8s, chart_defaults, profile, ready_pod
 
 REPO = Path(__file__).resolve().parent.parent.parent
 PROFILES = profiles_path("test")
@@ -47,6 +49,24 @@ def env_of(container):
 
 def pod_spec(obj):
     return obj["spec"]["template"]["spec"]
+
+
+def containers_of(objects):
+    """
+    Every container and init container in the rendered pods, by (the
+    workload's name, the container's name), as a dict to the container.
+    """
+    found = {}
+
+    for obj in objects:
+        if obj["kind"] not in ("Deployment", "StatefulSet"):
+            continue
+
+        spec = pod_spec(obj)
+        for container in spec.get("initContainers", []) + spec["containers"]:
+            found[(obj["metadata"]["name"], container["name"])] = container
+
+    return found
 
 
 class EffectiveSpecTests(unittest.TestCase):
@@ -224,6 +244,150 @@ class EffectiveSpecTests(unittest.TestCase):
             manifests.collection_path("ns", "networking.k8s.io/v1", "Ingress"),
             "/apis/networking.k8s.io/v1/namespaces/ns/ingresses",
         )
+
+
+class ResourcesTests(unittest.TestCase):
+    """
+    Each container's resources: the operator's own by default, the chart's
+    and a profile's blocks instead, and nothing at all on a cluster whose
+    chart switches the operator's own off.
+    """
+
+    CTX = {"dnsClusterIP": "10.96.0.5", "caCert": "CERT", "allowlistHash": "h", "tokenHash": "t"}
+
+    # Every container a profile's pods have, with Docker on, and the
+    # profileDefaults key each one's resources come from.
+    CONTAINERS = {
+        ("p-squid", "render-allowlist"): "renderAllowlistResources",
+        ("p-squid", "squid"): "squidResources",
+        ("p-coredns", "render-allowlist"): "renderAllowlistResources",
+        ("p-coredns", "coredns"): "corednsResources",
+        ("p-vscode", "seed-home"): "seedHomeResources",
+        ("p-vscode", "vscode"): "resources",
+        ("p-vscode", "docker"): "dockerResources",
+    }
+
+    BUILT_IN = {
+        "resources": manifests.VSCODE_RESOURCES,
+        "dockerResources": manifests.DOCKER_RESOURCES,
+        "squidResources": manifests.SQUID_RESOURCES,
+        "corednsResources": manifests.COREDNS_RESOURCES,
+        "renderAllowlistResources": manifests.RENDER_RESOURCES,
+        "seedHomeResources": manifests.SEED_RESOURCES,
+    }
+
+    def chart_without_resources(self, blocks=None):
+        """
+        The chart's defaults with the operator's own resources switched off
+        and the blocks values.yaml sets given as null, which Helm leaves out;
+        with *blocks* besides.
+        """
+        defaults = chart_defaults({"builtInResources": False})
+        del defaults["resources"]
+        del defaults["dockerResources"]
+
+        return {**defaults, **(blocks or {})}
+
+    def resources_by_container(self, spec, defaults):
+        """
+        Each container's resources in the pods *spec* and *defaults* render.
+        """
+        objects = manifests.render(profile("p", spec), defaults, self.CTX)
+
+        return {name: container.get("resources") for name, container in containers_of(objects).items()}
+
+    def test_by_default_every_container_has_the_operators_own(self):
+        found = self.resources_by_container({}, chart_defaults())
+
+        self.assertEqual(set(found), set(self.CONTAINERS), "every container, init containers included")
+        for name, key in self.CONTAINERS.items():
+            with self.subTest(container=name):
+                self.assertEqual(found[name], self.BUILT_IN[key])
+
+    def test_switched_off_and_nothing_configured_no_container_has_any(self):
+        found = self.resources_by_container({}, self.chart_without_resources())
+
+        self.assertEqual(set(found), set(self.CONTAINERS))
+        for name in self.CONTAINERS:
+            with self.subTest(container=name):
+                self.assertEqual(found[name], {}, "no requests and no limits, CPU or memory")
+
+    def test_each_block_lands_on_its_container(self):
+        # A block of its own for each key: CPU and memory, requests and
+        # limits, each value different, so that a block on the wrong
+        # container shows.
+        blocks = {}
+        for number, key in enumerate(self.BUILT_IN, start=1):
+            blocks[key] = {
+                "requests": {"cpu": f"{number}01m", "memory": f"{number}02Mi"},
+                "limits": {"cpu": f"{number}03m", "memory": f"{number}04Mi"},
+            }
+
+        for switch in (True, False):
+            with self.subTest(builtInResources=switch):
+                defaults = chart_defaults({"builtInResources": switch, **blocks})
+                found = self.resources_by_container({}, defaults)
+
+                for name, key in self.CONTAINERS.items():
+                    self.assertEqual(found[name], blocks[key], f"{name} takes profileDefaults.{key}")
+
+    def test_switched_off_blocks_are_used_as_given(self):
+        defaults = self.chart_without_resources(
+            {
+                "squidResources": {"requests": {"cpu": "1"}},
+                "resources": {"requests": {"memory": "2Gi"}, "limits": {"memory": "16Gi"}},
+                "dockerResources": {"limits": {"memory": "6Gi"}},
+                "seedHomeResources": "junk",
+            }
+        )
+        found = self.resources_by_container(
+            {"resources": {"limits": {"cpu": "2"}}, "dockerResources": {}},
+            defaults,
+        )
+
+        self.assertEqual(found[("p-squid", "squid")], {"requests": {"cpu": "1"}}, "no memory limit is added")
+        self.assertEqual(
+            found[("p-vscode", "vscode")],
+            {"limits": {"cpu": "2"}},
+            "the profile's own, without the chart's memory limit",
+        )
+        self.assertEqual(found[("p-vscode", "docker")], {}, "a profile's empty block is none, not the chart's")
+        self.assertEqual(found[("p-vscode", "seed-home")], {}, "a block that isn't one is none")
+        self.assertEqual(found[("p-coredns", "coredns")], {})
+
+    def test_only_the_chart_and_only_false_switches_them_off(self):
+        self.assertTrue(manifests.built_in_resources(None))
+        self.assertTrue(manifests.built_in_resources({}))
+        self.assertTrue(manifests.built_in_resources({"builtInResources": "false"}), "only a real false")
+        self.assertFalse(manifests.built_in_resources({"builtInResources": False}))
+
+        spec = manifests.effective_spec(profile("p", {"builtInResources": False}), chart_defaults())
+        self.assertEqual(spec["squidResources"], manifests.SQUID_RESOURCES, "a profile can't switch them off")
+
+    def test_values_yaml_shows_the_operators_own(self):
+        # values.yaml shows the blocks it leaves unset, commented out, with
+        # the operator's values: they must be those.
+        lines = VALUES.read_text(encoding="utf-8").splitlines()
+        shown = {}
+
+        for index, line in enumerate(lines):
+            match = re.match(r"^  # (\w+Resources):$", line)
+            if not match:
+                continue
+
+            block = []
+            for following in lines[index + 1 :]:
+                if not following.startswith("  #   "):
+                    break
+                block.append(following[len("  # ") :])
+
+            shown[match.group(1)] = yaml.safe_load("\n".join(block))
+
+        unset = {key: value for key, value in self.BUILT_IN.items() if key not in ("resources", "dockerResources")}
+        self.assertEqual(shown, unset)
+        self.assertEqual(chart_defaults()["resources"], manifests.VSCODE_RESOURCES)
+        self.assertEqual(chart_defaults()["dockerResources"], manifests.DOCKER_RESOURCES)
+        self.assertIs(chart_defaults()["builtInResources"], True)
 
 
 class RenderTests(unittest.TestCase):

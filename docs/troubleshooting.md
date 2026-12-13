@@ -274,7 +274,9 @@ Check **Blocked traffic** if you switched either off.
 
 ### Something ate all the memory
 
-Every container HardCode starts has a memory limit. The proxy, squid, sizes
+Every container HardCode starts has a memory limit, unless a cluster's
+chart switches them off (`profileDefaults.builtInResources: false`, see
+[Kubernetes](kubernetes.md#a-cluster-without-requests-or-limits)). The proxy, squid, sizes
 its tables from the number of files a process may open, which some
 container runtimes leave practically unlimited; `squid.conf` caps it
 (`max_filedescriptors 65536`). If you run the images elsewhere, keep that

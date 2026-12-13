@@ -159,11 +159,18 @@ spec:
                     image: { type: string, description: The CoreDNS image (defaults to the operator's profileDefaults.coredns.image). }
                 resources:
                   type: object
-                  description: The VS Code container's resources. A memory limit is always applied (the operator's default when none is given).
+                  description: >-
+                    The VS Code container's resources (requests and limits), instead of the
+                    operator's profileDefaults.resources. While the chart's
+                    profileDefaults.builtInResources is on (the default), a block without a
+                    memory limit gets the chart's, or the operator's own; with it off, the
+                    block is used as given, and nothing is added to it.
                   x-kubernetes-preserve-unknown-fields: true
                 dockerResources:
                   type: object
-                  description: The Docker sidecar's resources; same rule for the memory limit.
+                  description: >-
+                    The Docker sidecar's resources, instead of profileDefaults.dockerResources;
+                    the same rule for the memory limit.
                   x-kubernetes-preserve-unknown-fields: true
                 env:
                   type: object

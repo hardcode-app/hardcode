@@ -209,15 +209,17 @@ The [security model](security.md#not-covered) lists every limit.
 | `admin.ingress.enabled`, `.className`, `.annotations`, `.host`, `.tls` | off | an Ingress for the admin UI; put TLS on it |
 | `admin.cookieSecure` | `auto` | `auto`: the session cookie is `Secure` when the request came over HTTPS, to the admin itself or to a proxy that says so (`X-Forwarded-Proto`); `always`; `never` (plain-HTTP port-forward) |
 | `admin.trustedProxies` | `[]` | addresses/CIDRs (the Ingress controller's pods or nodes) whose `X-Forwarded-For` the login throttle believes, read from the right (the first address none of them added is the client); from anyone else the header is ignored |
-| `admin.resources`, `.nodeSelector`, `.tolerations` | 96Mi request / 256Mi limit | |
+| `admin.resources`, `.nodeSelector`, `.tolerations` | 96Mi request / 256Mi limit | `admin.resources: null` for no requests or limits (not `{}`: Helm merges an empty block with the defaults) |
 | `imagePullSecrets` | `[]` | for the admin image |
 | `profileDefaults.image`, `.squidImage`, `.docker.image`, `.coredns.image` | `hardcode-vscode:latest`, `hardcode-squid:latest` (a released chart: the release's images on GHCR), `docker:29.9.2-dind-rootless`, `coredns/coredns:1.15.0` (each by digest) | images every profile uses unless its spec says otherwise. The last two are pinned by digest and Dependabot moves them (Docker's together with `images/docker`'s base, CoreDNS with `compose.yaml`'s), and the operator has no copy of its own: a profile whose Docker sidecar or CoreDNS has no image is reported with an error. The Docker sidecar here is still Docker's own image, so its containers and builds don't trust the proxy's CA by themselves (see below); HardCode's sidecar image, which Compose runs, comes to Kubernetes next |
 | `profileDefaults.imagePullPolicy`, `.imagePullSecrets` | `IfNotPresent`, `[]` | |
 | `profileDefaults.languages` | `[]` (all of them) | the languages and tools of a profile that doesn't list its own (`spec.languages`); see [Languages on Kubernetes](#languages-on-kubernetes) |
 | `profileDefaults.upstreamDNS` | `/etc/resolv.conf` | where allowlisted names resolve (the node's resolvers), or IPs |
 | `profileDefaults.home`, `.shared`, `.docker` | sizes 20Gi / 5Gi / 30Gi, default StorageClass; `docker.enabled: true`, `docker.privileged: true` | volumes and the Docker sidecar |
-| `profileDefaults.resources`, `.dockerResources` | 1Gi request / 8Gi limit; 256Mi / 4Gi | the VS Code container's and the sidecar's resources. A profile that sets its own and leaves the memory limit out gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi): every container is capped |
-| `profileDefaults.squidResources`, `.corednsResources` | not in `values.yaml`; built in: 512Mi and 128Mi limits | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart can raise them |
+| `profileDefaults.builtInResources` | `true` | whether the operator gives containers resources of its own: its requests and memory limits (below) where nothing is configured, and a memory limit on any block without one. `false` for clusters that run their pods without requests or limits on purpose: each container then gets exactly the block configured for it, and none without one. Give `resources` and `dockerResources` as `null` too, as `values.yaml` sets them ([below](#a-cluster-without-requests-or-limits)) |
+| `profileDefaults.resources`, `.dockerResources` | 250m CPU / 1Gi requests, 8Gi limit; 100m / 256Mi, 4Gi | the VS Code container's and the sidecar's resources (Kubernetes `resources` blocks: requests and limits, CPU and memory). A profile can set its own. While `builtInResources` is on, a profile's without a memory limit gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi) |
+| `profileDefaults.squidResources`, `.corednsResources` | unset: the operator's own, 50m / 128Mi requests and a 512Mi limit; 20m / 32Mi and 128Mi | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart sets them |
+| `profileDefaults.renderAllowlistResources`, `.seedHomeResources` | unset: the operator's own, 10m / 32Mi requests and a 256Mi limit; 50m / 64Mi and 256Mi | the init containers': `render-allowlist` in squid's and CoreDNS's pods (it checks each policy with squid's own parser), `seed-home` in the VS Code pod (it copies the image's home into a new volume once). Only the chart sets them |
 | `profileDefaults.networkPolicy.enabled` | `true` | the three NetworkPolicies per profile |
 | `profileDefaults.networkPolicy.defaultDeny` | `true` | a policy the chart installs that denies everything to and from every pod the operator creates, before any profile exists; a profile's own policies then allow what its pods need (so a profile with `networkPolicy.enabled: false` is fully isolated while this is on) |
 | `profileDefaults.networkPolicy.squidEgressCIDR`, `.squidEgressExcept` | `0.0.0.0/0` except `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8` | where squid may connect. Private, shared, link-local (cloud metadata) and loopback ranges are excluded so the sandbox can't reach cluster, LAN or node services through the proxy; relax for an internal registry |
@@ -225,6 +227,37 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.lan.enabled`, `.lan.clusterRanges` | `false`, empty | whether profiles' *On your network* names are used at all; the cluster's own pod and service ranges, which they may not point into (until they're listed, every pin is ignored) |
 | `profileDefaults.ingressClassName`, `.ingressAnnotations`, `.ingressTLSSecret` | empty | the Ingress a profile with `vscodeHost` gets |
 | `profiles[]` | `[]` | profiles to create with the chart: `name`, and optionally `allowlist` (default: the bundled `files/allowlist.txt`; `--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's), `languages` (empty: `profileDefaults.languages`), `extensions`, `owner`, `image`, `vscodeHost`, `suspended`, `home`, `docker`, `resources`, `env`. The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, its own or the default |
+
+### A cluster without requests or limits
+
+By default every container the operator creates asks for some CPU and
+memory and has a memory limit, so that a runaway build or proxy is
+stopped before it takes the node. Some clusters run every pod without
+requests or limits, on purpose: when only a few pods have requests, the
+scheduler places pods badly, and a limit set too low stops a healthy
+sandbox while the node has memory free. On such a cluster, switch the
+operator's own off, and clear the two blocks `values.yaml` sets:
+
+```yaml
+profileDefaults:
+  builtInResources: false
+  resources: null
+  dockerResources: null
+admin:
+  resources: null       # the admin's own container too, if you want
+```
+
+Then no container or init container the operator creates has requests or
+limits. A container with a block of its own gets exactly that, with
+nothing added (`profileDefaults.squidResources: {limits: {memory: 1Gi}}`
+gives squid that limit and no requests), and a profile's `spec.resources`
+and `spec.dockerResources` still come first, as given. Write `null`, not
+`{}`: Helm merges an empty block with the chart's defaults, which leaves
+them in place.
+
+Without a memory limit, only the node stops a sandbox that uses too much
+memory. Squid's descriptor table stays capped (`max_filedescriptors`)
+either way.
 
 ### The `Profile` resource
 
@@ -258,7 +291,7 @@ spec:
 | `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar |
-| `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources; a memory limit is always applied (`profileDefaults`' when these leave it out) |
+| `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given |
 | `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount` |
 | `networkPolicy.enabled`, `.squidEgressCIDR`, `.squidEgressExcept` | `profileDefaults` | |
@@ -385,14 +418,19 @@ allowlist entries of such profiles at their next reconcile.
   itself forever); pods becoming ready reach the status through the
   resync. An exception during reconcile puts the profile in `Error` with
   the message.
-- Memory limits on every container: vscode 8Gi and sidecar 4Gi by default
-  (`resources`, `dockerResources`), squid 512Mi, CoreDNS 128Mi, the init
-  containers 64Mi/256Mi, the admin itself 256Mi. A profile that sets
-  resources without a memory limit gets the chart's (`profileDefaults`),
-  or the built-in one when the chart has none. Squid's and CoreDNS's can
-  be raised only in the chart (`profileDefaults.squidResources`,
-  `.corednsResources`): the CRD has no fields for them. A runaway process
-  is OOM-killed, never allowed to eat the node.
+- Memory limits on every container by default: vscode 8Gi and sidecar
+  4Gi (`resources`, `dockerResources`), squid 512Mi, CoreDNS 128Mi, the
+  init containers 256Mi, the admin itself 256Mi, each with requests
+  besides. A profile that sets resources without a memory limit gets the
+  chart's (`profileDefaults`), or the built-in one when the chart has
+  none. Squid's, CoreDNS's and the init containers' are set only in the
+  chart (`profileDefaults.squidResources`, `.corednsResources`,
+  `.renderAllowlistResources`, `.seedHomeResources`): the CRD has no
+  fields for them. A runaway process is OOM-killed, never allowed to eat
+  the node. A chart with `profileDefaults.builtInResources: false` turns
+  the operator's own off: each container then has only what is configured
+  for it, which may be nothing
+  ([A cluster without requests or limits](#a-cluster-without-requests-or-limits)).
 
 The VS Code pod: the `vscode` container (uid 1000, `NET_RAW` dropped,
 proxy variables and CA paths set exactly as with Compose, `ENABLE_DOCKER`

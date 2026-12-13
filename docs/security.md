@@ -253,9 +253,15 @@ languages while the chart's `profileDefaults.languages` is empty.
   policy, sizes its tables for squid's descriptors), CoreDNS 128m, the
   gateway and the one-shots less; on Kubernetes the same
   for every container (`resources`, `dockerResources`; a profile that
-  leaves the memory limit out still gets the default). Squid's descriptor
-  table is capped as well (`max_filedescriptors 65536`; an unlimited
-  container limit once made it allocate tens of GB). The VS Code
+  leaves the memory limit out still gets the default), unless the chart
+  switches the operator's own resources off
+  (`profileDefaults.builtInResources: false`, for clusters that run every
+  pod without requests or limits on purpose): then a container has only
+  the limit configured for it, and without one nothing but the node stops
+  it ([Kubernetes](kubernetes.md#a-cluster-without-requests-or-limits)).
+  Squid's descriptor table is capped as well (`max_filedescriptors
+  65536`; an unlimited container limit once made it allocate tens of
+  GB). The VS Code
   container and the Docker daemon also have a process limit
   (`VSCODE_PIDS`, `DOCKER_PIDS`).
 - **What your computer reads from a sandbox is bounded.** Every

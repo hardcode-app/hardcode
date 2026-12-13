@@ -115,6 +115,19 @@ emails about members' requests), `profileDefaults.*` (images, sizes, docker,
 network policy, Ingress class for profiles with a `vscodeHost`), and
 `profiles[]` to create profiles with the chart.
 
+Every container the operator creates has CPU and memory requests and a
+memory limit of the operator's own unless the chart gives it a
+`resources` block (`profileDefaults.resources`, `.dockerResources`,
+`.squidResources`, `.corednsResources`, and the init containers'
+`.renderAllowlistResources` and `.seedHomeResources`); a profile's
+`spec.resources` and `spec.dockerResources` come first. On a cluster that
+runs its pods without requests or limits on purpose, set
+`profileDefaults.builtInResources: false`, with `profileDefaults.resources`
+and `.dockerResources` (and `admin.resources`, if you want) given as `null`:
+then no container has any but those you configure, used as given. `null`,
+not `{}`, since Helm merges an empty block with the defaults. See
+[A cluster without requests or limits](../docs/kubernetes.md#a-cluster-without-requests-or-limits).
+
 ## Tests
 
 `tests/helm.py` lints and renders the chart; `tests/admin.py` runs the
