@@ -89,9 +89,15 @@ def ended(pid: int) -> bool:
         kernel32.CloseHandle(handle)
         return finished
 
-    stat = Path(f"/proc/{pid}/stat")
+    # Read at once, not looked for first: the process may be collected
+    # between the two, and its file gone.
     if Path("/proc/self").exists():
-        return not stat.exists() or stat.read_text(encoding="utf-8").split(") ")[-1].startswith("Z")
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split(") ")[-1]
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+
+        return state.startswith("Z")
 
     try:
         os.kill(pid, 0)
