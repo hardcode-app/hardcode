@@ -65,7 +65,10 @@ A change is complete when all of these are true:
   every profile's blocks and each language's. A profile stores its own
   entries and the provided ones it switches off (`off <entry>`), never a
   copy of the provided ones, which the CLI and the operator add whenever
-  they give the proxy its rules. The template's and the chart's
+  they give the proxy its rules. On Kubernetes, a cluster's shared list
+  (the admin's ConfigMap `hardcode-shared`) is held the same way: the
+  operator adds its entries, and a profile stores only the `off` lines for
+  those it switches off. The template's and the chart's
   `allowlist.txt` are a profile's own part (the two files stay identical),
   with no entry allowed. A language's registries belong in its block,
   nowhere else.

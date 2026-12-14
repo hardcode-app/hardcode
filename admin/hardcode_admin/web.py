@@ -6,11 +6,11 @@ profiles: the languages and tools each is built around (which open the
 allowlist entries HardCode provides for them and bring their VS Code
 extensions), its own extensions and how far its VS Code container has got
 with installing them, its own Ubuntu packages, its allowlist (its own
-entries and the provided ones it switches off, one at a time or across
-every profile), what its proxy refused, its forwards (its own, and those
-every profile has: the chart's and the cluster's shared list, which the
-admin keeps), and who owns it; manages the accounts, admins' and members';
-and approves or denies members' requests.
+entries, and the provided ones it switches off), what its proxy refused,
+its forwards, and who owns it; keeps the cluster's shared list, the
+entries and forwards every profile has besides HardCode's and the
+chart's, those made later too; manages the accounts, admins' and
+members'; and approves or denies members' requests.
 
 A member sees only the profiles they own (``spec.owner``), and another's is
 404 to them, as if it weren't there. On their own they do the day-to-day
@@ -19,9 +19,9 @@ blocked traffic, delete, and create up to their limit), and what their
 rights say with the allowlist: nothing, ask (each change that would let the
 sandbox reach more waits for an admin), or edit. The image, the Docker
 sidecar, the memory limits, the Ingress host, the forwards, the volumes and
-the rest of the settings, the bulk allowlist and the accounts are an
-admin's: a forward publishes a server in the sandbox, with no token, to
-whoever reaches its host.
+the rest of the settings, the shared list and the accounts are an admin's:
+a forward publishes a server in the sandbox, with no token, to whoever
+reaches its host, and the shared list reaches every profile.
 """
 
 from __future__ import annotations
@@ -92,6 +92,7 @@ PACKAGE_OPS = ("add", "remove")
 LAN_OPS = ("add", "remove")
 FORWARD_OPS = ("add", "remove", "enable", "disable")
 SHARED_FORWARD_OPS = ("add", "remove")
+SHARED_ALLOWLIST_OPS = ("add", "remove")
 
 # Where a forward every profile has comes from, in the words of the messages.
 FORWARD_ORIGINS = {
@@ -534,8 +535,8 @@ class AdminApi:
             ("POST", "/api/profiles/<name>/lan", self.edit_lan),
             ("POST", "/api/profiles/<name>/lan/check", self.check_lan),
             ("POST", "/api/profiles/<name>/forwards", self.edit_forwards),
-            ("POST", "/api/allowlist/bulk", self.bulk_allowlist),
             ("GET", "/api/shared", self.shared_view),
+            ("POST", "/api/shared/allowlist", self.edit_shared_allowlist),
             ("POST", "/api/shared/forwards", self.edit_shared_forwards),
             ("GET", "/api/profiles/<name>/blocked", self.blocked_traffic),
             # Members' requests
@@ -571,6 +572,13 @@ class AdminApi:
             g.inherited = shared.with_shared(self.chart_defaults, shared.read(self.k8s, self.namespace))
 
         return g.inherited
+
+    def shared_allowlist(self) -> str:
+        """
+        The cluster's shared allowlist entries, as this request reads them
+        (``defaults``).
+        """
+        return str((self.defaults.get(manifests.SHARED) or {}).get("allowlist") or "")
 
     @staticmethod
     def forget_shared() -> None:
@@ -744,7 +752,7 @@ class AdminApi:
             raise HttpError(403, f"your account may have {limit} profiles, and has them: delete one, or ask an admin")
 
     @staticmethod
-    def opened_by(before: str, after: str, languages: list[str]) -> set[str]:
+    def opened_by(before: str, after: str, languages: list[str], shared: str = "") -> set[str]:
         """
         What an edit of a profile's own allowlist from *before* to *after*
         would let its sandbox do that it couldn't: the access of each entry
@@ -757,11 +765,13 @@ class AdminApi:
         entries are, which may be read-write. And it compares it under the
         profile's *languages* and under every language: a member may switch
         languages, so taking away an admin's ``off`` line for a provided
-        entry opens that entry whether its language is on now or later.
+        entry opens that entry whether its language is on now or later. The
+        cluster's *shared* entries count as provided ones: switching one
+        back on opens it.
         """
 
         def allowed(text: str, languages_on: list[str]) -> set[tuple[str, str]]:
-            entries = allowlist.effective(text, languages_on)
+            entries = allowlist.effective(text, languages_on, shared)
             return {(entry.entry, entry.flag) for entry in entries if entry.enabled and not entry.invalid}
 
         def pinned(text: str) -> set[tuple[str, str]]:
@@ -823,7 +833,7 @@ class AdminApi:
         A profile as the list of profiles shows it.
         """
         spec = manifests.effective_spec(profile, self.defaults)
-        entries = allowlist.effective(spec["allowlist"], spec["languages"])
+        entries = allowlist.effective(spec["allowlist"], spec["languages"], spec["sharedAllowlist"])
         enabled = [entry for entry in entries if entry.enabled]
         status = profile.get("status") or {}
 
@@ -967,18 +977,20 @@ class AdminApi:
     def apply_op(self, text: str, data: dict, languages: list[str]) -> str:
         """
         One allowlist edit applied to a profile's own allowlist (*text*), in a
-        profile with *languages*, with the CLI's rules: a provided entry is
-        switched off and on with an ``off`` line, and can't be deleted.
+        profile with *languages*, with the CLI's rules: a provided entry (the
+        cluster's shared ones included) is switched off and on with an
+        ``off`` line, and can't be deleted.
         """
         op, entry, flag = self.check_op(data)
         ssh = flag == "ssh"
+        shared_entries = self.shared_allowlist()
 
         try:
             if op == "add":
-                return allowlist.allow(text, entry, flag, languages)[0]
+                return allowlist.allow(text, entry, flag, languages, shared_entries)[0]
             if op == "remove":
-                return allowlist.delete(text, entry, ssh, languages)[0]
-            return allowlist.switch(text, entry, op == "enable", ssh, languages)[0]
+                return allowlist.delete(text, entry, ssh, languages, shared_entries)[0]
+            return allowlist.switch(text, entry, op == "enable", ssh, languages, shared_entries)[0]
 
         except allowlist.AllowlistError as error:
             raise HttpError(400, str(error)) from error
@@ -1492,7 +1504,7 @@ class AdminApi:
 
         current = (profile.get("spec") or {}).get("allowlist") or ""
         updated = edit(current, profile)
-        opened = self.opened_by(current, updated, self.languages_of(profile))
+        opened = self.opened_by(current, updated, self.languages_of(profile), self.shared_allowlist())
         self.check_opening(rights, opened)
 
         if updated == current:
@@ -1505,7 +1517,7 @@ class AdminApi:
             # The edit is made on the text as it is by then, which another
             # edit may have moved on: checked again on that.
             made = edit(latest_text, latest)
-            opens = self.opened_by(latest_text, made, self.languages_of(latest))
+            opens = self.opened_by(latest_text, made, self.languages_of(latest), self.shared_allowlist())
             self.check_opening(rights, opens)
 
             if opens and rights["allowlist"] == "ask":
@@ -1960,7 +1972,7 @@ class AdminApi:
         profile = self.own_profile(user, name)
         spec = manifests.effective_spec(profile, self.defaults)
         enabled = spec["languages"]
-        entries = allowlist.as_dicts(allowlist.effective(spec["allowlist"], enabled))
+        entries = allowlist.as_dicts(allowlist.effective(spec["allowlist"], enabled, spec["sharedAllowlist"]))
 
         waiting = [
             request
@@ -2457,31 +2469,58 @@ class AdminApi:
 
         return self.respond({"changed": changed, "message": message})
 
-    def bulk_allowlist(self):
+    def edit_shared_allowlist(self):
         """
-        One allowlist edit applied to every profile, reported per profile.
+        Allow an entry on every profile (``op`` add, with ``entry`` and
+        ``flag``), or take one away (``op`` remove): the cluster's shared
+        list, which every profile has, those made later too, beside its own
+        entries and as it has HardCode's. A profile switches one off with an
+        ``off`` line, and a member switches one back on as their rights let
+        them switch one of HardCode's. Admins only.
+
+        Every profile is reconciled at once (``on_shared_change``), and its
+        proxy and DNS server restart with the list a few seconds later, as
+        the answer's ``restarts`` and ``due`` say.
         """
         self.require_admin()
         data = self.body()
-        self.check_op(data)
 
-        results = {}
-        for profile in self.k8s.list(profiles_path(self.namespace)):
-            name = profile["metadata"]["name"]
+        if data.get("op") not in SHARED_ALLOWLIST_OPS:
+            raise HttpError(400, "op must be add or remove")
+        op, entry, flag = self.check_op(data)
+
+        for attempt in range(PATCH_RETRIES):
+            listed = shared.read(self.k8s, self.namespace)
+
             try:
-                results[name] = "changed" if self.patch_allowlist(name, data) else "unchanged"
-            except (HttpError, ApiError) as error:
-                results[name] = f"error: {error}"
+                updated, message = shared.edit_allowlist(listed.allowlist, op, entry, flag)
+            except allowlist.AllowlistError as error:
+                raise HttpError(400, str(error)) from error
 
-        return self.respond(results)
+            if updated == listed.allowlist:
+                return self.respond({"changed": False, "message": message})
+
+            try:
+                shared.write(self.k8s, self.namespace, dataclasses.replace(listed, allowlist=updated))
+                break
+            except ApiError as error:
+                if not shared.is_conflict(error) or attempt == PATCH_RETRIES - 1:
+                    raise
+
+        self.forget_shared()
+        if self.on_shared_change:
+            self.on_shared_change()
+
+        return self.respond({"changed": True, "message": message, **self.restarting(POLICY_RESTARTS)})
 
     def shared_view(self):
         """
-        The cluster's shared list, as the All forwards page shows it: its
-        ``forwards`` (``{name, port}``, in their order), the chart's
-        (``chartForwards``), which come before them, and ``problem``: what
-        keeps a part of the ConfigMap from being read (``""`` when nothing
-        does). Admins only, as only they change it.
+        The cluster's shared list, as the All allowlists and All forwards
+        pages show it: its ``allowlist`` entries (as a profile's allowlist
+        lists them), its ``forwards`` (``{name, port}``, in their order), the
+        chart's (``chartForwards``), which come before them, and
+        ``problem``: what keeps a part of the ConfigMap from being read
+        (``""`` when nothing does). Admins only, as only they change it.
         """
         self.require_admin()
         listed = shared.read(self.k8s, self.namespace)
@@ -2491,6 +2530,7 @@ class AdminApi:
 
         return self.respond(
             {
+                "allowlist": allowlist.as_dicts(allowlist.shared_entries(listed.allowlist)),
                 "forwards": entries(listed.forwards),
                 "chartForwards": entries(self.chart_defaults.get("forwards")),
                 "problem": listed.problem,

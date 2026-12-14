@@ -373,15 +373,25 @@ def check_profiles_through_api(suite: Suite, kubectl: Kubectl, api: AdminApi) ->
     harness.wait_until(lambda: kubectl.exists("sts/team-b-vscode"), timeout=60, interval=2)
     suite.check("team-b gets an Ingress for its host", kubectl.exists("ingress/team-b-vscode"))
 
-    reply = api.call("POST", "/api/allowlist/bulk", {"op": "add", "entry": "github.com/ourcompany", "flag": ""})
-    both_changed = reply.get("e2e") == "changed" and reply.get("team-b") == "changed"
-    suite.check("a bulk add reaches both profiles", both_changed, str(reply))
+    reply = api.call("POST", "/api/shared/allowlist", {"op": "add", "entry": "github.com/ourcompany", "flag": ""})
+    suite.check("an entry is added to the cluster's shared list", reply.get("changed") is True, str(reply))
 
-    def rolled_into_config_map() -> bool:
-        allowlist = kubectl.field("configmap/team-b-allowlist", r"{.data.allowlist\.txt}")
-        return any(line.startswith("github.com/ourcompany") for line in allowlist.splitlines())
+    def rolled_into_config_maps() -> bool:
+        for profile in ("e2e", "team-b"):
+            allowlist = kubectl.field(f"configmap/{profile}-allowlist", r"{.data.allowlist\.txt}")
+            if not any(line.startswith("github.com/ourcompany") for line in allowlist.splitlines()):
+                return False
 
-    suite.check("...and the operator rolls it into the ConfigMap", harness.wait_until(rolled_into_config_map, 60, 2))
+        return True
+
+    suite.check(
+        "...and the operator rolls it into both profiles' ConfigMaps",
+        harness.wait_until(rolled_into_config_maps, 60, 2),
+    )
+    suite.check(
+        "...without copying it into their specs",
+        "github.com/ourcompany" not in kubectl.field("profile/team-b", "{.spec.allowlist}"),
+    )
 
     # The entries HardCode provides are the operator's to add: there in the
     # ConfigMap, though not in the spec, and one switched off through the
@@ -496,7 +506,7 @@ def check_policies_enforced(suite: Suite, kubectl: Kubectl) -> None:
     """
     suite.section("the policies are enforced: a probe in the VS Code container's network position")
 
-    # The bulk edit above rolled squid and CoreDNS (their strategy is
+    # The shared list's edit above rolled squid and CoreDNS (their strategy is
     # Recreate). Until the new pods are up, the Services have no endpoints
     # and refuse connections rather than route them.
     for deployment in ("e2e-squid", "e2e-coredns"):

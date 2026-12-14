@@ -4,8 +4,9 @@
  * It talks to the admin API (web.py) with fetch, and shows six views: the
  * profiles, one profile (its languages and tools first, then its
  * extensions, allowlist, blocked traffic, forwards, access and settings),
- * the members' requests, every profile's allowlist at once, the forwards
- * every profile has (the cluster's shared list), and the people.
+ * the members' requests, the entries and the forwards every profile has
+ * (the cluster's shared list, All allowlists and All forwards), and the
+ * people.
  * Each view is a function returning its HTML and the buttons for the
  * header; `render()` puts the current one on the page and `bind()` wires
  * up its controls.
@@ -51,12 +52,12 @@ const state = {
   // Requests page.
   highlight: '',
   query: '',
-  bulkEntry: '',
-  bulkFlag: '',
-  bulkResult: '',
-  // The cluster's shared list (GET /api/shared), for the All forwards page,
-  // and that page's form and its last result.
-  shared: { forwards: [], chartForwards: [], problem: '' },
+  // The cluster's shared list (GET /api/shared), for the All allowlists and
+  // All forwards pages, and each page's form and its last result.
+  shared: { allowlist: [], forwards: [], chartForwards: [], problem: '' },
+  sharedEntry: '',
+  sharedFlag: '',
+  sharedResult: '',
   sharedForwardName: '',
   sharedForwardPort: '',
   sharedForwardResult: '',
@@ -669,6 +670,9 @@ function ownExtensionRow(extension, extensions) {
 
 /** The heading of an allowlist section: where its entries come from. */
 function allowlistSectionTitle(entry) {
+  if (entry.source === 'shared') {
+    return `${entry.section} · every profile on this cluster`;
+  }
   if (entry.provided && entry.language) {
     return `${languageName(entry.language)} · comes with the ${languageKind(entry.language)}`;
   }
@@ -712,15 +716,15 @@ function allowlistForm() {
     : '';
 
   let note =
-    'The entries HardCode provides (every profile\'s, and those of the languages and tools that are on) can be switched off but not deleted: one switched off stays off through updates, and one an update adds arrives switched on. ' +
+    'The entries HardCode provides (every profile\'s, and those of the languages and tools that are on), and those this cluster shares with every profile, can be switched off but not deleted: one switched off stays off through updates, and one an update adds arrives switched on. ' +
     'The running proxy is given changes a few seconds after the last one (squid and CoreDNS restart with the new rules, and the profile is <i>Pending</i> until they have).';
   if (asking) {
     note =
       'What you ask for waits until an admin approves it; switching an entry off, or deleting one of the profile\'s own, happens at once. ' +
-      'The entries HardCode provides can be switched off but not deleted.';
+      'The entries HardCode provides, and those this cluster shares with every profile, can be switched off but not deleted.';
   }
   if (isAdmin()) {
-    note += ' To change many profiles at once use <b>All allowlists</b>. <button class="btn ghost small" data-act="al-raw">Edit as text…</button>';
+    note += ' To allow an entry on every profile, those made later too, use <b>All allowlists</b>. <button class="btn ghost small" data-act="al-raw">Edit as text…</button>';
   }
 
   return `<div class="card" style="margin-bottom:14px"><div class="form-row">
@@ -810,7 +814,10 @@ function allowlistTab(profile) {
     // Where the delete button would be, a provided entry has a badge
     // instead, saying where it comes from.
     let remove = readOnly ? '' : `<button class="btn ghost small icon" data-remove="${name}" data-flag="${flag}" title="Delete">✕</button>`;
-    if (entry.provided && entry.language) {
+    if (entry.source === 'shared') {
+      const why = 'Comes with every profile on this cluster (All allowlists): switch it off here to stop allowing it';
+      remove = `<span class="badge language" title="${esc(why)}">shared</span>`;
+    } else if (entry.provided && entry.language) {
       const language = languageName(entry.language);
       const why = `Comes with ${language}: switch it off here, or the language off under Languages / Tools`;
       remove = `<span class="badge language" title="${esc(why)}">${esc(language)}</span>`;
@@ -1318,35 +1325,49 @@ function profileView() {
 }
 
 /**
- * Every profile's allowlist at once: one entry, and what to do with it. The
- * entry and access last used are drawn back in, so the form isn't left
- * holding unsaved input that stops the refresh from redrawing it.
+ * The cluster's shared entries: every profile allows them, those made later
+ * too, beside its own and HardCode's, unless it switches one off on its
+ * Allowlist tab. Each has ✕; the form adds one with its access. The entry
+ * and access last used are drawn back in, so the form isn't left holding
+ * unsaved input that stops the refresh from redrawing it.
  */
 function bulkView() {
-  const buttons =
-    '<button class="btn primary" data-bulk="add">Add to all</button>' +
-    '<button class="btn" data-bulk="enable">Enable in all</button>' +
-    '<button class="btn" data-bulk="disable">Disable in all</button>' +
-    '<button class="btn danger" data-bulk="remove">Remove from all</button>';
-
   const accesses = [
     ['', 'read-only'],
     ['rw', 'read-write'],
     ['ssh', 'ssh tunnel'],
   ];
   const options = accesses
-    .map(([flag, label]) => `<option value="${esc(flag)}" ${state.bulkFlag === flag ? 'selected' : ''}>${esc(label)}</option>`)
+    .map(([flag, label]) => `<option value="${esc(flag)}" ${state.sharedFlag === flag ? 'selected' : ''}>${esc(label)}</option>`)
     .join('');
 
+  const rows = state.shared.allowlist
+    .map((entry) => {
+      const name = esc(entry.entry);
+      const invalid = entry.invalid ? ' <span class="badge bad" title="No profile is given it">invalid</span>' : '';
+
+      return (
+        `<tr><td class="entry mono">${name}</td>` +
+        `<td class="nowrap"><span class="badge">${esc(entry.kind)}</span> ${accessBadge(entry.flag)}${invalid}</td>` +
+        `<td class="muted small">${esc(entry.comment)}</td>` +
+        `<td class="actions"><button class="btn ghost small icon" data-sa-remove="${name}" data-flag="${esc(entry.flag)}" title="Remove from every profile">✕</button></td></tr>`
+      );
+    })
+    .join('');
+  const empty = '<tr><td colspan="4" class="empty">No entries every profile has besides HardCode\'s.</td></tr>';
+  const problem = state.shared.problem ? `<div class="callout">${esc(state.shared.problem)}</div>` : '';
+
   return {
-    html: `<div class="callout">Changes here apply to <b>every profile</b> (${state.profiles.length}) at once: add an entry, remove it, or enable/disable it. Each profile's proxy reloads on its own, a few seconds after the last change.</div>
-      <div class="card"><div class="form-row">
-        <div class="field grow"><label>Entry</label><input type="text" class="mono" id="bk-entry" placeholder="github.com/ourcompany" value="${esc(state.bulkEntry)}"></div>
-        <div class="field"><label>Access</label><select id="bk-flag">${options}</select></div>
-        ${buttons}</div>
-        <div class="form-error" id="bk-error"></div>
-        <p class="muted small" style="margin:0">"ssh tunnel" also picks the ssh entry to remove, enable or disable: an ssh entry and the HTTPS entry for the same host are separate rules. An entry HardCode provides can be disabled everywhere, not removed.</p>
-        <pre class="mono small" id="bk-result">${esc(state.bulkResult)}</pre></div>`,
+    html: `<div class="callout info">Entries here are allowed on <b>every profile</b> (${state.profiles.length}), and on those made later, beside each one's own entries and the ones HardCode provides. A profile switches one off on its <b>Allowlist</b> tab, as it does one of HardCode's. Each profile's proxy restarts with a change a few seconds after the last one.</div>
+      ${problem}
+      <div class="card" style="margin-bottom:14px"><div class="form-row">
+        <div class="field grow"><label>Entry</label><input type="text" class="mono" id="sa-entry" placeholder="github.com/ourcompany" value="${esc(state.sharedEntry)}"></div>
+        <div class="field"><label>Access</label><select id="sa-flag">${options}</select></div>
+        <button class="btn primary" data-act="sa-add">Add to every profile</button></div>
+        <div class="form-error" id="sa-error"></div>
+        <p class="muted small" style="margin:0">An ssh entry and the HTTPS entry for the same host are separate rules. An entry HardCode gives every profile already is nothing to add.</p>
+        <pre class="mono small" id="sa-result">${esc(state.sharedResult)}</pre></div>
+      <div class="card" style="padding:0"><table><thead><tr><th>Entry</th><th>Type / access</th><th>Note</th><th></th></tr></thead><tbody>${rows || empty}</tbody></table></div>`,
   };
 }
 
@@ -1777,7 +1798,7 @@ function rawAllowlistModal() {
   // while the editor is open, so it can't be read at save time.
   const openedAt = state.profile.version;
 
-  const html = `<h2>Allowlist of ${esc(state.profile.name)}</h2><p class="muted small">The profile's own entries, and an <code>off &lt;entry&gt;</code> line for each provided entry it switches off. The provided entries aren't here: they come with every profile and with its languages and tools, and the Allowlist tab lists them.</p><textarea id="raw-text">${esc(text)}</textarea><div class="form-error" id="raw-error"></div>
+  const html = `<h2>Allowlist of ${esc(state.profile.name)}</h2><p class="muted small">The profile's own entries, and an <code>off &lt;entry&gt;</code> line for each provided entry it switches off. The provided entries aren't here: they come with every profile, with its languages and tools, and with this cluster's shared list, and the Allowlist tab lists them.</p><textarea id="raw-text">${esc(text)}</textarea><div class="form-error" id="raw-error"></div>
     <div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="raw-save">Save</button></div>`;
 
   modal(html, (card) => {
@@ -1897,6 +1918,33 @@ async function editForwards(op, name, port) {
   await openProfile(state.profile.name);
 
   toast(answer.message, answer.changed ? 'ok' : '');
+}
+
+/**
+ * One edit of the cluster's shared entries (add or remove), then the page
+ * drawn again with the list as it is now and what the edit did. A refusal
+ * is said beside the form.
+ */
+async function editSharedAllowlist(op, entry, flag) {
+  let answer;
+  try {
+    answer = await api('POST', '/api/shared/allowlist', { op, entry, flag });
+  } catch (error) {
+    $('#sa-error').textContent = error.message;
+    return;
+  }
+
+  // An added entry empties the form, which is then clean again for the
+  // refresh; one that changed nothing stays in it.
+  if (op === 'add' && answer.changed) {
+    state.sharedEntry = '';
+    state.sharedFlag = '';
+  }
+
+  const restarts = answer.restarts ? " · every profile's proxy restarts with it a few seconds after the last change" : '';
+  state.sharedResult = `${answer.message}${restarts}`;
+  state.shared = await call('GET', '/api/shared');
+  render();
 }
 
 /** The All forwards page's result: what the edit did, then where the forward is served, a line per profile. */
@@ -2066,6 +2114,13 @@ const actions = {
     } catch (error) {
       $('#fw-error').textContent = error.message;
     }
+  },
+
+  'sa-add'() {
+    state.sharedEntry = $('#sa-entry').value.trim();
+    state.sharedFlag = $('#sa-flag').value;
+
+    return editSharedAllowlist('add', state.sharedEntry, state.sharedFlag);
   },
 
   'sf-add'() {
@@ -2349,15 +2404,10 @@ function bindLanguagesAndExtensions() {
   });
 }
 
-/** A one-line summary per profile of what a bulk edit did. */
-function describeBulkResult(op, entry, results) {
-  const lines = Object.entries(results).map(([profile, outcome]) => `  ${profile.padEnd(24)} ${outcome}`);
-  return `${op} ${entry}\n` + lines.join('\n');
-}
-
 /**
  * The Forwards tab's switches, ✕ buttons and form, with the address its name
- * makes as it is typed, and the All forwards page's form and ✕ buttons.
+ * makes as it is typed, the All forwards page's form and ✕ buttons, and
+ * Enter in the All allowlists page's entry.
  */
 function bindForwards() {
   each('[data-fw-toggle]', (toggle) => {
@@ -2396,7 +2446,7 @@ function bindForwards() {
   }
 
   // Enter in a form's box adds, as its button does.
-  const enterAdds = { '#fw-name': 'fw-add', '#fw-port': 'fw-add', '#sf-name': 'sf-add', '#sf-port': 'sf-add' };
+  const enterAdds = { '#fw-name': 'fw-add', '#fw-port': 'fw-add', '#sf-name': 'sf-add', '#sf-port': 'sf-add', '#sa-entry': 'sa-add' };
   for (const [selector, action] of Object.entries(enterAdds)) {
     const box = $(selector);
     if (box) {
@@ -2527,29 +2577,8 @@ function bind() {
     };
   });
 
-  each('[data-bulk]', (button) => {
-    button.onclick = async () => {
-      const op = button.dataset.bulk;
-      const entry = $('#bk-entry').value.trim();
-      const flag = $('#bk-flag').value;
-
-      let results;
-      try {
-        results = await api('POST', '/api/allowlist/bulk', { op, entry, flag });
-      } catch (error) {
-        $('#bk-error').textContent = error.message;
-        return;
-      }
-
-      // Kept in the state and drawn now: the form still holds what was typed,
-      // so the refresh of the profile list wouldn't redraw it. Drawn with the
-      // same entry and access, the form is clean again for the next refresh.
-      state.bulkEntry = entry;
-      state.bulkFlag = flag;
-      state.bulkResult = describeBulkResult(op, entry, results);
-      render();
-      loadProfiles();
-    };
+  each('[data-sa-remove]', (button) => {
+    button.onclick = () => editSharedAllowlist('remove', button.dataset.saRemove, button.dataset.flag);
   });
 
   each('[data-approve]', (button) => {
@@ -2594,7 +2623,7 @@ document.querySelectorAll('.nav-item').forEach((button) => {
     if (state.view === 'requests') {
       state.requests = await call('GET', '/api/requests');
     }
-    if (state.view === 'shared-forwards') {
+    if (state.view === 'bulk' || state.view === 'shared-forwards') {
       state.shared = await call('GET', '/api/shared');
     }
     if (state.view !== 'profile') {

@@ -17,6 +17,12 @@ network; ``hardcode_cli.lan`` has the rules for the address). ``effective``
 lists the entries, as the CLI, the app and the admin show them, and ``pins``
 the names on your network.
 
+On Kubernetes, a cluster has a list of its own too, which its admins keep
+and every profile there has: its shared entries (``shared_entries``),
+given to every profile beside the provided ones, and switched off in a
+profile in the same way. A profile on your computer has none: every
+function here takes them as ``shared``, empty unless given.
+
 An entry's rules are the same as in ``images/squid/allowlist-render.sh``,
 which turns the rendered file into Squid and CoreDNS rules;
 ``tests/allowlist-corpus.txt`` is run through both to keep them in step.
@@ -62,6 +68,10 @@ HEADER_WIDTH = len(CUSTOM_HEADER)
 # Where an entry comes from, in a full list: one of the blocks' keys, or this.
 CUSTOM = "custom"
 
+# Where a cluster's shared entry comes from, in a full list, and its section.
+SHARED = "shared"
+SHARED_SECTION = "Shared"
+
 # "github:OWNER/REPO", which allow, deny and remove take for one GitHub repository:
 # an owner (letters, digits, inner hyphens) and a repository name (letters,
 # digits, ".", "-", "_"), as GitHub allows them. It is never written as it
@@ -88,8 +98,10 @@ class Entry:
     the name and ``address`` the address, and it allows nothing by itself.
 
     In a full list (``effective``), ``source`` says where the entry comes
-    from (a block's key, or ``custom``), ``provided`` whether HardCode
-    provides it, ``section`` names its block, and ``language`` is the
+    from (a block's key, ``custom``, or ``shared`` for one of the cluster's
+    shared entries), ``provided`` whether it comes with the profile rather
+    than being its own (HardCode's, or the cluster's: either is switched
+    off, not deleted), ``section`` names its block, and ``language`` is the
     language or tool it comes with (``""`` for the others).
     """
 
@@ -526,12 +538,35 @@ def _key(item: Entry) -> tuple[str, bool]:
     return canonical(item.entry, item.flag), item.flag == "ssh"
 
 
-def provided(enabled: Iterable[str]) -> list[Entry]:
+def shared_entries(shared: str) -> list[Entry]:
     """
-    Every entry HardCode provides to a profile with the *enabled* languages
-    and tools, block by block, each switched on.
+    The entries of a cluster's shared list (*shared*, in the allowlist's
+    own form), as every profile on the cluster gets them: each switched
+    on, ``source`` shared, under ``SHARED_SECTION``, like a provided one.
+
+    Its commented-out lines and its ``off`` and ``lan`` lines aren't
+    entries of it. A line the proxy couldn't make sense of is listed,
+    invalid, and never given to the proxy (``render``): one line of the
+    cluster's mustn't stop every profile's proxy.
     """
     entries = []
+
+    for item in parse(shared):
+        if not item.enabled or item.off_line or item.lan_line:
+            continue
+
+        entries.append(replace(item, line=-1, section=SHARED_SECTION, language="", source=SHARED, provided=True))
+
+    return entries
+
+
+def provided(enabled: Iterable[str], shared: str = "") -> list[Entry]:
+    """
+    Every entry that comes with a profile with the *enabled* languages and
+    tools, each switched on: on a cluster, its shared entries (*shared*:
+    ``shared_entries``), then HardCode's, block by block.
+    """
+    entries = shared_entries(shared)
 
     for block in langs.blocks(enabled):
         language = "" if block.every_profile else block.key
@@ -551,19 +586,21 @@ def provided(enabled: Iterable[str]) -> list[Entry]:
     return entries
 
 
-def providers(enabled: Iterable[str], entry: str, ssh: bool = False) -> list[Entry]:
+def providers(enabled: Iterable[str], entry: str, ssh: bool = False, shared: str = "") -> list[Entry]:
     """
     The provided entries that are *entry* (its HTTPS form, or with *ssh* its
-    SSH form), among those a profile with the *enabled* languages has.
+    SSH form), among those a profile with the *enabled* languages has, and
+    on a cluster the *shared* ones.
     """
-    return [item for item in provided(enabled) if _matches(item, entry, ssh)]
+    return [item for item in provided(enabled, shared) if _matches(item, entry, ssh) and not item.invalid]
 
 
-def effective(text: str, enabled: Iterable[str]) -> list[Entry]:
+def effective(text: str, enabled: Iterable[str], shared: str = "") -> list[Entry]:
     """
     Everything a profile's allowlist has: the profile's own, as *text* has
-    them (``source`` custom), then the provided entries block by block, each
-    switched on unless an ``off`` line in *text* switches it off.
+    them (``source`` custom), then the provided entries (on a cluster, its
+    *shared* ones first) block by block, each switched on unless an ``off``
+    line in *text* switches it off.
 
     The profile's own come first, so that the app, the admin and ``hardcode
     allowlist`` show one just added at the top rather than below every block.
@@ -580,7 +617,7 @@ def effective(text: str, enabled: Iterable[str]) -> list[Entry]:
             continue
         entries.append(replace(item, source=CUSTOM))
 
-    for item in provided(enabled):
+    for item in provided(enabled, shared):
         entries.append(replace(item, enabled=_key(item) not in switched_off))
 
     return entries
@@ -611,11 +648,12 @@ def heading(title: str) -> str:
     return start + "-" * max(3, HEADER_WIDTH - len(start))
 
 
-def render(text: str, enabled: Iterable[str]) -> str:
+def render(text: str, enabled: Iterable[str], shared: str = "") -> str:
     """
-    The file the proxy is given: the provided entries block by block, those
-    switched off commented out, then the profile's own lines from *text*,
-    under Custom, and its ``lan`` lines under On your network.
+    The file the proxy is given: the provided entries block by block (on a
+    cluster, its *shared* ones first, under Shared), those switched off
+    commented out, then the profile's own lines from *text*, under Custom,
+    and its ``lan`` lines under On your network.
 
     An entry with the same access already written above isn't written
     again. A line of the profile's the proxy can't make sense of is passed
@@ -626,8 +664,10 @@ def render(text: str, enabled: Iterable[str]) -> str:
     written: set[tuple[str, str]] = set()
     section = None
 
-    for item in effective(text, enabled):
-        if not item.provided:
+    for item in effective(text, enabled, shared):
+        # A shared line the proxy couldn't make sense of is left out, not
+        # passed on: the cluster's list is every profile's.
+        if not item.provided or item.invalid:
             continue
 
         if item.section != section:
@@ -782,7 +822,7 @@ def _for_each_github_entry(text: str, entry: str, flag: str, edit) -> Optional[t
     return text, "; ".join(messages)
 
 
-def allow(text: str, entry: str, flag: str, enabled: Iterable[str]) -> tuple[str, str]:
+def allow(text: str, entry: str, flag: str, enabled: Iterable[str], shared: str = "") -> tuple[str, str]:
     """
     Allow *entry* with *flag* in a profile with the *enabled* languages:
     the new text, and what to say about it.
@@ -793,13 +833,14 @@ def allow(text: str, entry: str, flag: str, enabled: Iterable[str]) -> tuple[str
     read-only one) the profile gets an entry of its own.
 
     ``github:OWNER/REPO`` allows that repository's two entries
-    (``github_entries``), with *flag*.
+    (``github_entries``), with *flag*. On a cluster, its *shared* entries
+    count as provided ones.
     """
     repository = _for_each_github_entry(
         text,
         entry,
         flag,
-        lambda now, one: allow(now, one, flag, enabled),
+        lambda now, one: allow(now, one, flag, enabled, shared),
     )
     if repository is not None:
         return repository
@@ -807,7 +848,7 @@ def allow(text: str, entry: str, flag: str, enabled: Iterable[str]) -> tuple[str
     shown = _shown(entry, flag)
     ssh = flag == "ssh"
 
-    covering = [item for item in providers(enabled, entry, ssh) if item.flag in (flag, "rw")]
+    covering = [item for item in providers(enabled, entry, ssh, shared) if item.flag in (flag, "rw")]
     if covering:
         name = covering[0].section
         if off_lines(text, entry, ssh):
@@ -822,25 +863,26 @@ def allow(text: str, entry: str, flag: str, enabled: Iterable[str]) -> tuple[str
     return after, f"allowed {shown}"
 
 
-def switch(text: str, entry: str, on: bool, ssh: bool, enabled: Iterable[str]) -> tuple[str, str]:
+def switch(text: str, entry: str, on: bool, ssh: bool, enabled: Iterable[str], shared: str = "") -> tuple[str, str]:
     """
     Switch *entry* on or off in a profile with the *enabled* languages: the
     profile's own lines for it are commented back in or out, and a provided
     one loses or gets its ``off`` line. The new text, and what to say about it.
 
-    ``github:OWNER/REPO`` switches that repository's two entries.
+    ``github:OWNER/REPO`` switches that repository's two entries. On a
+    cluster, its *shared* entries are switched as provided ones are.
     """
     repository = _for_each_github_entry(
         text,
         entry,
         "ssh" if ssh else "",
-        lambda now, one: switch(now, one, on, ssh, enabled),
+        lambda now, one: switch(now, one, on, ssh, enabled, shared),
     )
     if repository is not None:
         return repository
 
     shown = canonical(entry) + (" (ssh)" if ssh else "")
-    offered = providers(enabled, entry, ssh)
+    offered = providers(enabled, entry, ssh, shared)
 
     if not (find(text, entry, ssh=ssh) or offered or off_lines(text, entry, ssh)):
         return text, f"'{shown}' is not in the allowlist"
@@ -858,7 +900,7 @@ def switch(text: str, entry: str, on: bool, ssh: bool, enabled: Iterable[str]) -
     return after, f"{state} {shown}"
 
 
-def delete(text: str, entry: str, ssh: bool, enabled: Iterable[str]) -> tuple[str, str]:
+def delete(text: str, entry: str, ssh: bool, enabled: Iterable[str], shared: str = "") -> tuple[str, str]:
     """
     Delete the profile's own lines for *entry*, in a profile with the
     *enabled* languages: the new text, and what to say about it.
@@ -866,19 +908,20 @@ def delete(text: str, entry: str, ssh: bool, enabled: Iterable[str]) -> tuple[st
     A provided entry can't be deleted, since it comes with its block; it can
     be switched off, which the refusal says.
 
-    ``github:OWNER/REPO`` deletes that repository's two entries.
+    ``github:OWNER/REPO`` deletes that repository's two entries. On a
+    cluster, its *shared* entries can't be deleted either.
     """
     repository = _for_each_github_entry(
         text,
         entry,
         "ssh" if ssh else "",
-        lambda now, one: delete(now, one, ssh, enabled),
+        lambda now, one: delete(now, one, ssh, enabled, shared),
     )
     if repository is not None:
         return repository
 
     shown = canonical(entry) + (" (ssh)" if ssh else "")
-    offered = providers(enabled, entry, ssh)
+    offered = providers(enabled, entry, ssh, shared)
 
     after = remove_entry(text, entry, ssh=ssh)
     if after == text and offered:

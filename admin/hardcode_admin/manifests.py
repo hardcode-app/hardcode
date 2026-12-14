@@ -813,8 +813,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     """
     The profile's spec, with the operator's defaults filled in, and
     ``proxyAllowlist``: the allowlist the proxy is given, the profile's own
-    (``allowlist``) with the entries this HardCode provides to its languages,
-    and without the pins the operator ignores (``lan``, ``effective_pins``).
+    (``allowlist``) with the cluster's shared entries (``sharedAllowlist``,
+    from *defaults*' ``SHARED``) and the entries this HardCode provides to
+    its languages, and without the pins the operator ignores (``lan``,
+    ``effective_pins``).
 
     The Docker sidecar's and CoreDNS's images have no built-in default: the
     chart pins them (``profileDefaults``), and they are None without one
@@ -854,6 +856,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         return with_memory_limit(pick(key, fallback=built_in), inherited)
 
     own_allowlist = spec.get("allowlist") or ""
+    shared_allowlist = str(((defaults or {}).get(SHARED) or {}).get("allowlist") or "")
     languages = effective_languages(spec, defaults)
 
     internal_ranges = pick("internalRanges", fallback="")
@@ -875,7 +878,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "imagePullPolicy": pick("imagePullPolicy", fallback="IfNotPresent"),
         "imagePullSecrets": pick("imagePullSecrets", fallback=[]),
         "allowlist": own_allowlist,
-        "proxyAllowlist": allowlist.render(allowlist.ignore_pins(own_allowlist, ignored), languages),
+        "sharedAllowlist": shared_allowlist,
+        "proxyAllowlist": allowlist.render(allowlist.ignore_pins(own_allowlist, ignored), languages, shared_allowlist),
         "lan": {**lan_config, "pins": pins},
         "languages": languages,
         "extensions": list(spec.get("extensions") or []),
@@ -1795,7 +1799,7 @@ def _pin_rules(build: _Build) -> list[dict]:
     /128), on the ports its allowlist entries use (an SSH entry's port, or
     80 and 443). A pin no entry uses gets none, as it allows nothing.
     """
-    entries = allowlist.effective(build.spec["allowlist"], build.spec["languages"])
+    entries = allowlist.effective(build.spec["allowlist"], build.spec["languages"], build.spec["sharedAllowlist"])
     rules = []
 
     for pin in build.spec["lan"]["pins"]:

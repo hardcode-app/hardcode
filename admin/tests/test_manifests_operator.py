@@ -19,7 +19,7 @@ import yaml
 
 from hardcode_admin import manifests, operator, shared
 from hardcode_admin.operator import Operator, _status_only, allowlist_hash, generate_ca, profiles_path
-from hardcode_cli import langs
+from hardcode_cli import allowlist, langs
 
 from .helpers import VALUES, FakeK8s, chart_defaults, profile, ready_pod
 
@@ -1679,6 +1679,71 @@ class ForwardTests(unittest.TestCase):
         # The Services every profile has stay.
         for service in ("ryan-squid", "ryan-dns", "ryan-vscode"):
             self.assertIsNotNone(self.k8s.get(f"{SERVICES}/{service}"), service)
+
+
+class SharedAllowlistTests(unittest.TestCase):
+    """
+    The cluster's shared entries: in every profile's proxy, those made
+    later too, beside its own and HardCode's, without being copied into
+    any; a profile switches one off as it does one of HardCode's.
+    """
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.operator = Operator(self.k8s, chart_defaults({"image": "img:1"}))
+
+    def share(self, text):
+        """
+        The cluster's shared entries, as the admin writes them.
+        """
+        listed = shared.read(self.k8s, "test")
+        shared.write(self.k8s, "test", dataclasses.replace(listed, allowlist=text))
+
+    def make(self, name, own="pypi.org\n"):
+        self.k8s.create(PROFILES, profile(name, {"allowlist": own}))
+        return self.operator.reconcile(self.k8s.get(f"{PROFILES}/{name}"))
+
+    def given(self, name):
+        """
+        The allowlist a profile's proxy is given.
+        """
+        return self.k8s.get(f"{CONFIGMAPS}/{name}-allowlist")["data"]["allowlist.txt"]
+
+    def test_the_proxy_gets_them_under_their_own_heading(self):
+        defaults = shared.with_shared(chart_defaults(), shared.Shared(allowlist="artifacts.example.com\n"))
+        spec = manifests.effective_spec(profile("p"), defaults)
+
+        self.assertEqual(spec["sharedAllowlist"], "artifacts.example.com\n")
+        self.assertIn(
+            f"\n{allowlist.heading(allowlist.SHARED_SECTION)}\nartifacts.example.com\n", spec["proxyAllowlist"]
+        )
+        self.assertNotIn("artifacts.example.com", spec["allowlist"], "the profile's own stay its own")
+
+    def test_a_shared_entry_reaches_every_profile_those_made_later_too(self):
+        self.make("old")
+        self.assertNotIn("artifacts.example.com", self.given("old"))
+
+        self.share("artifacts.example.com\n")
+
+        # The list changed the profile's policy: held a few seconds, as any
+        # change of it is, then the proxy is given it.
+        self.assertGreater(self.operator.change_hold(self.k8s.get(f"{PROFILES}/old")), 0)
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/old"))
+        self.assertIn("\nartifacts.example.com\n", self.given("old"))
+
+        self.make("new")
+        self.assertIn("\nartifacts.example.com\n", self.given("new"))
+        self.assertEqual(self.k8s.get(f"{PROFILES}/new")["spec"]["allowlist"], "pypi.org\n", "nothing copied into it")
+
+    def test_a_profile_switches_one_off(self):
+        self.share("artifacts.example.com\nsonar.example.com rw\n")
+        self.make("p", own="pypi.org\noff sonar.example.com\n")
+
+        self.assertIn("\nartifacts.example.com\n", self.given("p"))
+        self.assertIn("\n#sonar.example.com", self.given("p"))
+        self.assertFalse(
+            [item for item in allowlist.parse(self.given("p")) if item.enabled and item.entry == "sonar.example.com"]
+        )
 
 
 class RestartsTests(unittest.TestCase):

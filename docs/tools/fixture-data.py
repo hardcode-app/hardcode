@@ -52,9 +52,13 @@ DEFAULTS = {
 }
 
 # The cluster's shared list, which every profile has too, and what every
-# profile inherits with it.
+# profile inherits with it: the company's package mirror and code
+# analysis, and the Go docs, which the page adds to it.
+SHARED_ALLOWLIST = (
+    "artifacts.ourcompany.example\nsonar.ourcompany.example    rw    # code analysis uploads\npkg.go.dev\n"
+)
 SHARED_FORWARDS = [{"name": "storybook", "port": 6006}, {"name": "docs", "port": 8080}]
-INHERITED = shared.with_shared(DEFAULTS, shared.Shared(forwards=SHARED_FORWARDS))
+INHERITED = shared.with_shared(DEFAULTS, shared.Shared(allowlist=SHARED_ALLOWLIST, forwards=SHARED_FORWARDS))
 
 TOKEN = "k3Zb7Qp1xJ9vL2mN8rT4wY6aC0eF5gH"
 TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
@@ -165,7 +169,8 @@ def summarise(obj: dict) -> dict:
     A profile as the admin's list of profiles shows it.
     """
     spec = manifests.effective_spec(obj, INHERITED)
-    enabled = [entry for entry in allowlist.effective(spec["allowlist"], spec["languages"]) if entry.enabled]
+    entries = allowlist.effective(spec["allowlist"], spec["languages"], spec["sharedAllowlist"])
+    enabled = [entry for entry in entries if entry.enabled]
 
     return {
         "name": obj["metadata"]["name"],
@@ -234,6 +239,9 @@ def main(stage: Path) -> None:
     text, _ = allowlist.add_pin(text, "gitlab.ourcompany.example", "192.168.71.200")
     text = allowlist.switch_off(text, ".pkg.dev")
     text = allowlist.switch_off(text, "repo.yarnpkg.com")
+
+    # In the admin's team-a, one of the cluster's shared entries switched off.
+    team_a_text = allowlist.switch_off(text, "sonar.ourcompany.example")
 
     entries = allowlist.effective(text, langs.LANGS)
     blocked_items = [item.as_dict() for item in blocked.parse(SQUID_LOG, DNS_LOG)]
@@ -318,7 +326,7 @@ def main(stage: Path) -> None:
     team_a = profile_object(
         "team-a",
         {
-            "allowlist": text,
+            "allowlist": team_a_text,
             "languages": team_a_languages,
             "extensions": ["eamodio.gitlens", "golang.go"],
             "vscodeHost": "team-a.code.example.com",
@@ -375,7 +383,9 @@ def main(stage: Path) -> None:
         },
         "spec": {**team_a["spec"], "effective": effective},
         "status": team_a["status"],
-        "allowlist": allowlist.as_dicts(allowlist.effective(effective["allowlist"], effective["languages"])),
+        "allowlist": allowlist.as_dicts(
+            allowlist.effective(effective["allowlist"], effective["languages"], effective["sharedAllowlist"])
+        ),
         "packages": ["postgresql-client"],
         "lan": {
             "enabled": effective["lan"]["enabled"],
@@ -419,7 +429,19 @@ def main(stage: Path) -> None:
         "secret": TOTP_SECRET,
         "qr": qr,
         "forwardHostTemplate": DEFAULTS["forwardHostTemplate"],
-        "shared": {"forwards": SHARED_FORWARDS, "chartForwards": DEFAULTS["forwards"], "problem": ""},
+        "shared": {
+            "allowlist": allowlist.as_dicts(allowlist.shared_entries(SHARED_ALLOWLIST)),
+            "forwards": SHARED_FORWARDS,
+            "chartForwards": DEFAULTS["forwards"],
+            "problem": "",
+        },
+        # What adding the Go docs to every profile answers with.
+        "sharedEntryAdded": {
+            "changed": True,
+            "message": "allowed pkg.go.dev on every profile",
+            "restarts": ["squid", "coredns"],
+            "due": 0,
+        },
         # What adding docs to every profile answers with, where it is served.
         "sharedForwardAdded": {
             "changed": True,

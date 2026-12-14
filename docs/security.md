@@ -343,7 +343,9 @@ languages while the chart's `profileDefaults.languages` is empty.
   before and after it, with the profile's languages, not by what the
   request names: switching on an entry an admin switched off, or
   `github:OWNER/REPO`, counts as the read-write entries it turns back on,
-  whichever languages are on at the time.
+  whichever languages are on at the time. The cluster's shared entries
+  count as HardCode's: switching one back on that an admin switched off
+  needs the rights it opens.
   Taking something away is never held back.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
   Docker sidecar, the volumes and extra mounts, the environment, the
@@ -351,6 +353,11 @@ languages while the chart's `profileDefaults.languages` is empty.
   own profiles, and their copies of them, get the chart's defaults for
   these, as many as their rights allow; a copy keeps its source's
   allowlist, read-write entries included, but not its forwards.
+- **The cluster's shared list is an admin's.** Its entries and forwards
+  (the ConfigMap `hardcode-shared`) reach every profile, those made later
+  and members' included, so only an admin adds or removes them; a profile
+  may switch one off. Anyone who can edit that ConfigMap with the
+  Kubernetes API can do the same.
 - **A forward is an admin's decision.** It publishes a server in the
   sandbox, with no token, to whoever reaches its address: a way in that
   the allowlist doesn't cover, through which code in the sandbox can hand
@@ -526,9 +533,9 @@ languages while the chart's `profileDefaults.languages` is empty.
   whose rights say *edit* needs nobody's approval for what their ticks
   allow.
 - **The Kubernetes API is above the admin UI's roles.** Anyone who can
-  edit `Profile` objects, or the `hardcode-admin-users` Secret, in the
-  release's namespace can change any sandbox's policy, or make themselves
-  an admin. Keep that access to the people who run HardCode.
+  edit `Profile` objects, the `hardcode-shared` ConfigMap or the
+  `hardcode-admin-users` Secret, in the release's namespace can change any
+  sandbox's policy, or every sandbox's, or make themselves an admin. Keep that access to the people who run HardCode.
 - **The admin's login throttle keys on the client address.** Behind a
   proxy, it believes `X-Forwarded-For` only from the addresses in
   `admin.trustedProxies`, read from the right, so a client can't pick its

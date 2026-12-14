@@ -230,7 +230,7 @@ port-forward` doesn't go through these policies, and keeps working.
 | To | In the admin UI | Or |
 |---|---|---|
 | change what a sandbox may reach | the profile's **Allowlist** tab | `spec.allowlist` |
-| change it in every sandbox at once | **All allowlists** | `POST /api/allowlist/bulk` |
+| change it in every sandbox at once, and in those made later | **All allowlists** | `POST /api/shared/allowlist` |
 | switch a language or tool | the profile's **Languages / Tools** tab | `spec.languages` |
 | add a VS Code extension | the profile's **Extensions** tab | `spec.extensions` |
 | see what a sandbox was refused | the profile's **Blocked traffic** tab | `GET /api/profiles/{name}/blocked` |
@@ -475,9 +475,9 @@ there decides:
 
 - **the allowlist**: its block of provided entries (its registries). The
   operator gives the proxy the provided entries of the profile's languages
-  and tools with `spec.allowlist`, the profile's own entries and the
-  provided ones it switches off (`off <entry>`), whenever it applies the
-  profile, so the proxy follows a change of `spec.languages` within
+  and tools, and the cluster's shared ones, with `spec.allowlist`, the
+  profile's own entries and the provided ones it switches off
+  (`off <entry>`), whenever it applies the profile, so the proxy follows a change of `spec.languages` within
   seconds, however it was made. An upgrade of HardCode whose blocks
   changed reaches every profile at the operator's next pass, which logs
   what changed (`profile team-a: allowlist Rust: + newrustsite.com`) and
@@ -510,6 +510,26 @@ A profile without `spec.languages` has the chart's
 `profileDefaults.languages` later changes the extensions and the provided
 allowlist entries of such profiles at their next reconcile.
 
+### The cluster's shared list
+
+What every profile on the cluster has, those made later too, besides its
+own and HardCode's and the chart's: a ConfigMap in the release's
+namespace, `hardcode-shared`, which the admin makes the first time one of
+its pages (**All allowlists**, **All forwards**) writes to it. Helm
+doesn't own it, so `helm upgrade` never resets it, and `helm uninstall`
+leaves it, as it leaves the accounts' Secret.
+
+| Key | Holds |
+|---|---|
+| `allowlist.txt` | entries in the allowlist's own form ([format](allowlist.md#entry-format)), one a line: every profile's proxy gets them under *Shared*, after the profile's own, as it gets HardCode's. A profile switches one off with `off <entry>` in `spec.allowlist`. Commented-out, `off` and `lan` lines aren't entries of it, and a line the proxy couldn't make sense of is left out of every profile's rules rather than stopping their proxies |
+| `forwards.json` | a JSON list of `{name, port}`: every profile's forwards after the chart's ([Forwards](#forwards)). A profile switches one off with `{name, enabled: false}` in `spec.forwards` |
+
+Nothing of it is copied into the profiles. Only admins change it, on the
+admin UI or with `kubectl edit configmap hardcode-shared`; every profile
+gets a change within seconds of the admin making it (a minute with
+`kubectl`), and the proxies restart with a change of `allowlist.txt` as
+they do with any change of a profile's allowlist.
+
 ### What the operator does
 
 - Watches `Profile` objects in its namespace (and lists them all again
@@ -534,14 +554,16 @@ allowlist entries of such profiles at their next reconcile.
   wants (host cleared, a forward gone, policies switched off).
 - It reads the cluster's shared list, the ConfigMap `hardcode-shared`, on
   every pass, so a change of it reaches every profile, those made later
-  too. The admin has every profile reconciled at once after a change it
-  makes; one made with `kubectl` arrives at the next pass, within a
-  minute. A list it can't read serves no shared forward, and every
-  profile's status says so.
+  too ([The shared list](#the-clusters-shared-list)). The admin has every
+  profile reconciled at once after a change it makes; one made with
+  `kubectl` arrives at the next pass, within a minute. A forwards list it
+  can't read serves no shared forward, and every profile's status says
+  so.
 - The proxy's allowlist is **computed on every pass**: `spec.allowlist`
-  with the entries this version of HardCode provides to the profile's
-  languages, into the `<profile>-allowlist` ConfigMap; when that differs
-  from what the ConfigMap had, each changed entry is logged.
+  with the cluster's shared entries and the entries this version of
+  HardCode provides to the profile's languages, into the
+  `<profile>-allowlist` ConfigMap; when that differs from what the
+  ConfigMap had, each changed entry is logged.
 - **Ready means the current policy is what's running.** A squid or CoreDNS
   pod counts only if it is Ready, not being deleted, and carries the hash
   of the allowlist just applied (the VS Code container likewise with its
@@ -665,7 +687,7 @@ one release per namespace.
 |---|---|
 | `profiles/<name>/` (`.env`, `allowlist.txt`, override) | a `Profile` object: `spec.allowlist`, `spec.languages`, `spec.extensions`, `spec.image`, sizes, mounts |
 | `hardcode -p name up` | the operator, as soon as the Profile exists |
-| `hardcode --all allow …` | **All allowlists** in the admin UI, or `POST /api/allowlist/bulk` |
+| `hardcode --all allow …` | **All allowlists** in the admin UI, or `POST /api/shared/allowlist`: the cluster's shared list, which profiles made later get too |
 | `hardcode enable` / `disable` (a language) | `spec.languages`, switched on the admin's **Languages / Tools** tab (its allowlist entries and extensions; the image stays as it is) |
 | `hardcode allowlist` | the admin's **Allowlist** tab, or `GET /api/profiles/{name}` (its `allowlist`) |
 | `profiles/<name>/proxy/allowlist.txt` | the `<profile>-allowlist` ConfigMap |

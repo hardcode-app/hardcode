@@ -71,8 +71,8 @@
     if (path === '/api/template') return json({ allowlist: data.template });
     if (path === '/api/languages') return json(data.catalogue);
     if (path.endsWith('/extensions')) return json({ changed: true, message: 'added extension' });
-    if (path === '/api/allowlist/bulk') return json({ 'team-a': 'changed', 'team-b': 'changed', research: 'unchanged' });
     if (path === '/api/shared') return json(data.shared);
+    if (path === '/api/shared/allowlist') return json(data.sharedEntryAdded);
     if (path === '/api/shared/forwards') return json(data.sharedForwardAdded);
     if (path.endsWith('/forwards')) return json({ changed: true, message: 'added forward' });
     if (path.endsWith('/blocked')) return json(data.blocked);
@@ -109,8 +109,9 @@
   }
 
   /**
-   * All allowlists with an entry added everywhere; All forwards with one
-   * added to every profile; People; or People with a member's dialog open.
+   * All allowlists with an entry added to every profile; All forwards with
+   * a forward added to every profile; People; or People with a member's
+   * dialog open.
    */
   async function navigation() {
     const pages = { bulk: 'bulk', 'shared-forwards': 'shared-forwards' };
@@ -126,10 +127,10 @@
     }
 
     if (view === 'bulk') {
-      await waitFor(() => $('#bk-entry'));
-      $('#bk-entry').value = 'github.com/ourcompany';
-      $('[data-bulk="add"]').click();
-      await waitFor(() => $('#bk-result').textContent);
+      await waitFor(() => $('#sa-entry'));
+      $('#sa-entry').value = 'pkg.go.dev';
+      $('[data-act="sa-add"]').click();
+      await waitFor(() => $('#sa-result') && $('#sa-result').textContent);
       return;
     }
 
@@ -161,11 +162,11 @@
     $(`[data-tab="${tab}"]`).click();
     await waitFor(() => $('.tab.active').dataset.tab === tab && (tab !== 'blocked' || $('#view tbody tr td.mono')));
 
-    // The allowlist scrolled to its first language block, the end of the
-    // section before it still in view.
+    // The allowlist scrolled to the cluster's shared entries, the end of
+    // the profile's own still in view, and HardCode's below.
     if (view === 'profile-allowlist') {
       const scroller = $('#view');
-      const block = [...scroller.querySelectorAll('tr.section-row')].find((row) => row.textContent.includes('comes with the language'));
+      const block = [...scroller.querySelectorAll('tr.section-row')].find((row) => row.textContent.includes('every profile on this cluster'));
       scroller.scrollTop += block.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 240;
     }
 

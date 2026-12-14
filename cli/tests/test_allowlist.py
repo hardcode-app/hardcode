@@ -496,6 +496,69 @@ class ProvidedEditTests(unittest.TestCase):
         self.assertEqual(lines.index("other.example"), lines.index("mine.example") + 1)
 
 
+class SharedTests(unittest.TestCase):
+    """
+    A cluster's shared entries (Kubernetes): given to every profile beside
+    the provided ones, and switched off in a profile as they are. A profile
+    on your computer has none, and nothing changes for it.
+    """
+
+    SHARED = (
+        "internal.example.com\n#paused.example\ngit.example.com:2222 ssh\noff x.org\nlan x.org 10.0.0.5\nbad entry\n"
+    )
+
+    def test_the_shared_entries_are_its_active_lines(self):
+        entries = allowlist.shared_entries(self.SHARED)
+
+        self.assertEqual(
+            [(item.entry, item.flag, item.invalid) for item in entries],
+            [("internal.example.com", "", False), ("git.example.com:2222", "ssh", False), ("bad", "entry", True)],
+            "commented out, off and lan lines aren't entries of it",
+        )
+        self.assertTrue(all(item.provided and item.source == allowlist.SHARED for item in entries))
+        self.assertEqual({item.section for item in entries}, {allowlist.SHARED_SECTION})
+
+    def test_the_profiles_own_then_the_shared_then_hardcodes(self):
+        entries = allowlist.effective("mine.example\n", ["rust"], self.SHARED)
+        sources = list(dict.fromkeys(item.source for item in entries))
+
+        self.assertEqual(sources[:3], ["custom", "shared", "vscode"])
+
+    def test_a_profile_switches_one_off_as_it_does_a_provided_one(self):
+        text, message = allowlist.switch("", "internal.example.com", False, False, [], self.SHARED)
+        self.assertEqual(
+            (text.splitlines()[-1], message), ("off internal.example.com", "disabled internal.example.com")
+        )
+
+        entries = {item.entry: item.enabled for item in allowlist.effective(text, [], self.SHARED)}
+        self.assertFalse(entries["internal.example.com"])
+
+        rendered = allowlist.render(text, [], self.SHARED)
+        self.assertIn("\n#internal.example.com", rendered)
+
+        with self.assertRaisesRegex(AllowlistError, "comes with Shared and can't be deleted: switch it off instead"):
+            allowlist.delete("", "internal.example.com", False, [], self.SHARED)
+
+        self.assertEqual(
+            allowlist.allow("", "internal.example.com", "", [], self.SHARED),
+            ("", "internal.example.com is already allowed (it comes with Shared)"),
+        )
+
+    def test_the_proxy_gets_them_and_never_a_line_it_cannot_read(self):
+        rendered = allowlist.render("mine.example\n", [], self.SHARED)
+        entries = allowlist.parse(rendered)
+
+        self.assertIn(f"\n{allowlist.heading(allowlist.SHARED_SECTION)}\ninternal.example.com\n", rendered)
+        self.assertIn("\ngit.example.com:2222        ssh\n", rendered)
+        self.assertFalse([item for item in entries if item.invalid], "one line of the cluster's stops no proxy")
+
+    def test_without_them_nothing_changes(self):
+        text = TEMPLATE.read_text(encoding="utf-8")
+
+        self.assertEqual(allowlist.render(text, ["rust"]), allowlist.render(text, ["rust"], ""))
+        self.assertEqual(allowlist.effective(text, ["rust"]), allowlist.effective(text, ["rust"], ""))
+
+
 class GithubRepositoryTests(unittest.TestCase):
     """
     ``github:OWNER/REPO``: one GitHub repository's two entries at once, as

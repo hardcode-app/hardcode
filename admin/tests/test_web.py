@@ -3,8 +3,9 @@ The HTTP API end to end, with Flask's test client: sign-in with TOTP
 enrolment, revocation, the second-factor and password limits, the idle
 timeout, cross-site refusals, profiles (names, deletion), languages and
 extensions (and how far a VS Code container has got with installing them),
-allowlist edits (single, bulk, and racing each other), settings, admins, and
-signing out.
+allowlist edits (single, the cluster's shared list, and racing each other),
+forwards (a profile's and the shared list's), settings, admins, and signing
+out.
 """
 
 import base64
@@ -513,20 +514,6 @@ class WebTests(unittest.TestCase):
         edit({"op": "remove", "entry": "github.com/ourcompany"})
         self.assertIsNone(self.entry("team-a", "github.com/ourcompany"))
 
-        # Every profile's allowlist at once.
-        def bulk(body):
-            return self.client.post("/api/allowlist/bulk", json=body)
-
-        both_changed = {"team-a": "changed", "team-b": "changed"}
-        self.assertEqual(bulk({"op": "add", "entry": "github.com/everyone"}).json, both_changed)
-        self.assertEqual(
-            bulk({"op": "add", "entry": "github.com/everyone"}).json,
-            {"team-a": "unchanged", "team-b": "unchanged"},
-        )
-        self.assertEqual(bulk({"op": "remove", "entry": "github.com/everyone"}).json, both_changed)
-        self.assertEqual(bulk({"op": "add", "entry": "com"}).status_code, 400, "checked once, not per profile")
-        self.assertEqual(bulk({"op": "bogus", "entry": "x.org"}).status_code, 400)
-
         # Settings, and the whole allowlist as text.
         response = self.client.patch(
             "/api/profiles/team-b",
@@ -843,9 +830,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(added.json, policy_changed(self.now[0]), "adding it switches it back on")
         self.assertTrue(self.entry("team-a", "crates.io")["enabled"])
 
-        results = self.client.post("/api/allowlist/bulk", json={"op": "disable", "entry": "static.crates.io"}).json
-        self.assertEqual(results, {"team-a": "changed", "team-b": "changed"})
-        self.assertFalse(self.entry("team-b", "static.crates.io")["enabled"])
+        self.assertTrue(self.entry("team-b", "crates.io")["enabled"], "another profile is left alone")
 
     def test_new_languages_survive_a_concurrent_allowlist_edit(self):
         self.sign_in()
@@ -1269,6 +1254,101 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.shown_forwards("team-a"), [])
         self.assertEqual(self.shared_forward("remove", "web").status_code, 400)
         self.assertEqual(len(reconciles), 3)
+
+    def shared_entry(self, op, entry, flag=""):
+        """
+        One edit of the cluster's shared allowlist entries.
+        """
+        return self.client.post("/api/shared/allowlist", json={"op": op, "entry": entry, "flag": flag})
+
+    def test_a_shared_entry_reaches_every_profile_those_made_later_too(self):
+        reconciles = []
+        app = create_app(
+            self.k8s,
+            self.users,
+            {"image": "img:1"},
+            cookie_secure="never",
+            template_allowlist=TEMPLATE,
+            clock=lambda: self.now[0],
+            on_shared_change=lambda: reconciles.append("all"),
+        )
+        app.testing = True
+        self.client = app.test_client()
+        self.sign_in()
+        self.client.post("/api/profiles", json={"name": "team-a"})
+        entries_before = self.client.get("/api/profiles/team-a").json["entries"]
+
+        added = self.shared_entry("add", "Artifacts.Example.com")
+        self.assertEqual(
+            added.json,
+            policy_changed(self.now[0], message="allowed artifacts.example.com on every profile"),
+            "every profile's proxy restarts with it",
+        )
+        self.assertEqual(reconciles, ["all"], "every profile is reconciled at once")
+
+        # Kept in the cluster's ConfigMap, not copied into the profiles.
+        config_map = self.k8s.get(f"/api/v1/namespaces/test/configmaps/{shared.NAME}")
+        self.assertEqual(config_map["data"][shared.ALLOWLIST], "artifacts.example.com\n")
+        self.assertNotIn("artifacts.example.com", self.stored_spec("team-a")["allowlist"])
+
+        entry = self.entry("team-a", "artifacts.example.com")
+        self.assertEqual(
+            (entry["source"], entry["section"], entry["provided"], entry["enabled"]),
+            ("shared", "Shared", True, True),
+        )
+        self.assertEqual(self.client.get("/api/profiles/team-a").json["entries"], entries_before + 1)
+        self.assertEqual(
+            [(item["entry"], item["flag"]) for item in self.client.get("/api/shared").json["allowlist"]],
+            [("artifacts.example.com", "")],
+        )
+
+        # A profile made afterwards has it, and switches it off on its own.
+        self.client.post("/api/profiles", json={"name": "team-b"})
+        self.assertTrue(self.entry("team-b", "artifacts.example.com")["enabled"])
+
+        self.client.post("/api/profiles/team-b/allowlist", json={"op": "disable", "entry": "artifacts.example.com"})
+        self.assertIn("\noff artifacts.example.com\n", self.stored_spec("team-b")["allowlist"])
+        self.assertFalse(self.entry("team-b", "artifacts.example.com")["enabled"])
+        self.assertTrue(self.entry("team-a", "artifacts.example.com")["enabled"])
+
+        refused = self.client.post(
+            "/api/profiles/team-a/allowlist", json={"op": "remove", "entry": "artifacts.example.com"}
+        )
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("comes with Shared and can't be deleted: switch it off instead", refused.json["error"])
+
+        # The same again, one of HardCode's, a new access, and taken away.
+        self.assertEqual(
+            self.shared_entry("add", "artifacts.example.com").json,
+            {"changed": False, "message": "artifacts.example.com is already allowed on every profile"},
+        )
+        self.assertEqual(
+            self.shared_entry("add", "update.code.visualstudio.com").json,
+            {
+                "changed": False,
+                "message": "update.code.visualstudio.com is already allowed: every profile has it (VS Code)",
+            },
+        )
+        self.assertEqual(self.shared_entry("add", "artifacts.example.com", "rw").json["changed"], True)
+        self.assertEqual(self.entry("team-a", "artifacts.example.com")["flag"], "rw")
+
+        removed = self.shared_entry("remove", "artifacts.example.com")
+        self.assertEqual(removed.json["message"], "removed artifacts.example.com from every profile")
+        self.assertIsNone(self.entry("team-a", "artifacts.example.com"))
+        self.assertEqual(len(reconciles), 3)
+
+    def test_shared_entries_are_checked(self):
+        self.with_chart()
+
+        for body in (
+            {"op": "add", "entry": "com"},
+            {"op": "enable", "entry": "x.org"},
+            {"op": "add", "entry": "x.org", "flag": "bogus"},
+            {"op": "remove", "entry": "nowhere.example"},
+        ):
+            self.assertEqual(self.client.post("/api/shared/allowlist", json=body).status_code, 400, body)
+
+        self.assertIsNone(self.k8s.get(f"/api/v1/namespaces/test/configmaps/{shared.NAME}"), "nothing was written")
 
     def test_shared_forwards_are_checked(self):
         self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE)

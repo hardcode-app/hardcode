@@ -38,7 +38,7 @@ profiles are isolated from each other and can run different images.
 | `profiles/<name>/` (.env, allowlist.txt, override) | a `Profile` object: `spec.languages`, `spec.extensions`, `spec.allowlist`, `spec.image`, sizes, mounts |
 | `hardcode enable/disable <lang>`, `hardcode extension add` | the **Languages / Tools** and **Extensions** tabs, or a patch to `spec.languages` / `spec.extensions` |
 | `hardcode -p name up` | the operator, as soon as the Profile exists |
-| `hardcode --all allow …` | **All allowlists** in the admin UI, or `POST /api/allowlist/bulk` |
+| `hardcode --all allow …` | **All allowlists** in the admin UI (the cluster's shared list, which profiles made later get too), or `POST /api/shared/allowlist` |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts` (PVCs), applied to vscode and docker |
 | `hardcode forward` | `spec.forwards` → an Ingress per forward at the chart's `forwardHostTemplate`; **All forwards** for every profile |
 | the gateway | `vscodeHost` → an Ingress per profile, and one per forward, or `kubectl port-forward` |
@@ -98,10 +98,9 @@ live in the `hardcode-admin-users` Secret, members' requests in
   host, volume size, Docker sidecar, suspend), delete.
 - **Requests**: members' requests for allowlist entries, to approve or deny
   (emailed to every admin when `admin.smtp` is set).
-- **All allowlists**: add, remove, enable or disable an entry in every profile
-  at once, with a per-profile result.
-- **All forwards**: the forwards every profile has, those made later too
-  (the cluster's shared list, in the ConfigMap `hardcode-shared`).
+- **All allowlists** and **All forwards**: the entries and the forwards
+  every profile has, those made later too (the cluster's shared list, in
+  the ConfigMap `hardcode-shared`); a profile switches one off.
 - **People**: admins and members; add, change a member's rights, remove,
   reset someone's 2FA. A member signs in too, and sees only the profiles
   they own.

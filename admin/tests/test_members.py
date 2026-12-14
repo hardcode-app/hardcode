@@ -253,7 +253,7 @@ class OwnProfilesTests(MemberTestCase):
         member = self.member()
 
         attempts = [
-            member.post("/api/allowlist/bulk", json={"op": "add", "entry": "example.com"}),
+            member.post("/api/shared/allowlist", json={"op": "add", "entry": "example.com"}),
             member.post("/api/shared/forwards", json={"op": "add", "name": "web", "port": 3000}),
             member.get("/api/shared"),
             member.get("/api/users"),
@@ -425,6 +425,32 @@ class AllowlistRightsTests(MemberTestCase):
         self.assertEqual(
             self.allowlist(member, "mine", op="disable", entry="static.crates.io").json, policy_changed(self.now[0])
         )
+
+    def test_the_clusters_shared_entries_are_switched_as_hardcodes_are(self):
+        member = self.member(allowlist="ask", rw=False)
+        self.profile("mine", owner=MEMBER_EMAIL)
+        self.admin.post("/api/shared/allowlist", json={"op": "add", "entry": "artifacts.example.com"})
+        self.admin.post("/api/shared/allowlist", json={"op": "add", "entry": "sonar.example.com", "flag": "rw"})
+
+        shared = self.entry(member, "mine", "artifacts.example.com")
+        self.assertEqual((shared["source"], shared["provided"], shared["enabled"]), ("shared", True, True))
+
+        # Off at once; back on is what their rights say, as for HardCode's.
+        self.assertEqual(
+            self.allowlist(member, "mine", op="disable", entry="artifacts.example.com").json,
+            policy_changed(self.now[0]),
+        )
+        response = self.allowlist(member, "mine", op="enable", entry="artifacts.example.com")
+        self.assertEqual((response.status_code, response.json["requested"]), (202, True))
+
+        self.allowlist(self.admin, "mine", op="disable", entry="sonar.example.com")
+        refused = self.allowlist(member, "mine", op="enable", entry="sonar.example.com")
+        self.assertEqual(refused.status_code, 403, "read-write needs its tick")
+
+        deleted = self.allowlist(member, "mine", op="remove", entry="artifacts.example.com")
+        self.assertEqual(deleted.status_code, 400, "switched off, not deleted")
+
+        self.assertEqual(member.post("/api/shared/allowlist", json={"op": "remove", "entry": "x.org"}).status_code, 403)
 
 
 class RequestsTests(MemberTestCase):
