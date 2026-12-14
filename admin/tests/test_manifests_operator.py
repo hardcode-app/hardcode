@@ -1237,6 +1237,93 @@ class HostTemplateTests(unittest.TestCase):
         self.assertEqual(status["phase"], "Error")
         self.assertIn("isn't a host name", status["message"])
 
+    def admin_ingress(self, host="hardcode-admin.example.com"):
+        """
+        An Ingress in the namespace that isn't a profile's: the admin's own.
+        """
+        self.k8s.create(
+            INGRESSES,
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "Ingress",
+                "metadata": {
+                    "name": "hc-hardcode-admin",
+                    "namespace": "test",
+                    "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                },
+                "spec": {"rules": [{"host": host}]},
+            },
+        )
+
+    def test_a_host_another_ingress_serves_stays_its(self):
+        self.admin_ingress()
+        self.k8s.create(PROFILES, profile("admin"))
+        self.k8s.create(PROFILES, profile("team-a"))
+
+        self.operator.reconcile_by_name("admin")
+        self.operator.reconcile_by_name("team-a")
+
+        self.assertEqual(
+            self.hosts(),
+            {
+                f"{INGRESSES}/hc-hardcode-admin": "hardcode-admin.example.com",
+                f"{INGRESSES}/team-a-vscode": "hardcode-team-a.example.com",
+            },
+            "the admin's Ingress keeps its host, and the profile gets none",
+        )
+        self.assertIsNotNone(self.k8s.get(f"{STATEFULSETS}/admin-vscode"), "the rest of it is there")
+
+        status = self.k8s.get(f"{PROFILES}/admin")["status"]
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn(
+            "Ingress not applied: its VS Code host hardcode-admin.example.com is already the host of the Ingress "
+            "hc-hardcode-admin",
+            status["message"],
+        )
+
+        # Its own Ingress is no one else's: reconciled again, team-a keeps it.
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/team-a"))
+        self.assertNotEqual(self.k8s.get(f"{PROFILES}/team-a")["status"]["phase"], "Error")
+        self.assertIn(f"{INGRESSES}/team-a-vscode", self.hosts())
+
+    def test_an_ingress_made_later_takes_the_host_back(self):
+        self.k8s.create(PROFILES, profile("admin"))
+        self.operator.reconcile_by_name("admin")
+        self.assertIn(f"{INGRESSES}/admin-vscode", self.hosts())
+
+        self.admin_ingress()
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/admin"))
+
+        self.assertEqual(self.hosts(), {f"{INGRESSES}/hc-hardcode-admin": "hardcode-admin.example.com"})
+
+    def test_another_profiles_old_host_is_waited_for(self):
+        # team-a had team-b's host as its own before the chart had a template.
+        self.k8s.create(PROFILES, profile("team-a", {"vscodeHost": "hardcode-team-b.example.com"}))
+        Operator(self.k8s, chart_defaults({"image": "img:1"})).reconcile_by_name("team-a")
+        self.k8s.create(PROFILES, profile("team-b"))
+
+        self.operator.reconcile_by_name("team-b")
+        self.assertNotIn(f"{INGRESSES}/team-b-vscode", self.hosts(), "never two Ingresses with one host")
+
+        self.operator.reconcile_by_name("team-a")
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/team-b"))
+        self.assertEqual(
+            self.hosts(),
+            {
+                f"{INGRESSES}/team-a-vscode": "hardcode-team-a.example.com",
+                f"{INGRESSES}/team-b-vscode": "hardcode-team-b.example.com",
+            },
+        )
+
+    def test_without_a_template_a_host_of_its_own_is_as_before(self):
+        self.admin_ingress("shared.example.com")
+        self.k8s.create(PROFILES, profile("team-a", {"vscodeHost": "shared.example.com"}))
+
+        Operator(self.k8s, chart_defaults({"image": "img:1"})).reconcile_by_name("team-a")
+
+        self.assertEqual(self.hosts()[f"{INGRESSES}/team-a-vscode"], "shared.example.com")
+        self.assertNotEqual(self.k8s.get(f"{PROFILES}/team-a")["status"]["phase"], "Error")
+
 
 class ForwardTests(unittest.TestCase):
     """

@@ -16,7 +16,7 @@ import hashlib
 import ipaddress
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from hardcode_cli import allowlist, lan, langs, packages
 
@@ -622,6 +622,54 @@ def profile_order(profile: dict) -> tuple[str, str]:
     return str(metadata.get("creationTimestamp") or ""), str(metadata.get("name") or "")
 
 
+def served_hosts(ingresses: list[dict], skip: Callable[[dict], bool]) -> dict[str, str]:
+    """
+    The hosts the namespace's *ingresses* serve, each with whose it is, in
+    words that finish "… is already": ``the host of the Ingress <name>``.
+    Those *skip* says (given an Ingress's metadata) are left out.
+    """
+    served: dict[str, str] = {}
+
+    for ingress in ingresses:
+        metadata = ingress.get("metadata") or {}
+        if skip(metadata):
+            continue
+
+        for rule in (ingress.get("spec") or {}).get("rules") or []:
+            if rule.get("host"):
+                served.setdefault(rule["host"], f"the host of the Ingress {metadata.get('name', '')}")
+
+    return served
+
+
+def vscode_host_taken(profile: dict, defaults: Optional[dict], ingresses: list[dict]) -> str:
+    """
+    Whose a profile's VS Code host is already, in words (``served_hosts``),
+    when the chart's vscodeHostTemplate makes it and an Ingress in the
+    namespace (*ingresses*) that isn't one of the profile's own serves it;
+    ``""`` when nobody else has it.
+
+    The host is the cluster's to give, so it mustn't be one somebody else
+    serves (the admin's own portal, say), whose users and their sign-ins an
+    Ingress controller could then send to the sandbox: the Ingress there
+    keeps it, and the profile gets none. Without the template, a profile's
+    own host is as it always was, unchecked.
+    """
+    if not (defaults or {}).get("vscodeHostTemplate"):
+        return ""
+
+    host, _ = vscode_host(profile, defaults)
+    if not host:
+        return ""
+
+    name = profile["metadata"]["name"]
+
+    def its_own(metadata: dict) -> bool:
+        return (metadata.get("labels") or {}).get(LABEL_PROFILE) == name
+
+    return served_hosts(ingresses, its_own).get(host, "")
+
+
 def taken_hosts(
     profile: dict,
     profiles: list[dict],
@@ -645,17 +693,12 @@ def taken_hosts(
     """
     name = profile["metadata"]["name"]
     here = profile_order(profile)
-    taken: dict[str, str] = {}
 
     # Somebody else's Ingresses first: the operator's own are the profiles'.
-    for ingress in ingresses:
-        metadata = ingress.get("metadata") or {}
-        if (metadata.get("labels") or {}).get(MANAGED_BY) == OPERATOR:
-            continue
+    def operators(metadata: dict) -> bool:
+        return (metadata.get("labels") or {}).get(MANAGED_BY) == OPERATOR
 
-        for rule in (ingress.get("spec") or {}).get("rules") or []:
-            if rule.get("host"):
-                taken.setdefault(rule["host"], f"the host of the Ingress {metadata.get('name', '')}")
+    taken = served_hosts(ingresses, operators)
 
     others = [
         other
@@ -1662,10 +1705,12 @@ def _ingress_for(build: _Build, route: _Route) -> dict:
 
 def _ingress(build: _Build) -> Optional[dict]:
     """
-    The VS Code container's Ingress, when the profile has a host name for it.
+    The VS Code container's Ingress, when the profile has a host name for it
+    that nobody else has (the operator's ``vscodeHostTaken``:
+    ``vscode_host_taken``).
     """
     host = build.spec["vscodeHost"]
-    if not host:
+    if not host or build.ctx.get("vscodeHostTaken"):
         return None
 
     defaults = build.defaults
@@ -1877,8 +1922,10 @@ def render(profile: dict, defaults: Optional[dict], ctx: dict) -> list[dict]:
     (absent the first time, so Kubernetes allocates one), ``caCert``,
     ``allowlistHash`` and ``tokenHash`` (changes roll the pods), and
     ``existingClaims`` (the current StatefulSet's claim templates, which are
-    immutable, when there is one), and ``takenHosts``: the hosts its
-    forwards can't have (``taken_hosts``; none without).
+    immutable, when there is one), ``takenHosts``: the hosts its forwards
+    can't have (``taken_hosts``; none without), and ``vscodeHostTaken``:
+    whose its VS Code host is already, when it is somebody else's
+    (``vscode_host_taken``), which leaves it without a VS Code Ingress.
     """
     build = _Build(
         profile=profile,

@@ -645,6 +645,61 @@ class WebTests(unittest.TestCase):
         self.assertIn("choose a shorter name", refused.json["error"])
         self.assertIsNone(self.k8s.get(f"{PROFILE_PATH}/{name}"))
 
+    def test_a_name_whose_host_another_ingress_serves_is_refused(self):
+        self.with_chart(vscodeHostTemplate="hardcode-{name}.example.com")
+        self.k8s.create(
+            "/apis/networking.k8s.io/v1/namespaces/test/ingresses",
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "Ingress",
+                "metadata": {"name": "hc-hardcode-admin", "namespace": "test"},
+                "spec": {"rules": [{"host": "hardcode-admin.example.com"}]},
+            },
+        )
+
+        refused = self.client.post("/api/profiles", json={"name": "admin"})
+        self.assertEqual(refused.status_code, 409)
+        self.assertEqual(
+            refused.json["error"],
+            "name: this cluster's VS Code host for admin would be hardcode-admin.example.com, which is already "
+            "the host of the Ingress hc-hardcode-admin; choose another name",
+        )
+        self.assertIsNone(self.k8s.get(f"{PROFILE_PATH}/admin"))
+
+        # One whose host another Ingress took since has no address of its own.
+        access = self.client.get("/api/profiles/team-a").json["access"]
+        self.assertEqual((access["host"], access["hostTaken"]), ("hardcode-team-a.example.com", ""))
+
+        self.k8s.create(
+            "/apis/networking.k8s.io/v1/namespaces/test/ingresses",
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "Ingress",
+                "metadata": {"name": "theirs", "namespace": "test"},
+                "spec": {"rules": [{"host": "hardcode-team-a.example.com"}]},
+            },
+        )
+        access = self.client.get("/api/profiles/team-a").json["access"]
+        self.assertEqual(access["host"], "")
+        self.assertEqual(access["hostTaken"], "hardcode-team-a.example.com is already the host of the Ingress theirs")
+        self.assertTrue(access["url"].startswith("http://localhost:8000/"), "reached with a port-forward")
+
+    def test_without_the_template_any_host_is_as_before(self):
+        self.sign_in()
+        self.k8s.create(
+            "/apis/networking.k8s.io/v1/namespaces/test/ingresses",
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "Ingress",
+                "metadata": {"name": "theirs", "namespace": "test"},
+                "spec": {"rules": [{"host": "shared.example.com"}]},
+            },
+        )
+
+        created = self.client.post("/api/profiles", json={"name": "team-a", "vscodeHost": "shared.example.com"})
+        self.assertEqual((created.status_code, created.json["vscodeHost"]), (201, "shared.example.com"))
+        self.assertEqual(self.client.get("/api/profiles/team-a").json["access"]["host"], "shared.example.com")
+
     def test_stale_settings_are_refused(self):
         self.sign_in()
         self.client.post("/api/profiles", json={"name": "team-a"})

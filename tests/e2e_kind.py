@@ -5,7 +5,10 @@ End to end on a local kind cluster.
 Installs the chart with the admin image built from this checkout, signs in
 through the API (password and TOTP), creates profiles through it and checks
 that the operator builds them, and that a member sees only their own and
-asks for an entry an admin then approves. The VS Code image isn't loaded (it is 12 GB),
+asks for an entry an admin then approves; that a forward gets its Service,
+its Ingress at the host the chart makes and its port in the VS Code pod's
+NetworkPolicy, and goes with them, and that the API server takes the CRD's
+forwards as its schema says. The VS Code image isn't loaded (it is 12 GB),
 so vscode pods stay Pending, but squid and CoreDNS come up for real, and a
 small probe pod in a VS Code container's network position checks that the
 NetworkPolicies are enforced (kind's own network plugin enforces them). A
@@ -86,6 +89,12 @@ RUN apt-get update \\
  && rm -rf /var/lib/apt/lists/*
 CMD ["sleep", "infinity"]
 """
+
+# The chart's template for every forward's host, and the host it makes of
+# team-b's forward web. No ingress controller serves it: the Ingress is
+# what is checked.
+FORWARD_TEMPLATE = "{forward}-{name}.forwards.e2e.test"
+FORWARD_HOST = "web-team-b.forwards.e2e.test"
 
 # The profile whose Docker sidecar runs for real, and its pod.
 DOCKER_PROFILE = "e2e-docker"
@@ -286,6 +295,9 @@ def install_chart(suite: Suite, kubectl: Kubectl) -> None:
     for setting in settings:
         command += ["--set", setting]
 
+    # As JSON: --set would read a value starting with { as a list.
+    command += ["--set-json", f"profileDefaults.forwardHostTemplate={json.dumps(FORWARD_TEMPLATE)}"]
+
     installed = kubectl.helm(*command)
     suite.require("the chart installs", installed.ok, installed.text)
 
@@ -445,6 +457,146 @@ def check_profiles_through_api(suite: Suite, kubectl: Kubectl, api: AdminApi) ->
     api.call("PATCH", "/api/profiles/team-b", {"vscodeHost": ""})
     removed = harness.wait_until(lambda: not kubectl.exists("ingress/team-b-vscode"), timeout=60, interval=2)
     suite.check("clearing the host removes the Ingress", removed)
+
+
+def check_forwards(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
+    """
+    A forward of team-b's, given through the API: the operator gives the
+    profile its forwards Service, an Ingress at the host the chart's
+    forwardHostTemplate makes, and the forward's port in the VS Code pod's
+    NetworkPolicy. A forward of the cluster's shared list reaches both
+    profiles, and team-b switches it off, which the API server takes as
+    the CRD's rule allows; forwards the CRD's schema forbids are refused by
+    the API server itself. Taken away, the forwards take their Ingresses
+    and the Service with them.
+    """
+    suite.section("forwards")
+
+    def state() -> str:
+        """
+        What there is of the profiles' forwards, for a failure to show.
+        """
+        objects = kubectl(
+            "get", "svc,ingress,networkpolicy", "-l", "app.kubernetes.io/managed-by=hardcode-operator", "-o", "wide"
+        ).text
+        status = kubectl.field("profile/team-b", "{.status.phase}: {.status.message}")
+        forwards = kubectl.field("profile/team-b", "{.spec.forwards}")
+        return f"{objects}\nteam-b: {status}\nteam-b's spec.forwards: {forwards}"
+
+    def ingress(name: str, path: str) -> str:
+        """
+        One field of an Ingress, by JSONPath.
+        """
+        return kubectl.field(f"ingress/{name}", path)
+
+    reply = api.call("POST", "/api/profiles/team-b/forwards", {"op": "add", "name": "web", "port": 3000})
+    suite.require("a forward is added to team-b through the API", reply.get("changed") is True, str(reply))
+    suite.check("...at the host the chart's template makes", FORWARD_HOST in str(reply.get("message")), str(reply))
+
+    served = harness.wait_until(lambda: kubectl.exists("ingress/team-b-forward.web"), timeout=60, interval=2)
+    suite.require("the operator makes its Ingress, team-b-forward.web", served, state())
+
+    backend = (
+        "{.spec.rules[0].http.paths[0].backend.service.name}:{.spec.rules[0].http.paths[0].backend.service.port.number}"
+    )
+    suite.check(
+        f"the Ingress is at {FORWARD_HOST}, to port 3000 of the Service team-b-forwards",
+        ingress("team-b-forward.web", "{.spec.rules[0].host}") == FORWARD_HOST
+        and ingress("team-b-forward.web", backend) == "team-b-forwards:3000",
+        kubectl("describe", "ingress", "team-b-forward.web").tail(30),
+    )
+
+    selector = json.loads(kubectl.field("svc/team-b-forwards", "{.spec.selector}") or "{}")
+    suite.check(
+        "the Service team-b-forwards has the port, to team-b's VS Code pod",
+        kubectl.field("svc/team-b-forwards", "{.spec.ports[*].port}") == "3000"
+        and selector.get("hardcode-app.github.io/component") == "vscode"
+        and selector.get("hardcode-app.github.io/profile") == "team-b",
+        kubectl("describe", "svc", "team-b-forwards").tail(30),
+    )
+    suite.check(
+        "the VS Code pod's NetworkPolicy lets VS Code's port and the forward's in",
+        kubectl.field("networkpolicy/team-b-vscode", "{.spec.ingress[0].ports[*].port}") == "8000 3000",
+        kubectl("describe", "networkpolicy", "team-b-vscode").tail(30),
+    )
+    suite.check(
+        "team-b's status has nothing against it",
+        "not served" not in kubectl.field("profile/team-b", "{.status.message}"),
+        state(),
+    )
+
+    # The cluster's shared forwards: both profiles have them, and one
+    # switches one off, an entry ({name, enabled: false}) the CRD's rule
+    # lets through.
+    reply = api.call("POST", "/api/shared/forwards", {"op": "add", "name": "docs", "port": 8080})
+    suite.require("a forward is added to the cluster's shared list", reply.get("changed") is True, str(reply))
+
+    def both_served() -> bool:
+        return kubectl.exists("ingress/e2e-forward.docs") and kubectl.exists("ingress/team-b-forward.docs")
+
+    suite.check(
+        "...and both profiles get its Ingress", harness.wait_until(both_served, timeout=60, interval=2), state()
+    )
+
+    reply = api.call("POST", "/api/profiles/team-b/forwards", {"op": "disable", "name": "docs"})
+    suite.require("team-b switches it off through the API", reply.get("changed") is True, str(reply))
+    switched_off = harness.wait_until(lambda: not kubectl.exists("ingress/team-b-forward.docs"), timeout=60, interval=2)
+    suite.check(
+        "...which takes its Ingress there, and leaves the other profile's",
+        switched_off and kubectl.exists("ingress/e2e-forward.docs"),
+        state(),
+    )
+
+    # What the CRD's schema forbids, refused by the API server itself.
+    refusals = {
+        "a port and enabled: false at once": (
+            [{"name": "web", "port": 3000, "enabled": False}],
+            "a forward has a port, or is enabled: false",
+        ),
+        "neither a port nor enabled: false": ([{"name": "web"}], "a forward has a port, or is enabled: false"),
+        "a name starting with a digit": ([{"name": "9lives", "port": 3000}], "spec.forwards[0].name"),
+        "a port over 65535": ([{"name": "web", "port": 70000}], "spec.forwards[0].port"),
+        "a name twice": ([{"name": "web", "port": 3000}, {"name": "web", "port": 3001}], "Duplicate value"),
+    }
+    for case, (forwards, said) in refusals.items():
+        profile = {
+            "apiVersion": "hardcode-app.github.io/v1alpha1",
+            "kind": "Profile",
+            "metadata": {"name": "e2e-bad-forward"},
+            "spec": {"forwards": forwards},
+        }
+        applied = kubectl("apply", "-f", "-", input=json.dumps(profile))
+        suite.check(
+            f"the API server refuses a forward with {case}", not applied.ok and said in applied.text, applied.text
+        )
+
+        if applied.ok:
+            kubectl("delete", "profile", "e2e-bad-forward", "--wait=false")
+
+    # Taken away, a forward takes its Ingress, and the last one the Service.
+    api.call("POST", "/api/shared/forwards", {"op": "remove", "name": "docs"})
+    reply = api.call("POST", "/api/profiles/team-b/forwards", {"op": "remove", "name": "web"})
+    suite.require("team-b's forward is removed through the API", reply.get("changed") is True, str(reply))
+
+    def all_gone() -> bool:
+        resources = (
+            "ingress/team-b-forward.web",
+            "ingress/e2e-forward.docs",
+            "svc/team-b-forwards",
+            "svc/e2e-forwards",
+        )
+        return not any(kubectl.exists(resource) for resource in resources)
+
+    suite.check(
+        "...and the forwards' Ingresses and Services go with them",
+        harness.wait_until(all_gone, timeout=60, interval=2),
+        state(),
+    )
+    suite.check(
+        "the VS Code pod's NetworkPolicy lets VS Code's port alone in again",
+        kubectl.field("networkpolicy/team-b-vscode", "{.spec.ingress[0].ports[*].port}") == "8000",
+        kubectl("describe", "networkpolicy", "team-b-vscode").tail(30),
+    )
 
 
 def check_members(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
@@ -696,6 +848,7 @@ def run_checks(suite: Suite) -> None:
             sign_in(suite, kubectl, api)
             check_reconciled(suite, kubectl)
             check_profiles_through_api(suite, kubectl, api)
+            check_forwards(suite, kubectl, api)
             check_members(suite, kubectl, api)
             check_policies_enforced(suite, kubectl)
             check_docker_sidecar(suite, kubectl)

@@ -1044,9 +1044,16 @@ function accessTab(profile) {
   // The token is a credential: shown only when asked for, never in a
   // link's text. The links still open the real URL.
   const shown = state.showToken ? access.url : maskedUrl(access.url);
+
+  // Without a host of its own, or with one another Ingress in the
+  // namespace serves (the cluster names every profile's), a port-forward.
+  let why = 'No <code>vscodeHost</code> set';
+  if (access.hostTaken) {
+    why = `Its address, ${esc(access.hostTaken)}, so it has no Ingress`;
+  }
   const how = access.host
     ? `<p>Published at <a href="${esc(access.url)}" target="_blank" rel="noopener">${esc('https://' + access.host)}</a> (Ingress). Put TLS and your own sign-in in front of it; the token below is the only protection otherwise.</p>`
-    : `<p>No <code>vscodeHost</code> set, so reach it with a port-forward from a machine with cluster access:</p><pre class="mono small">${esc(access.portForward)}</pre><p>then open <a href="${esc(access.url)}" target="_blank" rel="noopener">${esc(maskedUrl(access.url))}</a></p>`;
+    : `<p>${why}: reach it with a port-forward from a machine with cluster access:</p><pre class="mono small">${esc(access.portForward)}</pre><p>then open <a href="${esc(access.url)}" target="_blank" rel="noopener">${esc(maskedUrl(access.url))}</a></p>`;
 
   return `<div class="card accent"><h2>VS Code</h2>
       ${how}

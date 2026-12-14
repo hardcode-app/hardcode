@@ -866,6 +866,11 @@ class AdminApi:
         """
         How to open a profile's VS Code: its token, its URL (through the
         Ingress, or a port-forward), and the port-forward command.
+
+        Where the chart's vscodeHostTemplate gives it a host another Ingress
+        in the namespace serves, it has no Ingress (the operator's
+        ``vscode_host_taken``): its ``host`` is empty, its URL the
+        port-forward's, and ``hostTaken`` says whose the host is.
         """
         names = manifests.Names(profile["metadata"]["name"])
         spec = manifests.effective_spec(profile, self.defaults)
@@ -874,8 +879,16 @@ class AdminApi:
         encoded = secret.get("data", {}).get("token")
         token = base64.b64decode(encoded).decode() if encoded else ""
 
-        if spec["vscodeHost"]:
-            url = f"https://{spec['vscodeHost']}/?tkn={token}"
+        host = spec["vscodeHost"]
+        taken = ""
+        if host and self.host_template():
+            taken = manifests.vscode_host_taken(profile, self.defaults, self.ingresses())
+
+        if taken:
+            host = ""
+
+        if host:
+            url = f"https://{host}/?tkn={token}"
         else:
             url = f"http://localhost:8000/?tkn={token}"
 
@@ -883,7 +896,8 @@ class AdminApi:
             "token": token,
             "url": url,
             "portForward": f"kubectl -n {self.namespace} port-forward svc/{names.vscode} 8000:8000",
-            "host": spec["vscodeHost"],
+            "host": host,
+            "hostTaken": f"{spec['vscodeHost']} is already {taken}" if taken else "",
         }
 
     def extension_status(self, profile: dict) -> Optional[dict]:
@@ -901,6 +915,12 @@ class AdminApi:
 
         return extension_status_from_log(log)
 
+    def ingresses(self) -> list[dict]:
+        """
+        The namespace's Ingresses, as they are now.
+        """
+        return self.k8s.list(manifests.collection_path(self.namespace, manifests.OPTIONAL_KINDS["Ingress"], "Ingress"))
+
     def taken_hosts(self, profile: dict, all_forwards: bool) -> dict[str, str]:
         """
         The hosts *profile*'s forwards can't have (``manifests.taken_hosts``),
@@ -909,11 +929,9 @@ class AdminApi:
         edit here is refused for a host anybody has; without, only those of
         the profiles made before it, as the operator decides.
         """
-        ingress_api = manifests.OPTIONAL_KINDS["Ingress"]
         profiles = self.k8s.list(profiles_path(self.namespace))
-        ingresses = self.k8s.list(manifests.collection_path(self.namespace, ingress_api, "Ingress"))
 
-        return manifests.taken_hosts(profile, profiles, self.defaults, ingresses, all_forwards)
+        return manifests.taken_hosts(profile, profiles, self.defaults, self.ingresses(), all_forwards)
 
     def forwards_view(self, profile: dict) -> list[dict]:
         """
@@ -1866,7 +1884,8 @@ class AdminApi:
 
         With the chart's host templates, a name they make no host name of is
         refused: its VS Code host, or a forward's it would have (the chart's,
-        or an admin's copy's).
+        or an admin's copy's); and one whose VS Code host another Ingress in
+        the namespace serves (409).
         """
         user = self.require("full")
         admin = is_admin(user)
@@ -1882,7 +1901,9 @@ class AdminApi:
             raise HttpError(400, f"name: {NAME_RULE}")
 
         # With the chart's host template, the name makes the VS Code host:
-        # one it makes no host of would leave the profile without an Ingress.
+        # one it makes no host of, or one another Ingress in the namespace
+        # serves (the admin's own, say), would leave the profile without an
+        # Ingress.
         if self.host_template():
             host, problem = manifests.templated_host(self.host_template(), name)
             if problem:
@@ -1890,6 +1911,15 @@ class AdminApi:
                     400,
                     f"name: this cluster's VS Code host for {name} would be {host}, which isn't a host name "
                     f"({problem}); choose a shorter name",
+                )
+
+            named = {"metadata": {"name": name}, "spec": {}}
+            whose = manifests.vscode_host_taken(named, self.chart_defaults, self.ingresses())
+            if whose:
+                raise HttpError(
+                    409,
+                    f"name: this cluster's VS Code host for {name} would be {host}, which is already {whose}; "
+                    "choose another name",
                 )
 
         chosen = data.get("languages")
@@ -2629,8 +2659,7 @@ class AdminApi:
         served: …`` and why.
         """
         profiles = self.k8s.list(profiles_path(self.namespace))
-        ingress_api = manifests.OPTIONAL_KINDS["Ingress"]
-        ingresses = self.k8s.list(manifests.collection_path(self.namespace, ingress_api, "Ingress"))
+        ingresses = self.ingresses()
         results = {}
 
         for profile in profiles:

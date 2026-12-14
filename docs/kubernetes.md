@@ -115,9 +115,17 @@ zone external-dns writes. Let the chart name the hosts instead:
 its name makes. A profile's own `vscodeHost` is then ignored (its status
 says so), the admin UI shows the address rather than asking for one, and
 a name that would make no valid host (a part over 63 characters) is
-refused when the profile is created. A profile that had a host of its own
-moves to its template's host on the next reconcile, which the admin's
-restart with the new chart starts.
+refused when the profile is created. Nor does a profile get a host
+another Ingress in the namespace already serves (the admin UI's own, for
+a profile called `admin` under `hardcode-{name}.example.com`): the name
+is refused when the profile is created, and if that Ingress came later,
+or the profile from `kubectl`, the other Ingress keeps the host and the
+profile gets no Ingress, in `Error`, its status naming the host and whose
+it is. A profile that had a host of its own moves to its template's host
+on the next reconcile, which the admin's restart with the new chart
+starts; until it has, another profile whose template host that was waits
+for it. Without the template, a profile's own host is never checked
+against other Ingresses, as before.
 
 A wildcard certificate (`*.example.com`) covers one level only: keep the
 whole name in the first part, as in `hardcode-{name}.example.com`, not

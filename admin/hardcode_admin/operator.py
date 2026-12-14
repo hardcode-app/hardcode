@@ -516,13 +516,18 @@ class Operator:
 
         self._log_allowlist_changes(name, namespace, names, spec["proxyAllowlist"])
 
+        # The hosts somebody else has: the namespace's Ingresses are read
+        # only when the profile has a host to check against them.
+        ingresses = self.ingresses_to_check(namespace, spec)
+
         ctx = {
             "dnsClusterIP": dns_service["spec"].get("clusterIP") if dns_service else None,
             "caCert": ca_cert,
             "allowlistHash": allowlist_hash(spec["proxyAllowlist"]),
             "tokenHash": allowlist_hash(token),
             "existingClaims": (statefulset or {}).get("spec", {}).get("volumeClaimTemplates"),
-            "takenHosts": self.taken_hosts(profile, spec, defaults),
+            "takenHosts": self.taken_hosts(profile, spec, defaults, ingresses),
+            "vscodeHostTaken": manifests.vscode_host_taken(profile, defaults, ingresses),
         }
         objects = manifests.render(profile, defaults, ctx)
 
@@ -559,12 +564,18 @@ class Operator:
         notes += self.resize_claims(profile, names, spec)
 
         # With the chart's host template, the profile's own host is ignored
-        # (a note), or its name makes no host at all, and it has no Ingress
-        # (an error): its status says so.
+        # (a note), or its name makes no host at all, or one another Ingress
+        # serves, and it has no Ingress (an error): its status says so.
         if spec["vscodeHostNote"] and spec["vscodeHost"]:
             notes.append(spec["vscodeHostNote"])
         elif spec["vscodeHostNote"]:
             errors.append(spec["vscodeHostNote"])
+
+        if ctx["vscodeHostTaken"]:
+            errors.append(
+                f"Ingress not applied: its VS Code host {spec['vscodeHost']} is already {ctx['vscodeHostTaken']} "
+                "(the chart's vscodeHostTemplate makes it of the profile's name)"
+            )
 
         forward_notes, forward_errors = self.forward_report(spec, ctx["takenHosts"])
         notes += forward_notes
@@ -583,20 +594,31 @@ class Operator:
         """
         return shared.with_shared(self.defaults, shared.read(self.k8s, namespace))
 
-    def taken_hosts(self, profile: dict, spec: dict, defaults: dict) -> dict[str, str]:
+    def ingresses_to_check(self, namespace: str, spec: dict) -> list[dict]:
+        """
+        The namespace's Ingresses, when the profile (its effective *spec*)
+        has a host to check against them: a VS Code host the chart's
+        vscodeHostTemplate makes, or a forward's. None otherwise, without a
+        look.
+        """
+        templated = bool(self.defaults.get("vscodeHostTemplate") and spec["vscodeHost"])
+        if not templated and not any(forward["host"] for forward in spec["forwards"]):
+            return []
+
+        return self.k8s.list(manifests.collection_path(namespace, manifests.OPTIONAL_KINDS["Ingress"], "Ingress"))
+
+    def taken_hosts(self, profile: dict, spec: dict, defaults: dict, ingresses: list[dict]) -> dict[str, str]:
         """
         The hosts the profile's forwards can't have (``manifests.taken_hosts``),
-        from the namespace's profiles and Ingresses as they are now, and what
-        every profile inherits (*defaults*, which gives the other profiles
-        the shared forwards too); nothing is looked up for a profile with no
-        forward to serve.
+        from the namespace's profiles as they are now and its *ingresses*,
+        and what every profile inherits (*defaults*, which gives the other
+        profiles the shared forwards too); nothing is looked up for a
+        profile with no forward to serve.
         """
         if not any(forward["host"] for forward in spec["forwards"]):
             return {}
 
-        namespace = profile["metadata"]["namespace"]
-        profiles = self.k8s.list(profiles_path(namespace))
-        ingresses = self.k8s.list(manifests.collection_path(namespace, manifests.OPTIONAL_KINDS["Ingress"], "Ingress"))
+        profiles = self.k8s.list(profiles_path(profile["metadata"]["namespace"]))
 
         return manifests.taken_hosts(profile, profiles, defaults, ingresses)
 
