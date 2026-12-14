@@ -169,6 +169,9 @@ class WebTests(unittest.TestCase):
                 "mail": False,
                 "vscodeHostTemplate": "",
                 "forwardHostTemplate": "",
+                "declarative": False,
+                "accessOptions": [],
+                "accessDefault": "",
             },
         )
 
@@ -1776,6 +1779,13 @@ class WebTests(unittest.TestCase):
             (["name"], "boolean"),
             "a port, or enabled: false for one every profile has",
         )
+
+    @unittest.skipUnless(yaml, "needs PyYAML")
+    def test_the_crd_knows_the_access_options_names(self):
+        crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+        access = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["access"]
+
+        self.assertEqual(access["pattern"], f"^$|{manifests.ACCESS_OPTION_NAME.pattern}", "empty, or an option's name")
 
     @unittest.skipUnless(yaml, "needs PyYAML")
     def test_the_crd_is_the_group_the_operator_uses(self):

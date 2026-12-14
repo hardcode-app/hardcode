@@ -14,7 +14,10 @@
  * links to it, with `#request/<id>` after the address. `&template=` gives
  * the chart's host template (`hardcode-{name}.example.com`), which names
  * every profile's VS Code host. The cluster serves forwards, at the hosts
- * the fixture's forwardHostTemplate makes.
+ * the fixture's forwardHostTemplate makes, and has access options.
+ * `&declarative=1` is a cluster whose deployment defines the profiles
+ * (the chart's admin.declarative): its requests carry the lines an admin
+ * adds to the deployment's values.
  */
 'use strict';
 
@@ -26,7 +29,8 @@
   const fixture = fetch('/fixture-data.json').then((response) => response.json());
 
   const vscodeHostTemplate = params.get('template') || '';
-  const you = { email: 'you@example.com', namespace: 'sandbox', role: 'admin', rights: null, mail: true, vscodeHostTemplate };
+  const declarative = params.get('declarative') === '1';
+  const you = { email: 'you@example.com', namespace: 'sandbox', role: 'admin', rights: null, mail: true, vscodeHostTemplate, declarative };
   let me = signedIn ? you : null;
 
   const json = (body, status = 200) =>
@@ -41,9 +45,10 @@
     if (path === '/api/me') {
       const forwardHostTemplate = data.forwardHostTemplate;
       if (me && member) {
-        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights: data.member.rights, mail: true, vscodeHostTemplate, forwardHostTemplate });
+        const rights = data.member.rights;
+        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights, mail: true, vscodeHostTemplate, forwardHostTemplate, declarative, accessOptions: null, accessDefault: null });
       }
-      return json(me && { ...me, forwardHostTemplate });
+      return json(me && { ...me, forwardHostTemplate, accessOptions: data.accessOptions, accessDefault: data.accessDefault });
     }
 
     if (path === '/api/login') {
@@ -65,7 +70,8 @@
       return json(member ? data.profiles.filter((profile) => profile.owner === data.member.email) : data.profiles);
     }
     if (path === '/api/requests') {
-      return json(member ? data.requests.filter((request) => request.by === data.member.email) : data.requests);
+      const requests = declarative ? data.declarativeRequests : data.requests;
+      return json(member ? requests.filter((request) => request.by === data.member.email) : requests);
     }
     if (path.startsWith('/api/requests/')) return json({ request: data.requests[0], changed: true });
     if (path === '/api/template') return json({ allowlist: data.template });
@@ -162,8 +168,9 @@
     $(`[data-tab="${tab}"]`).click();
     await waitFor(() => $('.tab.active').dataset.tab === tab && (tab !== 'blocked' || $('#view tbody tr td.mono')));
 
-    // The allowlist scrolled to the cluster's shared entries, the end of
-    // the profile's own still in view, and HardCode's below.
+    // The allowlist scrolled to the cluster's shared entries, which come
+    // after HardCode's: the end of those still in view, then the chart's
+    // and the shared list's.
     if (view === 'profile-allowlist') {
       const scroller = $('#view');
       const block = [...scroller.querySelectorAll('tr.section-row')].find((row) => row.textContent.includes('every profile on this cluster'));

@@ -498,14 +498,16 @@ class ProvidedEditTests(unittest.TestCase):
 
 class SharedTests(unittest.TestCase):
     """
-    A cluster's shared entries (Kubernetes): given to every profile beside
-    the provided ones, and switched off in a profile as they are. A profile
-    on your computer has none, and nothing changes for it.
+    A cluster's shared lists (Kubernetes): the chart's and its admins',
+    given to every profile after HardCode's provided entries, and switched
+    off in a profile as they are. A profile on your computer has none, and
+    nothing changes for it.
     """
 
-    SHARED = (
+    SHARED = allowlist.SharedList(
         "internal.example.com\n#paused.example\ngit.example.com:2222 ssh\noff x.org\nlan x.org 10.0.0.5\nbad entry\n"
     )
+    CHART = allowlist.SharedList("chart.example.com\n", allowlist.CHART, allowlist.CHART_SECTION)
 
     def test_the_shared_entries_are_its_active_lines(self):
         entries = allowlist.shared_entries(self.SHARED)
@@ -518,45 +520,125 @@ class SharedTests(unittest.TestCase):
         self.assertTrue(all(item.provided and item.source == allowlist.SHARED for item in entries))
         self.assertEqual({item.section for item in entries}, {allowlist.SHARED_SECTION})
 
-    def test_the_profiles_own_then_the_shared_then_hardcodes(self):
-        entries = allowlist.effective("mine.example\n", ["rust"], self.SHARED)
+    def test_the_charts_have_their_own_source_and_section(self):
+        entries = allowlist.shared_entries(self.CHART)
+
+        self.assertEqual(
+            [(item.entry, item.source, item.section, item.provided) for item in entries],
+            [("chart.example.com", allowlist.CHART, allowlist.CHART_SECTION, True)],
+        )
+
+    def test_the_profiles_own_then_hardcodes_then_the_charts_then_the_shared(self):
+        entries = allowlist.effective("mine.example\n", ["rust"], [self.CHART, self.SHARED])
         sources = list(dict.fromkeys(item.source for item in entries))
 
-        self.assertEqual(sources[:3], ["custom", "shared", "vscode"])
+        blocks = [block.key for block in langs.blocks(["rust"])]
+        self.assertEqual(sources, ["custom", *blocks, allowlist.CHART, allowlist.SHARED])
+
+    def test_the_proxy_gets_hardcodes_then_the_charts_then_the_shared_then_its_own(self):
+        rendered = allowlist.render("mine.example\n", ["rust"], [self.CHART, self.SHARED])
+        headings = [line for line in rendered.splitlines() if line.startswith("# --- ")]
+
+        self.assertEqual(
+            headings[-4:],
+            [
+                allowlist.heading("Rust"),
+                allowlist.heading(allowlist.CHART_SECTION),
+                allowlist.heading(allowlist.SHARED_SECTION),
+                allowlist.heading("Custom"),
+            ],
+        )
+        self.assertIn(f"\n{allowlist.heading(allowlist.CHART_SECTION)}\nchart.example.com\n", rendered)
 
     def test_a_profile_switches_one_off_as_it_does_a_provided_one(self):
-        text, message = allowlist.switch("", "internal.example.com", False, False, [], self.SHARED)
+        text, message = allowlist.switch("", "internal.example.com", False, False, [], [self.SHARED])
         self.assertEqual(
             (text.splitlines()[-1], message), ("off internal.example.com", "disabled internal.example.com")
         )
 
-        entries = {item.entry: item.enabled for item in allowlist.effective(text, [], self.SHARED)}
+        entries = {item.entry: item.enabled for item in allowlist.effective(text, [], [self.SHARED])}
         self.assertFalse(entries["internal.example.com"])
 
-        rendered = allowlist.render(text, [], self.SHARED)
+        rendered = allowlist.render(text, [], [self.SHARED])
         self.assertIn("\n#internal.example.com", rendered)
 
         with self.assertRaisesRegex(AllowlistError, "comes with Shared and can't be deleted: switch it off instead"):
-            allowlist.delete("", "internal.example.com", False, [], self.SHARED)
+            allowlist.delete("", "internal.example.com", False, [], [self.SHARED])
 
         self.assertEqual(
-            allowlist.allow("", "internal.example.com", "", [], self.SHARED),
+            allowlist.allow("", "internal.example.com", "", [], [self.SHARED]),
             ("", "internal.example.com is already allowed (it comes with Shared)"),
         )
 
+    def test_a_profile_switches_one_of_the_charts_off(self):
+        text, _ = allowlist.switch("", "chart.example.com", False, False, [], [self.CHART, self.SHARED])
+        self.assertEqual(text.splitlines()[-1], "off chart.example.com")
+
+        rendered = allowlist.render(text, [], [self.CHART, self.SHARED])
+        self.assertIn("\n#chart.example.com", rendered)
+        self.assertFalse(
+            [item for item in allowlist.parse(rendered) if item.enabled and item.entry == "chart.example.com"]
+        )
+
     def test_the_proxy_gets_them_and_never_a_line_it_cannot_read(self):
-        rendered = allowlist.render("mine.example\n", [], self.SHARED)
+        rendered = allowlist.render("mine.example\n", [], [self.SHARED])
         entries = allowlist.parse(rendered)
 
         self.assertIn(f"\n{allowlist.heading(allowlist.SHARED_SECTION)}\ninternal.example.com\n", rendered)
         self.assertIn("\ngit.example.com:2222        ssh\n", rendered)
         self.assertFalse([item for item in entries if item.invalid], "one line of the cluster's stops no proxy")
 
+    def test_what_no_profile_is_given_is_said(self):
+        self.assertEqual(
+            allowlist.shared_problems(self.SHARED.text),
+            [
+                "off x.org: an off line belongs in a profile's own allowlist, and is ignored here",
+                "lan x.org 10.0.0.5: a lan line belongs in a profile's own allowlist, and is ignored here",
+                "bad entry: not an allowlist entry, so no profile is given it",
+            ],
+        )
+        self.assertEqual(allowlist.shared_problems("# a comment\n#paused.example\nfine.example\n"), [])
+
     def test_without_them_nothing_changes(self):
         text = TEMPLATE.read_text(encoding="utf-8")
 
-        self.assertEqual(allowlist.render(text, ["rust"]), allowlist.render(text, ["rust"], ""))
-        self.assertEqual(allowlist.effective(text, ["rust"]), allowlist.effective(text, ["rust"], ""))
+        self.assertEqual(allowlist.render(text, ["rust"]), allowlist.render(text, ["rust"], []))
+        self.assertEqual(allowlist.effective(text, ["rust"]), allowlist.effective(text, ["rust"], []))
+
+        empty = [allowlist.SharedList("", allowlist.CHART, allowlist.CHART_SECTION), allowlist.SharedList("")]
+        self.assertEqual(allowlist.render(text, ["rust"]), allowlist.render(text, ["rust"], empty))
+
+
+class LineChangesTests(unittest.TestCase):
+    """
+    What an edit did to a profile's own allowlist, line by line, as an admin
+    copies it into a deployment's values.
+    """
+
+    def test_an_added_entry_is_its_line(self):
+        after, _ = allowlist.allow("", "Registry.Example.com", "rw", [])
+
+        self.assertEqual(allowlist.line_changes("", after), (["registry.example.com        rw"], []))
+
+    def test_a_provided_entry_switched_back_on_takes_its_off_line_out(self):
+        before = "pypi.org\noff crates.io\n"
+        after, _ = allowlist.allow(before, "crates.io", "", ["rust"])
+
+        self.assertEqual(allowlist.line_changes(before, after), ([], ["off crates.io"]))
+
+    def test_an_entry_switched_back_on_is_one_line_for_another(self):
+        before = "#example.com\n"
+        after, _ = allowlist.switch(before, "example.com", True, False, [])
+
+        self.assertEqual(allowlist.line_changes(before, after), (["example.com"], ["#example.com"]))
+
+    def test_a_name_on_the_network_is_its_lan_line(self):
+        after, _ = allowlist.add_pin("pypi.org\n", "git.lan", "192.168.1.20")
+
+        self.assertEqual(allowlist.line_changes("pypi.org\n", after), (["lan git.lan 192.168.1.20"], []))
+
+    def test_nothing_changed_is_nothing(self):
+        self.assertEqual(allowlist.line_changes("pypi.org\n", "pypi.org\n"), ([], []))
 
 
 class GithubRepositoryTests(unittest.TestCase):

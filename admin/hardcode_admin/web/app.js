@@ -17,6 +17,12 @@
  * network). The API checks the same; the page only leaves out what would
  * be refused.
  *
+ * Where the profiles are defined by the deployment (the chart's
+ * admin.declarative), nothing here changes one: every page shows them as
+ * they are, with a line saying so, a member asks for what they would have
+ * changed, and an admin is shown the line each request adds to the
+ * deployment's values, and marks it done.
+ *
  * A profile is built around languages and tools: each opens its block of
  * the allowlist and brings its VS Code extensions, which the running
  * VS Code container installs in the background. The catalogue of them
@@ -52,9 +58,9 @@ const state = {
   // Requests page.
   highlight: '',
   query: '',
-  // The cluster's shared list (GET /api/shared), for the All allowlists and
-  // All forwards pages, and each page's form and its last result.
-  shared: { allowlist: [], forwards: [], chartForwards: [], problem: '' },
+  // The cluster's shared list and the chart's (GET /api/shared), for the All
+  // allowlists and All forwards pages, and each page's form and its last result.
+  shared: { allowlist: [], forwards: [], chartAllowlist: [], chartForwards: [], chartProblems: [], problem: '', ignored: false },
   sharedEntry: '',
   sharedFlag: '',
   sharedResult: '',
@@ -219,20 +225,37 @@ function isAdmin() {
 }
 
 /**
+ * Whether the profiles are defined by the deployment (the chart's
+ * admin.declarative): the API refuses every change of one, and of the
+ * entries and forwards every profile has.
+ */
+function isDeclarative() {
+  return Boolean(state.me && state.me.declarative);
+}
+
+/**
  * What the signed-in account may do with a profile's allowlist: "edit" for
- * an admin, and a member's own right ("none", "ask" or "edit").
+ * an admin, and a member's own right ("none", "ask" or "edit"). Where the
+ * deployment defines the profiles, an admin changes nothing here, and a
+ * member who may change or ask asks: an admin adds it to the deployment.
  */
 function allowlistRight() {
-  return isAdmin() ? 'edit' : state.me.rights.allowlist;
+  if (isAdmin()) {
+    return isDeclarative() ? 'none' : 'edit';
+  }
+
+  const right = state.me.rights.allowlist;
+  return isDeclarative() && right !== 'none' ? 'ask' : right;
 }
 
 /**
  * Whether the signed-in account may add what *access* names: "" a
- * read-only entry, "rw", "ssh", or "lan" (a name on the network).
+ * read-only entry, "rw", "ssh", or "lan" (a name on the network). Where the
+ * deployment defines the profiles, an admin adds nothing here.
  */
 function mayOpen(access) {
   if (isAdmin()) {
-    return true;
+    return !isDeclarative();
   }
   if (allowlistRight() === 'none') {
     return false;
@@ -370,10 +393,22 @@ function render() {
     profile: profileView,
   };
   const { html, actions } = views[state.view]();
-  $('#view').innerHTML = html;
+
+  // Where the deployment defines the profiles, every page about them says
+  // so, once, above what it shows; People is the portal's own.
+  const notice = isDeclarative() && state.view !== 'users' ? declarativeNotice() : '';
+  $('#view').innerHTML = notice + html;
   $('#top-actions').innerHTML = actions || '';
 
   bind();
+}
+
+/** The line above every page about the profiles where the deployment defines them. */
+function declarativeNotice() {
+  return (
+    '<div class="callout info">Profiles are defined by the deployment: they, and the entries and forwards every profile has, ' +
+    "change with the chart's values (<code>admin.declarative</code>), not here.</div>"
+  );
 }
 
 /**
@@ -432,9 +467,13 @@ function languageBadges(keys) {
 /**
  * The header's New profile button: always an admin's; a member's while
  * they have fewer profiles than their rights allow, and otherwise greyed
- * out, saying why.
+ * out, saying why. None where the deployment defines the profiles.
  */
 function newProfileButton() {
+  if (isDeclarative()) {
+    return '';
+  }
+
   if (isAdmin()) {
     return '<button class="btn primary" data-act="new-profile">＋ New profile</button>';
   }
@@ -474,6 +513,9 @@ function profilesView() {
   if (!isAdmin() && !state.me.rights.profiles) {
     empty = 'No profiles yet. An admin gives you yours: ask one.';
   }
+  if (isDeclarative()) {
+    empty = "No profiles yet: the deployment defines them (the chart's profiles).";
+  }
 
   const toolbar =
     `<div class="toolbar"><input type="text" id="q" placeholder="Search profiles…" value="${esc(state.query)}">` +
@@ -499,13 +541,18 @@ function chipList(values, none) {
   return `<div class="value-chips">${chips}</div>`;
 }
 
-/** One language's or tool's card: its switch, its toolchain, what it opens and what it brings. */
+/**
+ * One language's or tool's card: its switch, its toolchain, what it opens
+ * and what it brings. The switch can't move where the deployment defines
+ * the profiles.
+ */
 function languageCard(lang) {
   const checked = lang.enabled ? 'checked' : '';
+  const fixed = isDeclarative() ? 'disabled' : '';
 
   return `<div class="card language-card ${lang.enabled ? 'on' : ''}">
       <div class="language-head"><div><b>${esc(lang.name)}</b><div class="muted small">${esc(lang.desc)}</div></div>
-        <label class="switch" title="${esc(lang.enabled ? 'Switch off' : 'Switch on')}"><input type="checkbox" data-lang="${esc(lang.key)}" ${checked}><span></span></label></div>
+        <label class="switch" title="${esc(lang.enabled ? 'Switch off' : 'Switch on')}"><input type="checkbox" data-lang="${esc(lang.key)}" ${checked} ${fixed}><span></span></label></div>
       <div class="language-part"><div class="language-label">Opens</div>${chipList(lang.domains, 'no allowlist entries')}</div>
       <div class="language-part"><div class="language-label">Brings</div>${chipList(lang.extensions, 'no extensions')}</div></div>`;
 }
@@ -538,24 +585,27 @@ function languagesTab(profile) {
  * and the box that adds more (several at once, separated by spaces). The
  * image is shared on Kubernetes, so the VS Code container installs them as
  * it starts: a change restarts it, and every start takes longer for them.
+ * Where the deployment defines the profiles, the packages are as it says.
  */
 function packagesCard(profile) {
-  const chips = profile.packages
-    .map(
-      (name) =>
-        `<span class="package-chip">${esc(name)}` +
-        `<button class="btn ghost small icon" data-pkg-remove="${esc(name)}" title="Remove; the VS Code container restarts without it">✕</button></span>`,
-    )
-    .join('');
+  const fixed = isDeclarative();
+  const remove = (name) =>
+    fixed ? '' : `<button class="btn ghost small icon" data-pkg-remove="${esc(name)}" title="Remove; the VS Code container restarts without it">✕</button>`;
+
+  const chips = profile.packages.map((name) => `<span class="package-chip">${esc(name)}${remove(name)}</span>`).join('');
   const none = '<span class="muted small">None yet.</span>';
+
+  const form = fixed
+    ? ''
+    : `<div class="form-row">
+        <div class="field grow"><label>Package</label><input type="text" class="mono" id="pk-name" placeholder="its name in Ubuntu's archive: postgresql-client"></div>
+        <button class="btn primary" data-act="pkg-add">Add</button></div>
+      <div class="form-error" id="pk-error"></div>`;
 
   return `<div class="card" id="packages-card" style="margin-top:14px"><h2>Ubuntu packages</h2>
       <p class="muted small" style="margin-top:0">This profile's own, from Ubuntu 26.04's archive. The image is shared on Kubernetes, so the VS Code container installs them through the proxy as it starts: a change restarts it, and every start takes longer for them. When one can't be installed, none are, and the container's log says why.</p>
       <div class="value-chips">${chips || none}</div>
-      <div class="form-row">
-        <div class="field grow"><label>Package</label><input type="text" class="mono" id="pk-name" placeholder="its name in Ubuntu's archive: postgresql-client"></div>
-        <button class="btn primary" data-act="pkg-add">Add</button></div>
-      <div class="form-error" id="pk-error"></div></div>`;
+      ${form}</div>`;
 }
 
 /**
@@ -637,20 +687,25 @@ function extensionsTab(profile) {
   const own = custom.map((extension) => ownExtensionRow(extension, extensions)).join('');
   const none = '<tr><td colspan="3" class="muted small">None yet.</td></tr>';
 
-  return `${extensionStatus(profile.extensionStatus)}
-      <div class="card" style="margin-bottom:14px"><h2>Included</h2>${given}${off}</div>
-      <div class="card"><h2>Your extensions</h2><div class="form-row">
+  // Where the deployment defines the profiles, its own are as it says.
+  const form = isDeclarative()
+    ? ''
+    : `<div class="form-row">
         <div class="field grow"><label>Extension id</label><input type="text" class="mono" id="ex-id" placeholder="publisher.name, as the Marketplace shows it (eamodio.gitlens)"></div>
         <button class="btn primary" data-act="ext-add">Add</button></div>
-        <div class="form-error" id="ex-error"></div>
+        <div class="form-error" id="ex-error"></div>`;
+
+  return `${extensionStatus(profile.extensionStatus)}
+      <div class="card" style="margin-bottom:14px"><h2>Included</h2>${given}${off}</div>
+      <div class="card"><h2>Your extensions</h2>${form}
         <table class="own-extensions"><tbody>${own || none}</tbody></table>
         <p class="muted small" style="margin:10px 0 0">Only extensions whose publisher has a domain the Marketplace has verified are installed; any other is refused, and the VS Code container's log says so. A change reaches the running VS Code container within about a minute: it installs or removes the extension in the background, without a restart.</p></div>`;
 }
 
 /**
- * One of the profile's own extensions, with its remove button. One the
- * vscode gets anyway (every VS Code container's, or a language's that is on) is marked
- * as such.
+ * One of the profile's own extensions, with its remove button (none where
+ * the deployment defines the profiles). One the vscode gets anyway (every
+ * VS Code container's, or a language's that is on) is marked as such.
  */
 function ownExtensionRow(extension, extensions) {
   const id = esc(extension.id);
@@ -664,13 +719,13 @@ function ownExtensionRow(extension, extensions) {
 
   return (
     `<tr><td class="mono">${id}</td><td>${note}</td>` +
-    `<td class="actions"><button class="btn ghost small icon" data-ext-remove="${id}" title="Remove">✕</button></td></tr>`
+    `<td class="actions">${isDeclarative() ? '' : `<button class="btn ghost small icon" data-ext-remove="${id}" title="Remove">✕</button>`}</td></tr>`
   );
 }
 
 /** The heading of an allowlist section: where its entries come from. */
 function allowlistSectionTitle(entry) {
-  if (entry.source === 'shared') {
+  if (entry.source === 'chart' || entry.source === 'shared') {
     return `${entry.section} · every profile on this cluster`;
   }
   if (entry.provided && entry.language) {
@@ -702,10 +757,17 @@ function accessOptions() {
 /**
  * The allowlist tab's form: an admin's adds an entry; a member's adds one
  * or asks for it, as their rights say, with what an admin is told why. A
- * member whose allowlist is an admin's has a note in its place.
+ * member whose allowlist is an admin's has a note in its place, and so
+ * has an admin where the deployment defines the profiles.
  */
 function allowlistForm() {
   const right = allowlistRight();
+  if (isAdmin() && isDeclarative()) {
+    return (
+      '<div class="callout info">This profile\'s allowlist is its <code>allowlist</code> in the deployment\'s values (<code>profiles[]</code>): change it there. ' +
+      'A member who asks for an entry is shown on <b>Requests</b>, with the line to add.</div>'
+    );
+  }
   if (right === 'none') {
     return '<div class="callout info">An admin decides what this profile may reach: ask one when it needs something more. <b>Blocked traffic</b> shows what it was refused.</div>';
   }
@@ -722,6 +784,9 @@ function allowlistForm() {
     note =
       'What you ask for waits until an admin approves it; switching an entry off, or deleting one of the profile\'s own, happens at once. ' +
       'The entries HardCode provides, and those this cluster shares with every profile, can be switched off but not deleted.';
+  }
+  if (asking && isDeclarative()) {
+    note = 'The deployment defines this profile: what you ask for waits until an admin adds it there, and the next deploy brings it.';
   }
   if (isAdmin()) {
     note += ' To allow an entry on every profile, those made later too, use <b>All allowlists</b>. <button class="btn ghost small" data-act="al-raw">Edit as text…</button>';
@@ -747,8 +812,9 @@ function requestedChange(request) {
 
 /**
  * The requests waiting for this profile, above its entries: an admin
- * approves or denies each here too; a member sees theirs waiting. Nothing
- * when none wait.
+ * approves or denies each here too (or, where the deployment defines the
+ * profiles, is shown its line for the deployment, and marks it done); a
+ * member sees theirs waiting. Nothing when none wait.
  */
 function waitingRequestsCard(profile) {
   if (!profile.requests.length) {
@@ -760,16 +826,22 @@ function waitingRequestsCard(profile) {
       const decide = isAdmin() ? requestButtons(request) : '<span class="muted small">waiting for an admin</span>';
       const who = isAdmin() ? `<td class="small">${esc(request.by)}</td>` : '';
 
-      return `<tr><td>${requestedChange(request)}</td>${who}<td class="muted small">${esc(request.reason)}</td><td class="actions">${decide}</td></tr>`;
+      return `<tr><td>${requestedChange(request)}${chartLines(request)}</td>${who}<td class="muted small">${esc(request.reason)}</td><td class="actions">${decide}</td></tr>`;
     })
     .join('');
 
   return `<div class="card" style="margin-bottom:14px;padding:0"><table><thead><tr><th>Asked for</th>${isAdmin() ? '<th>By</th>' : ''}<th>Why</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
-/** An admin's Approve and Deny buttons for a request; Deny alone, saying why, when its profile has gone or isn't theirs any more. */
+/**
+ * An admin's Approve and Deny buttons for a request; Deny alone, saying
+ * why, when its profile has gone or isn't theirs any more. Where the
+ * deployment defines the profiles, nothing is approved here: Done, once
+ * its line is in the deployment, and Decline.
+ */
 function requestButtons(request) {
-  const deny = `<button class="btn small" data-deny="${esc(request.id)}">Deny</button>`;
+  const declarative = isDeclarative();
+  const deny = `<button class="btn small" data-deny="${esc(request.id)}">${declarative ? 'Decline' : 'Deny'}</button>`;
   if (request.profileGone) {
     return `<span class="muted small">its profile was deleted</span> ${deny}`;
   }
@@ -777,7 +849,52 @@ function requestButtons(request) {
     return `<span class="muted small">the profile isn't theirs any more</span> ${deny}`;
   }
 
+  if (declarative) {
+    return `<button class="btn primary small" data-done="${esc(request.id)}" title="Its line is in the deployment's values">Done</button> ${deny}`;
+  }
+
   return `<button class="btn primary small" data-approve="${esc(request.id)}">Approve</button> ${deny}`;
+}
+
+/**
+ * Where the deployment defines the profiles, what an admin changes in its
+ * values for a request (its chartLines): the lines to add to the profile's
+ * allowlist, and any to take out, each block with Copy; or that the
+ * allowlist has it already, or why the change can't be made. Nothing
+ * otherwise.
+ */
+function chartLines(request) {
+  const lines = request.chartLines;
+  if (!lines) {
+    return '';
+  }
+
+  if (lines.problem) {
+    return `<div class="chart-lines muted small">Can't be added: ${esc(lines.problem)}</div>`;
+  }
+  if (!lines.add.length && !lines.remove.length) {
+    return '<div class="chart-lines muted small">The profile\'s allowlist has it already: mark it done.</div>';
+  }
+
+  /** One block of lines, with its words above and its Copy button. */
+  const block = (words, list) => {
+    const joined = list.join('\n');
+    return (
+      `<div class="muted small">${words}</div>` +
+      `<div class="chart-line-block"><pre class="mono small">${esc(joined)}</pre><button class="btn ghost small" data-copy="${esc(joined)}">Copy</button></div>`
+    );
+  };
+
+  const where = `the <code>allowlist</code> of profile <b>${esc(request.profile)}</b> in the deployment's values (<code>profiles[].allowlist</code>)`;
+  let html = '';
+  if (lines.add.length) {
+    html += block(`Add to ${where}, then deploy:`, lines.add);
+  }
+  if (lines.remove.length) {
+    html += block(lines.add.length ? 'and take out:' : `Take out of ${where}, then deploy:`, lines.remove);
+  }
+
+  return `<div class="chart-lines">${html}</div>`;
 }
 
 /**
@@ -789,10 +906,11 @@ function requestButtons(request) {
  * comes with every profile, or with its language (Languages / Tools). It
  * can still be switched off, and stays off through updates. A member whose
  * allowlist is an admin's sees the entries without their switches and
- * delete buttons.
+ * delete buttons, and so does everyone where the deployment defines the
+ * profiles.
  */
 function allowlistTab(profile) {
-  const readOnly = allowlistRight() === 'none';
+  const readOnly = allowlistRight() === 'none' || isDeclarative();
   let rows = '';
   let lastSection = null;
 
@@ -814,7 +932,10 @@ function allowlistTab(profile) {
     // Where the delete button would be, a provided entry has a badge
     // instead, saying where it comes from.
     let remove = readOnly ? '' : `<button class="btn ghost small icon" data-remove="${name}" data-flag="${flag}" title="Delete">✕</button>`;
-    if (entry.source === 'shared') {
+    if (entry.source === 'chart') {
+      const why = "Comes with every profile on this cluster (the chart's profileDefaults.sharedAllowlist): switch it off here to stop allowing it";
+      remove = `<span class="badge language" title="${esc(why)}">chart</span>`;
+    } else if (entry.source === 'shared') {
       const why = 'Comes with every profile on this cluster (All allowlists): switch it off here to stop allowing it';
       remove = `<span class="badge language" title="${esc(why)}">shared</span>`;
     } else if (entry.provided && entry.language) {
@@ -914,7 +1035,8 @@ function lanCard(profile) {
           ? `<button class="btn small" data-lan-move="${esc(pin.name)}" data-address="${esc(pin.resolves[0])}">Move…</button> `
           : '';
 
-      const remove = allowlistRight() === 'none' ? '' : `<button class="btn ghost small icon" data-lan-remove="${esc(pin.name)}" title="Remove">✕</button>`;
+      const fixed = allowlistRight() === 'none' || isDeclarative();
+      const remove = fixed ? '' : `<button class="btn ghost small icon" data-lan-remove="${esc(pin.name)}" title="Remove">✕</button>`;
       const moveHere = mayOpen('lan') ? move : '';
 
       return (
@@ -997,8 +1119,14 @@ function blockedActions(target) {
 /** What the Blocked traffic tab's buttons do, in a line above its rows. */
 function blockedCallout() {
   const right = allowlistRight();
+  if (isAdmin() && isDeclarative()) {
+    return "This is what the sandbox was refused. To allow something, add it to the profile's allowlist in the deployment's values.";
+  }
   if (right === 'none') {
     return 'This is what the sandbox was refused. An admin decides what it may reach: tell one what it needs.';
+  }
+  if (right === 'ask' && isDeclarative()) {
+    return '"Ask for host" and "Ask for URL" pre-fill the allowlist form; nothing is allowed until you ask there and an admin adds it to the deployment.';
   }
   if (right === 'ask') {
     return '"Ask for host" and "Ask for URL" pre-fill the allowlist form; nothing is allowed until you ask there and an admin approves it.';
@@ -1036,7 +1164,26 @@ function blockedTab() {
       <div class="card" style="padding:0"><table><thead><tr><th>What</th><th>Target</th><th>Count</th><th></th></tr></thead><tbody>${rows || empty}</tbody></table></div>`;
 }
 
-/** The access tab: how to reach the profile's VS Code. */
+/**
+ * Who may reach a profile through its Ingresses, in a line: its access
+ * option, by its description or name (the cluster's default, unless the
+ * profile names its own), or why it can't have one. Nothing while the
+ * cluster has no access options and the profile names none.
+ */
+function accessOptionLine(profile) {
+  const option = profile.accessOption;
+  if (option.problem) {
+    return `<div class="callout">No Ingress, VS Code's or the forwards': ${esc(option.problem)}.</div>`;
+  }
+  if (!option.name) {
+    return '';
+  }
+
+  const which = option.own ? '' : " (the cluster's default)";
+  return `<p class="muted small">Who may reach it through the cluster's Ingress: <b>${esc(option.description || option.name)}</b>${esc(which)}.</p>`;
+}
+
+/** The access tab: how to reach the profile's VS Code, and who may through its Ingress. */
 function accessTab(profile) {
   const access = profile.access;
   const status = profile.status;
@@ -1045,11 +1192,15 @@ function accessTab(profile) {
   // link's text. The links still open the real URL.
   const shown = state.showToken ? access.url : maskedUrl(access.url);
 
-  // Without a host of its own, or with one another Ingress in the
-  // namespace serves (the cluster names every profile's), a port-forward.
+  // Without a host of its own, with one another Ingress in the namespace
+  // serves (the cluster names every profile's), or with an access option
+  // it can't have, a port-forward.
   let why = 'No <code>vscodeHost</code> set';
   if (access.hostTaken) {
     why = `Its address, ${esc(access.hostTaken)}, so it has no Ingress`;
+  }
+  if (access.accessProblem) {
+    why = 'Its access option isn\'t one of the cluster\'s, so it has no Ingress';
   }
   const how = access.host
     ? `<p>Published at <a href="${esc(access.url)}" target="_blank" rel="noopener">${esc('https://' + access.host)}</a> (Ingress). Put TLS and your own sign-in in front of it; the token below is the only protection otherwise.</p>`
@@ -1057,6 +1208,7 @@ function accessTab(profile) {
 
   return `<div class="card accent"><h2>VS Code</h2>
       ${how}
+      ${accessOptionLine(profile)}
       <div class="url-box"><input type="text" class="mono small" readonly value="${esc(shown)}" id="vs-url"><button class="btn small" data-act="toggle-token">${state.showToken ? 'Hide' : 'Show'}</button><button class="btn small" data-act="copy-url">Copy</button></div>
       <div style="margin-top:10px"><button class="btn small" data-act="rotate-token" title="A new token: every copy of this one stops working, and VS Code restarts">New token…</button></div>
       <p class="muted small" style="margin-top:10px">Token secret: <code>${esc(status.tokenSecret || '')}</code> · proxy: <code>${esc(status.proxyURL || '')}</code> · DNS: <code>${esc(status.dnsClusterIP || '')}</code></p></div>`;
@@ -1104,10 +1256,11 @@ function forwardReach(forward) {
  * One forward's row: an inherited one (the chart's, or the cluster's shared
  * list's) with its switch and its badge, and a ✕ that puts it back on its
  * port when the profile gave it another; one of the profile's own with ✕.
- * A member sees them without the switch and the buttons.
+ * A member sees them without the switch and the buttons, and so does an
+ * admin where the deployment defines the profiles.
  */
 function forwardRow(forward) {
-  const admin = isAdmin();
+  const admin = isAdmin() && !isDeclarative();
   const name = esc(forward.name);
   const origin = FORWARD_ORIGINS[forward.source];
 
@@ -1141,9 +1294,16 @@ function forwardRow(forward) {
 
 /**
  * The forwards tab's form, an admin's: a name and a port, with the address
- * the name makes as it is typed. A member has a note in its place.
+ * the name makes as it is typed. A member has a note in its place, and so
+ * has an admin where the deployment defines the profiles.
  */
 function forwardForm(profile) {
+  if (isDeclarative()) {
+    return (
+      '<div class="callout info">The deployment defines the forwards: this profile\'s are its <code>forwards</code> in the chart\'s values (<code>profiles[]</code>), ' +
+      'and those every profile has are <code>profileDefaults.forwards</code>.</div>'
+    );
+  }
   if (!isAdmin()) {
     return '<div class="callout info">An admin adds forwards, and switches them on and off: a forward publishes a server in the sandbox to whoever reaches its address.</div>';
   }
@@ -1180,19 +1340,29 @@ function forwardsTab(profile) {
 
 /**
  * The settings tab. Empty fields show the inherited value as a placeholder;
- * left empty, the profile keeps inheriting it.
+ * left empty, the profile keeps inheriting it. Where the deployment defines
+ * the profiles, everyone sees them as they are, with nothing to save or
+ * delete.
  */
 function settingsTab(profile) {
   const spec = profile.spec;
   const effective = spec.effective;
+  const status = `<div class="card" style="margin-top:14px"><h2>Status</h2><pre class="mono small" style="white-space:pre-wrap">${esc(JSON.stringify(profile.status, null, 2))}</pre></div>`;
 
-  const settings = isAdmin() ? adminSettings(profile) : memberSettings(profile);
+  if (isDeclarative()) {
+    return `<div class="card"><h2>Settings</h2><div class="kv">
+      ${readOnlySettings(profile)}
+      </div></div>
+      ${status}`;
+  }
+
+  const settings = isAdmin() ? adminSettings(profile) : readOnlySettings(profile);
 
   return `<div class="card"><h2>Settings</h2><div class="kv">
       ${settings}
       <div class="k">Suspended</div><div><label class="check"><input type="checkbox" id="st-suspended" ${effective.suspended ? 'checked' : ''}> scale the VS Code container to 0 (keeps its volumes)</label></div>
       </div><div style="margin-top:14px"><button class="btn primary" data-act="save-settings" data-version="${esc(profile.version)}">Save</button></div></div>
-      <div class="card" style="margin-top:14px"><h2>Status</h2><pre class="mono small" style="white-space:pre-wrap">${esc(JSON.stringify(profile.status, null, 2))}</pre></div>
+      ${status}
       <div class="card" style="margin-top:14px;border-color:rgba(248,113,113,.35)"><h2>Delete profile</h2><p class="muted small">Removes the pods, services, policies, secrets and every volume (home directory included).</p><button class="btn danger" data-act="delete-profile">Delete ${esc(profile.name)}…</button></div>`;
 }
 
@@ -1214,7 +1384,42 @@ function ownerOptions(selected) {
   return nobody + gone + people;
 }
 
-/** An admin's settings of a profile: who owns it, its image, its host, its home volume, its Docker sidecar and its clean-up, and the memory limits. */
+/**
+ * The access choice: the cluster's default (or, without one, the chart's
+ * annotations alone), then each of the chart's access options, with
+ * *selected* chosen. One the chart doesn't have (removed from it since) is
+ * there too, chosen, saying the profile has no Ingress with it.
+ */
+function accessOptionChoices(selected) {
+  const options = state.me.accessOptions || [];
+  const label = (option) => (option.description ? `${option.name}: ${option.description}` : option.name);
+
+  const fallback = options.find((option) => option.name === state.me.accessDefault);
+  const inherit = fallback ? `the cluster's default (${label(fallback)})` : "none: the chart's Ingress settings alone";
+
+  const known = options.some((option) => option.name === selected);
+  const gone = selected && !known ? `<option value="${esc(selected)}" selected>${esc(selected)} (not one of the cluster's: no Ingress)</option>` : '';
+
+  const choices = options.map((option) => `<option value="${esc(option.name)}" ${option.name === selected ? 'selected' : ''}>${esc(label(option))}</option>`).join('');
+
+  return `<option value="" ${selected ? '' : 'selected'}>${esc(inherit)}</option>${gone}${choices}`;
+}
+
+/**
+ * The settings' access row: an admin's choice of the profile's access
+ * option. None while the cluster has no access options and the profile
+ * names none: its Ingresses have the chart's settings, as always.
+ */
+function accessSetting(profile) {
+  const own = profile.accessOption.own;
+  if (!(state.me.accessOptions || []).length && !own) {
+    return '';
+  }
+
+  return `<div class="k">Access (Ingress)</div><div><select id="st-access">${accessOptionChoices(own)}</select> <span class="muted small">(who may reach its VS Code and forwards)</span></div>`;
+}
+
+/** An admin's settings of a profile: who owns it, its image, its host and who may reach it, its home volume, its Docker sidecar and its clean-up, and the memory limits. */
 function adminSettings(profile) {
   const spec = profile.spec;
   const effective = spec.effective;
@@ -1222,6 +1427,7 @@ function adminSettings(profile) {
   return `<div class="k">Owner</div><div><select id="st-owner">${ownerOptions(profile.owner)}</select> <span class="muted small">(they see and manage it in this portal)</span></div>
       <div class="k">Image</div><div><input type="text" class="mono" id="st-image" value="${esc(spec.image || '')}" placeholder="${esc(effective.image)}" style="width:100%"></div>
       <div class="k">VS Code host (Ingress)</div><div>${hostSetting(profile)}</div>
+      ${accessSetting(profile)}
       <div class="k">Home volume</div><div><input type="text" class="mono" id="st-home" value="${esc((spec.home && spec.home.size) || '')}" placeholder="${esc(effective.home.size)}" style="width:120px"> <span class="muted small">(an existing volume is grown when its StorageClass allows; it can't shrink)</span></div>
       <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
       <div class="k">Docker clean-up</div><div>${pruneSetting(profile)}</div>
@@ -1294,18 +1500,44 @@ function memoryLimitField(profile, container) {
   return `<div class="memory-limit">${input}${none}<span class="muted small">(no limit: it can take all of its node's memory)</span></div>`;
 }
 
-/** A member's view of the settings an admin decides, as they are. */
-function memberSettings(profile) {
+/**
+ * The settings as they are, for whoever can't change them: a member, whose
+ * are an admin's to decide, and everyone where the deployment defines the
+ * profiles, when an admin sees the owner and whether it is suspended too.
+ */
+function readOnlySettings(profile) {
   const effective = profile.spec.effective;
   const host = effective.vscodeHost || 'none: reached with a port-forward';
 
-  return `<div class="k">Image</div><div class="mono small">${esc(effective.image)}</div>
+  const option = profile.accessOption;
+  let access = '';
+  if (option.problem) {
+    access = `<div class="k">Access</div><div class="small">none: ${esc(option.problem)}</div>`;
+  } else if (option.name) {
+    access = `<div class="k">Access</div><div class="small">${esc(option.description || option.name)}</div>`;
+  }
+
+  let owner = '';
+  if (isAdmin()) {
+    owner = `<div class="k">Owner</div><div class="small">${esc(profile.owner || 'nobody (admins only)')}</div>`;
+  }
+
+  let suspended = '';
+  let who = 'An admin decides these.';
+  if (isDeclarative()) {
+    suspended = `<div class="k">Suspended</div><div class="small">${effective.suspended ? 'yes: the VS Code container is scaled to 0' : 'no'}</div>`;
+    who = "The deployment decides these: the profile's entry in the chart's values.";
+  }
+
+  return `${owner}<div class="k">Image</div><div class="mono small">${esc(effective.image)}</div>
       <div class="k">VS Code host</div><div class="mono small">${esc(host)}</div>
+      ${access}
       <div class="k">Home volume</div><div class="mono small">${esc(effective.home.size)}</div>
       <div class="k">Docker sidecar</div><div class="small">${effective.docker.enabled ? 'on' : 'off'}</div>
       <div class="k">Docker clean-up</div><div class="small">${esc(profile.prune.words)}</div>
       <div class="k">Memory limits</div><div class="small">VS Code container <span class="mono">${esc(memoryLimitOf(profile, 'vscode') || 'none')}</span>, Docker sidecar <span class="mono">${esc(memoryLimitOf(profile, 'docker') || 'none')}</span></div>
-      <div class="k"></div><div class="muted small">An admin decides these.</div>`;
+      ${suspended}
+      <div class="k"></div><div class="muted small">${esc(who)}</div>`;
 }
 
 /** One profile: its tabs, and in the header its phase and what can be done with it. */
@@ -1346,9 +1578,12 @@ function profileView() {
       ? `<a class="btn primary" href="${esc(profile.access.url)}" target="_blank" rel="noopener">Open VS Code ↗</a>`
       : '';
 
+  // Where the deployment defines the profiles, it suspends them too.
+  const suspend = isDeclarative() ? '' : `<button class="btn" data-act="toggle-suspend">${profile.suspended ? '▶ Resume' : '■ Suspend'}</button>`;
+
   return {
     actions: `<span class="pill ${phaseClass}">${esc(profile.phase)}${profile.suspended ? ' · suspended' : ''}</span>
-      <button class="btn" data-act="toggle-suspend">${profile.suspended ? '▶ Resume' : '■ Suspend'}</button>
+      ${suspend}
       ${openVscode}
       <button class="btn ghost" data-act="back">← Profiles</button>`,
     html: `<div class="tabs">${tabs}</div>${body}`,
@@ -1356,13 +1591,30 @@ function profileView() {
 }
 
 /**
- * The cluster's shared entries: every profile allows them, those made later
- * too, beside its own and HardCode's, unless it switches one off on its
- * Allowlist tab. Each has ✕; the form adds one with its access. The entry
- * and access last used are drawn back in, so the form isn't left holding
- * unsaved input that stops the refresh from redrawing it.
+ * The ConfigMap the admins' shared list is kept in, ignored where the
+ * deployment defines the profiles: a line saying so when there is one,
+ * since what it holds reaches no profile. Nothing otherwise.
+ */
+function ignoredSharedList() {
+  if (!state.shared.ignored) {
+    return '';
+  }
+
+  return '<div class="callout">The ConfigMap <code>hardcode-shared</code> holds entries and forwards of its own, which are ignored: with the profiles defined by the deployment, only the chart\'s apply.</div>';
+}
+
+/**
+ * The entries every profile has besides HardCode's: the chart's
+ * (profileDefaults.sharedAllowlist), as they are, with what of them no
+ * profile is given, then the cluster's shared list, each with ✕, and the
+ * form that adds one with its access. Every profile allows them, those
+ * made later too, unless it switches one off on its Allowlist tab. The
+ * entry and access last used are drawn back in, so the form isn't left
+ * holding unsaved input that stops the refresh from redrawing it. Where
+ * the deployment defines the profiles, the chart's alone.
  */
 function bulkView() {
+  const declarative = isDeclarative();
   const accesses = [
     ['', 'read-only'],
     ['rw', 'read-write'],
@@ -1372,32 +1624,50 @@ function bulkView() {
     .map(([flag, label]) => `<option value="${esc(flag)}" ${state.sharedFlag === flag ? 'selected' : ''}>${esc(label)}</option>`)
     .join('');
 
-  const rows = state.shared.allowlist
-    .map((entry) => {
-      const name = esc(entry.entry);
-      const invalid = entry.invalid ? ' <span class="badge bad" title="No profile is given it">invalid</span>' : '';
+  /** One entry's row: the chart's with its badge, the shared list's with ✕. */
+  const row = (entry, source) => {
+    const name = esc(entry.entry);
+    const invalid = entry.invalid ? ' <span class="badge bad" title="No profile is given it">invalid</span>' : '';
+    const action =
+      source === 'chart'
+        ? `<span class="badge language" title="${esc("The chart's profileDefaults.sharedAllowlist: it changes with the chart's values")}">chart</span>`
+        : `<button class="btn ghost small icon" data-sa-remove="${name}" data-flag="${esc(entry.flag)}" title="Remove from every profile">✕</button>`;
 
-      return (
-        `<tr><td class="entry mono">${name}</td>` +
-        `<td class="nowrap"><span class="badge">${esc(entry.kind)}</span> ${accessBadge(entry.flag)}${invalid}</td>` +
-        `<td class="muted small">${esc(entry.comment)}</td>` +
-        `<td class="actions"><button class="btn ghost small icon" data-sa-remove="${name}" data-flag="${esc(entry.flag)}" title="Remove from every profile">✕</button></td></tr>`
-      );
-    })
-    .join('');
+    return (
+      `<tr><td class="entry mono">${name}</td>` +
+      `<td class="nowrap"><span class="badge">${esc(entry.kind)}</span> ${accessBadge(entry.flag)}${invalid}</td>` +
+      `<td class="muted small">${esc(entry.comment)}</td>` +
+      `<td class="actions">${action}</td></tr>`
+    );
+  };
+
+  const shared = declarative ? [] : state.shared.allowlist;
+  const rows = state.shared.chartAllowlist.map((entry) => row(entry, 'chart')).join('') + shared.map((entry) => row(entry, 'shared')).join('');
   const empty = '<tr><td colspan="4" class="empty">No entries every profile has besides HardCode\'s.</td></tr>';
-  const problem = state.shared.problem ? `<div class="callout">${esc(state.shared.problem)}</div>` : '';
 
-  return {
-    html: `<div class="callout info">Entries here are allowed on <b>every profile</b> (${state.profiles.length}), and on those made later, beside each one's own entries and the ones HardCode provides. A profile switches one off on its <b>Allowlist</b> tab, as it does one of HardCode's. Each profile's proxy restarts with a change a few seconds after the last one.</div>
-      ${problem}
-      <div class="card" style="margin-bottom:14px"><div class="form-row">
+  const callouts = state.shared.chartProblems.map((problem) => `<div class="callout">${esc(problem)}</div>`);
+  if (state.shared.problem) {
+    callouts.push(`<div class="callout">${esc(state.shared.problem)}</div>`);
+  }
+
+  let intro = `Entries here are allowed on <b>every profile</b> (${state.profiles.length}), and on those made later, beside each one's own entries and the ones HardCode provides: the chart's (<code>profileDefaults.sharedAllowlist</code>) first, then those added here. A profile switches one off on its <b>Allowlist</b> tab, as it does one of HardCode's. Each profile's proxy restarts with a change a few seconds after the last one.`;
+  let form = `<div class="card" style="margin-bottom:14px"><div class="form-row">
         <div class="field grow"><label>Entry</label><input type="text" class="mono" id="sa-entry" placeholder="github.com/ourcompany" value="${esc(state.sharedEntry)}"></div>
         <div class="field"><label>Access</label><select id="sa-flag">${options}</select></div>
         <button class="btn primary" data-act="sa-add">Add to every profile</button></div>
         <div class="form-error" id="sa-error"></div>
-        <p class="muted small" style="margin:0">An ssh entry and the HTTPS entry for the same host are separate rules. An entry HardCode gives every profile already is nothing to add.</p>
-        <pre class="mono small" id="sa-result">${esc(state.sharedResult)}</pre></div>
+        <p class="muted small" style="margin:0">An ssh entry and the HTTPS entry for the same host are separate rules. An entry HardCode or the chart gives every profile already is nothing to add.</p>
+        <pre class="mono small" id="sa-result">${esc(state.sharedResult)}</pre></div>`;
+
+  if (declarative) {
+    intro = `Entries here are allowed on <b>every profile</b> (${state.profiles.length}), and on those made later, beside each one's own entries and the ones HardCode provides: the chart's <code>profileDefaults.sharedAllowlist</code>. A profile switches one off with an <code>off</code> line in its own allowlist.`;
+    form = ignoredSharedList();
+  }
+
+  return {
+    html: `<div class="callout info">${intro}</div>
+      ${callouts.join('')}
+      ${form}
       <div class="card" style="padding:0"><table><thead><tr><th>Entry</th><th>Type / access</th><th>Note</th><th></th></tr></thead><tbody>${rows || empty}</tbody></table></div>`,
   };
 }
@@ -1407,9 +1677,11 @@ function bulkView() {
  * too, after the chart's and before its own, unless it switches one off.
  * The chart's are listed first, as they are, then the shared ones, each
  * with ✕. The name and port last used are drawn back in, so the form isn't
- * left holding unsaved input.
+ * left holding unsaved input. Where the deployment defines the profiles,
+ * the chart's alone.
  */
 function sharedForwardsView() {
+  const declarative = isDeclarative();
   const template = forwardTemplate();
   const shared = state.shared;
 
@@ -1424,7 +1696,8 @@ function sharedForwardsView() {
     return `<tr><td class="entry mono">${esc(forward.name)}</td><td>${esc(forward.port)}</td><td class="mono small">${esc(address)}</td><td class="actions">${action}</td></tr>`;
   };
 
-  const rows = shared.chartForwards.map((forward) => row(forward, 'chart')).join('') + shared.forwards.map((forward) => row(forward, 'shared')).join('');
+  const own = declarative ? [] : shared.forwards;
+  const rows = shared.chartForwards.map((forward) => row(forward, 'chart')).join('') + own.map((forward) => row(forward, 'shared')).join('');
   const empty = '<tr><td colspan="4" class="empty">No forwards every profile has.</td></tr>';
 
   const callouts = [];
@@ -1435,15 +1708,20 @@ function sharedForwardsView() {
     callouts.push(`<div class="callout">${esc(shared.problem)}</div>`);
   }
 
-  return {
-    html: `<div class="callout info">Forwards here are on <b>every profile</b> (${state.profiles.length}), and on those made later, each at an address of its own, unless a profile switches one off on its <b>Forwards</b> tab. They reach the profiles within seconds; nothing restarts. A forward has no token: whoever reaches its address reaches the server, unless the cluster's Ingress settings put a sign-in in front of it.</div>
-      ${callouts.join('')}
-      <div class="card" style="margin-bottom:14px"><div class="form-row">
+  let form = `<div class="card" style="margin-bottom:14px"><div class="form-row">
         <div class="field grow"><label>Name</label><input type="text" class="mono" id="sf-name" placeholder="storybook" value="${esc(state.sharedForwardName)}"></div>
         <div class="field"><label>Port</label><input type="number" class="mono" id="sf-port" min="1" max="65535" placeholder="6006" style="width:110px" value="${esc(state.sharedForwardPort)}"></div>
         <button class="btn primary" data-act="sf-add">Add to every profile</button></div>
         <div class="form-error" id="sf-error"></div>
-        <pre class="mono small" id="sf-result">${esc(state.sharedForwardResult)}</pre></div>
+        <pre class="mono small" id="sf-result">${esc(state.sharedForwardResult)}</pre></div>`;
+  if (declarative) {
+    form = ignoredSharedList();
+  }
+
+  return {
+    html: `<div class="callout info">Forwards here are on <b>every profile</b> (${state.profiles.length}), and on those made later, each at an address of its own, unless a profile switches one off on its <b>Forwards</b> tab. They reach the profiles within seconds; nothing restarts. A forward has no token: whoever reaches its address reaches the server, unless the cluster's Ingress settings put a sign-in in front of it.</div>
+      ${callouts.join('')}
+      ${form}
       <div class="card" style="padding:0"><table><thead><tr><th>Forward</th><th>Port</th><th>Address</th><th></th></tr></thead><tbody>${rows || empty}</tbody></table></div>`,
   };
 }
@@ -1454,14 +1732,21 @@ function requestState(request) {
     return '<span class="badge rw">waiting</span>';
   }
 
-  const badge = request.state === 'approved' ? '<span class="badge ro">approved</span>' : '<span class="badge">denied</span>';
+  // Done: an admin added it to the deployment, which defines the profiles.
+  const badges = {
+    approved: '<span class="badge ro">approved</span>',
+    done: '<span class="badge ro" title="Added to the deployment, which defines the profiles">done</span>',
+  };
+  const badge = badges[request.state] || '<span class="badge">denied</span>';
   return `${badge} <span class="muted small">${esc(request.decidedBy)} · ${esc((request.decidedAt || '').slice(0, 10))}</span>`;
 }
 
 /**
  * The members' requests: an admin's page has those waiting, each to
- * approve or deny, then the latest decided; a member's has their own, with
- * what became of each. The request an email linked to is marked.
+ * approve or deny (or, where the deployment defines the profiles, with the
+ * line to add to its values, to mark done or decline), then the latest
+ * decided; a member's has their own, with what became of each. The
+ * request an email linked to is marked.
  */
 function requestsView() {
   const waiting = state.requests.filter((request) => request.state === 'pending');
@@ -1473,8 +1758,8 @@ function requestsView() {
     const who = isAdmin() ? `<td class="small">${esc(request.by)}</td>` : '';
 
     return (
-      `<tr class="${marked}" id="request-${esc(request.id)}"><td class="mono">${esc(request.profile)}</td>${who}` +
-      `<td>${requestedChange(request)}</td><td class="muted small">${esc(request.reason)}</td>` +
+      `<tr class="${marked}" id="request-${esc(request.id)}"><td class="mono nowrap">${esc(request.profile)}</td>${who}` +
+      `<td>${requestedChange(request)}${chartLines(request)}</td><td class="muted small">${esc(request.reason)}</td>` +
       `<td class="muted small nowrap">${esc((request.createdAt || '').slice(0, 10))}</td><td class="actions">${last}</td></tr>`
     );
   };
@@ -1488,10 +1773,16 @@ function requestsView() {
   const none = `<tr><td colspan="${columns}" class="empty">Nothing is waiting.</td></tr>`;
 
   let callout = 'What you ask for in a profile\'s allowlist waits here until an admin approves or denies it.';
+  if (isDeclarative()) {
+    callout = 'What you ask for in a profile\'s allowlist waits here until an admin adds it to the deployment, which defines the profiles, or declines it.';
+  }
   if (isAdmin()) {
     callout = state.me.mail
       ? 'Members ask for entries here. Every admin is emailed about each new request, with a link to it here.'
       : 'Members ask for entries here. To have every admin emailed about each one too, give the chart an SMTP server (<code>admin.smtp</code>).';
+  }
+  if (isAdmin() && isDeclarative()) {
+    callout += ' The deployment defines the profiles: add a request\'s line to the profile\'s allowlist in its values, deploy, and mark the request done.';
   }
 
   const history = decided.length
@@ -1643,8 +1934,9 @@ function languagePicker(kind) {
 }
 
 /**
- * The new-profile dialog's admin-only fields: who owns it, and optionally
- * an image and a host name. A member's profile is their own, with the
+ * The new-profile dialog's admin-only fields: who owns it, who may reach
+ * it (its access option, where the cluster has any), and optionally an
+ * image and a host name. A member's profile is their own, with the
  * defaults. Where the chart's template names every profile's host, there
  * is no host to give: the dialog shows the address the name makes instead.
  */
@@ -1653,11 +1945,16 @@ function newProfileAdminFields() {
     return '';
   }
 
+  const access = (state.me.accessOptions || []).length
+    ? `<div class="field"><label>Access (who may reach it through the Ingress)</label><select id="np-access">${accessOptionChoices('')}</select></div>`
+    : '';
+
   const host = hostTemplate()
     ? `<div class="field"><label>VS Code address</label><div class="mono small" id="np-address"></div></div>`
     : `<div class="field"><label>VS Code host for an Ingress (optional)</label><input type="text" class="mono" id="np-host" placeholder="team-a.code.example.com"></div>`;
 
   return `<div class="field"><label>Owner</label><select id="np-owner">${ownerOptions('')}</select></div>
+    ${access}
     <div class="field"><label>VS Code image (optional)</label><input type="text" class="mono" id="np-image" placeholder="registry.example.com/hardcode/vscode:1.0"></div>
     ${host}`;
 }
@@ -1715,6 +2012,9 @@ function newProfileModal() {
         body.image = field('#np-image').value.trim();
         if (field('#np-host')) {
           body.vscodeHost = field('#np-host').value.trim();
+        }
+        if (field('#np-access')) {
+          body.access = field('#np-access').value;
         }
       }
 
@@ -1829,7 +2129,7 @@ function rawAllowlistModal() {
   // while the editor is open, so it can't be read at save time.
   const openedAt = state.profile.version;
 
-  const html = `<h2>Allowlist of ${esc(state.profile.name)}</h2><p class="muted small">The profile's own entries, and an <code>off &lt;entry&gt;</code> line for each provided entry it switches off. The provided entries aren't here: they come with every profile, with its languages and tools, and with this cluster's shared list, and the Allowlist tab lists them.</p><textarea id="raw-text">${esc(text)}</textarea><div class="form-error" id="raw-error"></div>
+  const html = `<h2>Allowlist of ${esc(state.profile.name)}</h2><p class="muted small">The profile's own entries, and an <code>off &lt;entry&gt;</code> line for each provided entry it switches off. The provided entries aren't here: they come with every profile, with its languages and tools, and with this cluster's shared lists (the chart's, and All allowlists), and the Allowlist tab lists them.</p><textarea id="raw-text">${esc(text)}</textarea><div class="form-error" id="raw-error"></div>
     <div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="raw-save">Save</button></div>`;
 
   modal(html, (card) => {
@@ -2035,8 +2335,8 @@ async function loadRequests(poll = false) {
 }
 
 /**
- * Approve or deny a request (*decision*), then show what it did: the
- * requests again, and the profile when one is open.
+ * Approve, deny or mark done a request (*decision*), then show what it
+ * did: the requests again, and the profile when one is open.
  */
 async function decideRequest(id, decision) {
   const answer = await call('POST', `/api/requests/${encodeURIComponent(id)}/${decision}`, {});
@@ -2044,8 +2344,10 @@ async function decideRequest(id, decision) {
 
   if (decision === 'approve') {
     toast(`Approved ${request.entry} on ${request.profile}${restartNote(answer)}`, 'ok');
+  } else if (decision === 'done') {
+    toast(`Marked ${request.entry} on ${request.profile} done: the next deploy brings it`, 'ok');
   } else {
-    toast(`Denied ${request.entry} on ${request.profile}`, 'ok');
+    toast(`${isDeclarative() ? 'Declined' : 'Denied'} ${request.entry} on ${request.profile}`, 'ok');
   }
 
   await loadRequests();
@@ -2062,7 +2364,8 @@ async function decideRequest(id, decision) {
  */
 function allowlistOutcome(answer, done) {
   if (answer.requested) {
-    toast(`Asked for ${answer.request.entry}: it waits until an admin approves it`, 'ok');
+    const until = isDeclarative() ? 'an admin adds it to the deployment' : 'an admin approves it';
+    toast(`Asked for ${answer.request.entry}: it waits until ${until}`, 'ok');
     loadRequests();
     return;
   }
@@ -2325,10 +2628,16 @@ const actions = {
     }
 
     // The owner, sent only when it changed: saving the form after another
-    // admin gave the profile to someone doesn't take it back.
+    // admin gave the profile to someone doesn't take it back. The access
+    // option the same.
     const owner = $('#st-owner');
     if (owner.value !== (state.profile.owner || '')) {
       body.owner = owner.value;
+    }
+
+    const access = $('#st-access');
+    if (access && access.value !== state.profile.accessOption.own) {
+      body.access = access.value;
     }
 
     // The sidecar's box and its clean-up are drawn from the effective
@@ -2664,6 +2973,18 @@ function bind() {
 
   each('[data-deny]', (button) => {
     button.onclick = () => decideRequest(button.dataset.deny, 'deny');
+  });
+
+  each('[data-done]', (button) => {
+    button.onclick = () => decideRequest(button.dataset.done, 'done');
+  });
+
+  // A request's lines for the deployment's values, as they are shown.
+  each('[data-copy]', (button) => {
+    button.onclick = () => {
+      navigator.clipboard.writeText(button.dataset.copy);
+      toast('Copied', 'ok');
+    };
   });
 
   each('[data-edit-user]', (button) => {

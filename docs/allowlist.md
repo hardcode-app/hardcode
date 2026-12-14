@@ -31,9 +31,10 @@ HardCode provides the entries a sandbox needs to work, in blocks:
 No block opens a git host: you add the places you work in. The full list
 is [below](#what-hardcode-provides).
 
-On Kubernetes, a profile also has the entries its team's administrators
-share with every profile on the cluster (the admin UI's **All
-allowlists**): the company's mirror or code-analysis service, say.
+On Kubernetes, a profile also has the entries every profile on the
+cluster shares, after HardCode's: those the cluster's setup gives (the
+chart's), then those its team's administrators add on the admin UI's
+**All allowlists**: the company's mirror or code-analysis service, say.
 
 ## See the allowlist
 
@@ -159,9 +160,12 @@ adding, switching and deleting apply to every profile; the command's
 **On Kubernetes**, an administrator adds an entry to every profile at
 once, those made later too, on the admin UI's **All allowlists**
 ([admin](admin.md#all-allowlists)): it isn't written into the profiles,
-which get it as they get HardCode's entries. A profile's Allowlist tab
-lists them under *Shared · every profile on this cluster*, and, like
-HardCode's, one can be switched off there but not deleted.
+which get it as they get HardCode's entries. The cluster's setup can give
+every profile entries too, in its chart (`profileDefaults.sharedAllowlist`,
+[Kubernetes](kubernetes.md#the-clusters-shared-list)). A profile's
+Allowlist tab lists both after HardCode's, under *Shared by the chart* and
+*Shared*, and, like HardCode's, one can be switched off there but not
+deleted.
 
 ## When something is blocked
 

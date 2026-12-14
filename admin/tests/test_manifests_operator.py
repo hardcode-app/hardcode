@@ -1833,6 +1833,381 @@ class SharedAllowlistTests(unittest.TestCase):
         )
 
 
+class ChartSharedAllowlistTests(unittest.TestCase):
+    """
+    The chart's shared list (profileDefaults.sharedAllowlist): in every
+    profile's proxy, those made later too, after HardCode's entries and
+    before the cluster's shared list and the profile's own; a profile
+    switches one off as it does one of HardCode's, and a line of it that
+    isn't an entry is never given to a proxy, and said in every status.
+    """
+
+    CHART = "chart.example.com\ngit.example.com/team rw\n"
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.operator = Operator(self.k8s, chart_defaults({"image": "img:1", "sharedAllowlist": self.CHART}))
+
+    def make(self, name, own="pypi.org\n"):
+        self.k8s.create(PROFILES, profile(name, {"allowlist": own}))
+        return self.operator.reconcile(self.k8s.get(f"{PROFILES}/{name}"))
+
+    def given(self, name):
+        """
+        The allowlist a profile's proxy is given.
+        """
+        return self.k8s.get(f"{CONFIGMAPS}/{name}-allowlist")["data"]["allowlist.txt"]
+
+    def test_every_profile_has_them_those_made_later_too(self):
+        self.make("old")
+        self.make("new")
+
+        for name in ("old", "new"):
+            self.assertIn(
+                f"\n{allowlist.heading(allowlist.CHART_SECTION)}\nchart.example.com\ngit.example.com/team        rw\n",
+                self.given(name),
+            )
+            self.assertEqual(self.k8s.get(f"{PROFILES}/{name}")["spec"]["allowlist"], "pypi.org\n", "nothing copied")
+
+    def test_hardcodes_then_the_charts_then_the_clusters_then_its_own(self):
+        listed = shared.read(self.k8s, "test")
+        shared.write(self.k8s, "test", dataclasses.replace(listed, allowlist="cluster.example.com\n"))
+        self.make("p", own="mine.example.com\n")
+
+        lines = self.given("p").splitlines()
+        order = [
+            lines.index(allowlist.heading("VS Code")),
+            lines.index(allowlist.heading(allowlist.CHART_SECTION)),
+            lines.index("chart.example.com"),
+            lines.index(allowlist.heading(allowlist.SHARED_SECTION)),
+            lines.index("cluster.example.com"),
+            lines.index(allowlist.heading("Custom")),
+            lines.index("mine.example.com"),
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_a_profile_switches_one_off(self):
+        self.make("p", own="pypi.org\noff chart.example.com\n")
+
+        self.assertIn("\n#chart.example.com", self.given("p"))
+        self.assertFalse(
+            [item for item in allowlist.parse(self.given("p")) if item.enabled and item.entry == "chart.example.com"]
+        )
+
+    def test_a_line_that_isnt_an_entry_is_left_out_and_said_in_every_status(self):
+        self.operator = Operator(
+            self.k8s,
+            chart_defaults({"image": "img:1", "sharedAllowlist": "good.example.com\nnot an entry\noff x.org\n"}),
+        )
+
+        for name in ("a", "b"):
+            status = self.make(name)
+
+            self.assertIn(
+                "the chart's profileDefaults.sharedAllowlist: not an entry: not an allowlist entry", status["message"]
+            )
+            self.assertIn("off x.org: an off line belongs in a profile's own allowlist", status["message"])
+            self.assertNotEqual(status["phase"], "Error", "the rest of the list is served")
+            self.assertIn("\ngood.example.com\n", self.given(name))
+            self.assertFalse([item for item in allowlist.parse(self.given(name)) if item.invalid], "no proxy stops")
+
+
+class AccessOptionTests(unittest.TestCase):
+    """
+    Access options (profileDefaults.access): named sets of Ingress
+    annotations a profile picks by name. Each lays its annotations over the
+    chart's, key by key, on VS Code's Ingress and on the forwards'; nothing
+    else. One the profile can't have leaves it without any Ingress, never
+    on the default.
+    """
+
+    OPTIONS = {
+        "developers": {
+            "description": "All developers",
+            "ingressAnnotations": {"router.middlewares": "hardcode-developers@kubernetescrd"},
+        },
+        "ryan": {
+            "description": "Ryan only",
+            "ingressAnnotations": {"router.middlewares": "hardcode-developer-ryan@kubernetescrd"},
+            "forwardIngressAnnotations": {"router.middlewares": "hardcode-developers@kubernetescrd"},
+        },
+    }
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.defaults = self.chart()
+        self.operator = Operator(self.k8s, self.defaults)
+
+    def chart(self, options=None, default="developers", **more):
+        """
+        The chart's profileDefaults with access *options* (``OPTIONS`` by
+        default) and *default*, and Ingress settings of its own: a class,
+        annotations for VS Code and the forwards, and TLS Secrets.
+        """
+        return chart_defaults(
+            {
+                "image": "img:1",
+                "forwardHostTemplate": FORWARD_TEMPLATE,
+                "ingressClassName": "traefik",
+                "ingressAnnotations": {"router.entrypoints": "websecure", "router.middlewares": "chart-wide"},
+                "ingressTLSSecret": "vscode-tls",
+                "forwardIngressTLSSecret": "forwards-tls",
+                "access": {"default": default, "options": self.OPTIONS if options is None else options},
+                **more,
+            }
+        )
+
+    def rendered(self, spec, defaults=None):
+        """
+        What a profile ryan with a host, a forward and *spec* renders into.
+        """
+        ctx = {"dnsClusterIP": "10.96.0.5", "caCert": "C", "allowlistHash": "h"}
+        full = {"vscodeHost": "ryan.example.com", "forwards": [{"name": "web", "port": 3000}], **spec}
+
+        return manifests.render(profile("ryan", full), defaults or self.defaults, ctx)
+
+    def annotations(self, objects):
+        """
+        The annotations of the VS Code Ingress and of forward web's, in
+        what a profile renders into; ``None`` for one it hasn't.
+        """
+        found = {obj["metadata"]["name"]: obj["metadata"]["annotations"] for obj in objects if obj["kind"] == "Ingress"}
+
+        return found.get("ryan-vscode"), found.get("ryan-forward.web")
+
+    def ingresses(self):
+        """
+        The names of the Ingresses in the API.
+        """
+        return sorted(
+            obj["metadata"]["name"] for path, obj in self.k8s.store.items() if path.startswith(f"{INGRESSES}/")
+        )
+
+    # -- which option -----------------------------------------------------------
+
+    def test_a_profile_has_its_own_or_the_default(self):
+        option, problem = manifests.access_option({"access": "ryan"}, self.defaults)
+        self.assertEqual((option.name, option.description, problem), ("ryan", "Ryan only", ""))
+
+        option, problem = manifests.access_option({}, self.defaults)
+        self.assertEqual((option.name, problem), ("developers", ""))
+
+        self.assertEqual(manifests.access_option({}, self.chart(default="")), (None, ""), "no default: none")
+        self.assertEqual(manifests.access_option({}, chart_defaults()), (None, ""), "no options: none")
+
+    def test_an_option_the_chart_doesnt_have_is_a_problem_never_the_default(self):
+        option, problem = manifests.access_option({"access": "priya"}, self.defaults)
+
+        self.assertIsNone(option)
+        self.assertEqual(problem, "its access option priya isn't one of the chart's (profileDefaults.access.options)")
+        self.assertIsNone(manifests.access_option({"access": "ryan"}, chart_defaults())[0], "nor without options")
+
+    def test_a_default_the_chart_doesnt_have_is_a_problem(self):
+        option, problem = manifests.access_option({}, self.chart(default="gone"))
+
+        self.assertIsNone(option)
+        self.assertIn("the chart's default access option gone (profileDefaults.access.default)", problem)
+
+    def test_an_option_that_sets_more_than_annotations_is_none(self):
+        options = {
+            "hosts": {"ingressAnnotations": {"a": "b"}, "host": "elsewhere.example.com"},
+            "numbers": {"ingressAnnotations": {"a": 1}},
+            "Bad_Name": {"ingressAnnotations": {"a": "b"}},
+        }
+
+        self.assertEqual(manifests.access_options(self.chart(options)), {})
+        for name in options:
+            self.assertTrue(manifests.access_option({"access": name}, self.chart(options))[1], name)
+
+    # -- what it changes ---------------------------------------------------------
+
+    def test_vscode_has_the_charts_annotations_with_the_options_over_them(self):
+        vscode, _ = self.annotations(self.rendered({"access": "ryan"}))
+
+        self.assertEqual(
+            vscode,
+            {"router.entrypoints": "websecure", "router.middlewares": "hardcode-developer-ryan@kubernetescrd"},
+            "the option's key replaces the chart's; the chart's others stay",
+        )
+
+    def test_the_forwards_have_the_options_for_forwards(self):
+        _, forward = self.annotations(self.rendered({"access": "ryan"}))
+
+        self.assertEqual(
+            forward,
+            {"router.entrypoints": "websecure", "router.middlewares": "hardcode-developers@kubernetescrd"},
+        )
+
+    def test_without_its_own_for_forwards_an_option_gives_them_its_ingress_annotations(self):
+        _, forward = self.annotations(self.rendered({"access": "developers"}))
+
+        self.assertEqual(
+            forward,
+            {"router.entrypoints": "websecure", "router.middlewares": "hardcode-developers@kubernetescrd"},
+        )
+
+    def test_the_forwards_base_is_the_charts_for_forwards_when_it_has_them(self):
+        defaults = self.chart(forwardIngressAnnotations={"router.entrypoints": "forwards", "cert": "wildcard-dev"})
+        _, forward = self.annotations(self.rendered({"access": "ryan"}, defaults))
+
+        self.assertEqual(
+            forward,
+            {
+                "router.entrypoints": "forwards",
+                "cert": "wildcard-dev",
+                "router.middlewares": "hardcode-developers@kubernetescrd",
+            },
+        )
+
+    def test_hosts_and_certificates_stay_the_charts(self):
+        objects = self.rendered({"access": "ryan"})
+        vscode = find(objects, "Ingress", "ryan-vscode")
+        forward = find(objects, "Ingress", "ryan-forward.web")
+
+        self.assertEqual(
+            (
+                vscode["spec"]["rules"][0]["host"],
+                vscode["spec"]["tls"][0]["secretName"],
+                vscode["spec"]["ingressClassName"],
+            ),
+            ("ryan.example.com", "vscode-tls", "traefik"),
+        )
+        self.assertEqual(
+            (forward["spec"]["rules"][0]["host"], forward["spec"]["tls"][0]["secretName"]),
+            ("web-ryan.dev.example.com", "forwards-tls"),
+        )
+
+    def test_without_options_the_charts_annotations_as_ever(self):
+        defaults = self.chart(options={}, default="")
+        vscode, forward = self.annotations(self.rendered({}, defaults))
+
+        expected = {"router.entrypoints": "websecure", "router.middlewares": "chart-wide"}
+        self.assertEqual((vscode, forward), (expected, expected))
+        self.assertEqual(manifests.effective_spec(profile("ryan"), defaults)["accessProblem"], "")
+
+    # -- failing closed ----------------------------------------------------------
+
+    def test_an_unknown_option_renders_no_ingress_at_all(self):
+        objects = self.rendered({"access": "priya"})
+
+        self.assertEqual(self.annotations(objects), (None, None), "no VS Code Ingress, no forward's, not the default's")
+        self.assertFalse([obj for obj in objects if obj["metadata"]["name"] == "ryan-forwards"], "nor their Service")
+
+        spec = manifests.effective_spec(profile("ryan", {"access": "priya"}), self.defaults)
+        self.assertEqual(spec["accessOption"], "")
+        self.assertIn("priya", spec["accessProblem"])
+
+    def test_an_option_removed_from_the_chart_takes_the_ingresses_away_and_says_why(self):
+        spec = {"vscodeHost": "ryan.example.com", "forwards": [{"name": "web", "port": 3000}], "access": "ryan"}
+        self.k8s.create(PROFILES, profile("ryan", spec))
+
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-forward.web", "ryan-vscode"])
+        self.assertNotEqual(status["phase"], "Error")
+
+        # The chart is deployed again without the option: the operator
+        # starts with the new profileDefaults.
+        without_ryan = {"developers": self.OPTIONS["developers"]}
+        self.operator = Operator(self.k8s, self.chart(without_ryan))
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+
+        self.assertEqual(self.ingresses(), [], "both Ingresses removed, none on the default")
+        self.assertIsNone(self.k8s.get(f"{SERVICES}/ryan-forwards"))
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn(
+            "Ingresses not applied: its access option ryan isn't one of the chart's (profileDefaults.access.options)",
+            status["message"],
+        )
+        self.assertNotIn("forward web not served", status["message"], "said once, for every Ingress")
+
+        # The rest of the profile runs.
+        self.assertIsNotNone(self.k8s.get(f"{STATEFULSETS}/ryan-vscode"))
+        self.assertIsNotNone(self.k8s.get(f"{CONFIGMAPS}/ryan-allowlist"))
+
+    def test_a_default_that_isnt_an_option_leaves_every_profile_without_ingresses(self):
+        self.operator = Operator(self.k8s, self.chart(default="gone"))
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "vscodeToken": "fixed-token"}))
+
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+
+        self.assertEqual(self.ingresses(), [])
+        self.assertIn("Ingresses not applied: the chart's default access option gone", status["message"])
+
+
+class DeclarativeOperatorTests(unittest.TestCase):
+    """
+    The operator in declarative mode (the chart's admin.declarative): the
+    cluster's shared list (the ConfigMap hardcode-shared) shapes no profile.
+    """
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.defaults = chart_defaults({"image": "img:1", "forwardHostTemplate": FORWARD_TEMPLATE})
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "vscodeToken": "fixed-token"}))
+
+    def rendered(self, declarative):
+        """
+        Everything profile ryan has in the API once reconciled (by kind and
+        name: kind, its data or spec), with or without *declarative*, in a
+        cluster of its own.
+        """
+        self.k8s = FakeK8s()
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "vscodeToken": "fixed-token"}))
+        listed = shared.Shared(allowlist="cluster.example.com\n", forwards=[{"name": "docs", "port": 8080}])
+        shared.write(self.k8s, "test", listed)
+
+        operator = Operator(self.k8s, self.defaults, declarative=declarative)
+        operator._proxy_ca = lambda profile, names: "CA"
+        status = operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+
+        owned = {}
+        for path, obj in self.k8s.store.items():
+            if obj["metadata"].get("labels", {}).get(manifests.LABEL_PROFILE) == "ryan":
+                owned[(obj["kind"], obj["metadata"]["name"])] = obj.get("data") or obj.get("spec")
+
+        return owned, status
+
+    def test_the_shared_list_has_no_effect_on_what_is_rendered(self):
+        declared, _ = self.rendered(declarative=True)
+        listed, _ = self.rendered(declarative=False)
+
+        self.assertNotIn("cluster.example.com", declared[("ConfigMap", "ryan-allowlist")]["allowlist.txt"])
+        self.assertNotIn(("Ingress", "ryan-forward.docs"), declared)
+        self.assertIn("cluster.example.com", listed[("ConfigMap", "ryan-allowlist")]["allowlist.txt"])
+        self.assertIn(("Ingress", "ryan-forward.docs"), listed)
+
+        # Without the ConfigMap at all, the same as in declarative mode.
+        self.k8s = FakeK8s()
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "vscodeToken": "fixed-token"}))
+        operator = Operator(self.k8s, self.defaults)
+        operator._proxy_ca = lambda profile, names: "CA"
+        operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        without = {
+            (obj["kind"], obj["metadata"]["name"]): obj.get("data") or obj.get("spec")
+            for obj in self.k8s.store.values()
+            if obj["metadata"].get("labels", {}).get(manifests.LABEL_PROFILE) == "ryan"
+        }
+        self.assertEqual(declared, without)
+
+    def test_a_shared_list_nobody_can_read_isnt_said_either(self):
+        self.k8s.store[shared.path("test")] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": shared.NAME, "namespace": "test", "resourceVersion": "1"},
+            "data": {shared.FORWARDS: "{"},
+        }
+
+        status = Operator(self.k8s, self.defaults, declarative=True).reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertNotIn(shared.NAME, status["message"])
+        self.assertEqual(
+            Operator(self.k8s, self.defaults, declarative=True).inherited("test")[manifests.SHARED],
+            {
+                "allowlist": "",
+                "forwards": [],
+            },
+        )
+
+
 class RestartsTests(unittest.TestCase):
     """
     What a change of a profile restarts (manifests.restarts): the components

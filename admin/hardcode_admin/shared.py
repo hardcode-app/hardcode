@@ -2,6 +2,11 @@
 The cluster's shared list: what every profile on the cluster has, those
 made later included, besides its own and the chart's.
 
+While the chart's ``admin.declarative`` is on, the chart's values are the
+only source of a profile's configuration: the admin writes nothing here,
+and the operator and the admin read the list as empty (``Shared()``),
+whatever the ConfigMap holds.
+
 It is one ConfigMap in the release's namespace, ``hardcode-shared``, which
 the admin makes the first time an admin writes to it (``helm upgrade``
 never resets it, as Helm doesn't own it), with the shared allowlist
@@ -133,12 +138,12 @@ def is_conflict(error: ApiError) -> bool:
     return error.status == 409
 
 
-def _allow_one(text: str, entry: str, flag: str) -> tuple[str, str]:
+def _allow_one(text: str, entry: str, flag: str, chart: str) -> tuple[str, str]:
     """
     The shared list's *text* with one entry allowed with *flag*, and what
     to say about it: added at the end, or given the access asked for in
-    place. One every profile has from HardCode already, with as much
-    access, is nothing to add.
+    place. One every profile has already, with as much access, from
+    HardCode or from the chart's shared list (*chart*), is nothing to add.
     """
     entry = allowlist.canonical(entry, flag)
     shown = entry + (f" ({flag})" if flag else "")
@@ -148,8 +153,10 @@ def _allow_one(text: str, entry: str, flag: str) -> tuple[str, str]:
     if problem:
         raise allowlist.AllowlistError(problem)
 
-    # HardCode's own blocks every profile has (no language's).
-    everyone = [item for item in allowlist.providers([], entry, ssh) if item.flag in (flag, "rw")]
+    # HardCode's own blocks every profile has (no language's), and the
+    # chart's shared list.
+    chart_list = allowlist.SharedList(chart, allowlist.CHART, allowlist.CHART_SECTION)
+    everyone = [item for item in allowlist.providers([], entry, ssh, [chart_list]) if item.flag in (flag, "rw")]
     if everyone:
         return text, f"{shown} is already allowed: every profile has it ({everyone[0].section})"
 
@@ -183,15 +190,21 @@ def _remove_one(text: str, entry: str, flag: str) -> tuple[str, str]:
     return after, f"removed {shown} from every profile"
 
 
-def edit_allowlist(text: str, op: str, entry: str, flag: str) -> tuple[str, str]:
+def edit_allowlist(text: str, op: str, entry: str, flag: str, chart: str = "") -> tuple[str, str]:
     """
     The shared list's allowlist *text* after one edit (``op`` ``add``,
     with *flag*, or ``remove``), and what to say about it; the text is
     unchanged when there is nothing to do. ``github:OWNER/REPO`` stands for
     its two entries, as in a profile's. ``AllowlistError`` for an entry
-    that isn't one, or one to remove that isn't there.
+    that isn't one, or one to remove that isn't there. *chart* is the
+    chart's shared list (``profileDefaults.sharedAllowlist``), whose
+    entries every profile has already.
     """
-    edit = _allow_one if op == "add" else _remove_one
+
+    def edit(current: str, one: str, access: str) -> tuple[str, str]:
+        if op == "add":
+            return _allow_one(current, one, access, chart)
+        return _remove_one(current, one, access)
 
     entries = allowlist.github_entries(entry)
     if entries is None:

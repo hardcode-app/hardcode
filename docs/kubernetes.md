@@ -140,6 +140,58 @@ kubectl -n hardcode get secret team-a-vscode-token -o jsonpath='{.data.token}' |
 
 then open `http://localhost:8000/?tkn=<token>`.
 
+### Who may reach a profile: access options
+
+HardCode never looks at who is connecting: your ingress controller does,
+as an Ingress's annotations ask it to (a Traefik middleware that lets in
+certain addresses, an OAuth sign-in). To give profiles different
+audiences, name sets of annotations in the chart, and let each profile pick
+one:
+
+```yaml
+profileDefaults:
+  access:
+    default: developers       # a profile that picks none gets this one
+    options:
+      developers:
+        description: All developers
+        ingressAnnotations:
+          traefik.ingress.kubernetes.io/router.middlewares: hardcode-developers@kubernetescrd
+      ryan:
+        description: Ryan only
+        ingressAnnotations:
+          traefik.ingress.kubernetes.io/router.middlewares: hardcode-developer-ryan@kubernetescrd
+        forwardIngressAnnotations:
+          traefik.ingress.kubernetes.io/router.middlewares: hardcode-developers@kubernetescrd
+```
+
+A profile names its option in `spec.access`. An admin picks it from a list
+on the profile's **Settings** tab, or as they make it; its member sees the
+option's description, never its annotations. An option lays its
+annotations over the chart's, key by key, and changes nothing else:
+
+- **VS Code's Ingress** gets `ingressAnnotations` with the option's
+  `ingressAnnotations` over them.
+- **The forwards' Ingresses** get the chart's annotations for forwards
+  (`forwardIngressAnnotations`, or without them `ingressAnnotations`) with
+  the option's `forwardIngressAnnotations` over them, or, when it has none,
+  its `ingressAnnotations`. So VS Code can be its owner's alone while its
+  forwards are open to the team, as `ryan`'s are above.
+
+The hosts and TLS Secrets stay the chart's: an option has only a
+description and annotations. The chart checks the options as it is
+deployed (each name a-z, 0-9 and `-`; `default` one of them), and refuses
+a profile of its own (`profiles[]`) that names one it doesn't have.
+
+**It fails closed.** A profile that names an option the chart doesn't
+have (one removed from the chart since, or a name written with `kubectl`)
+gets no Ingress at all, neither VS Code's nor its forwards', and is in
+`Error`, its status saying why (`Ingresses not applied: its access option
+ryan isn't one of the chart's …`). It never falls back to the default,
+which may let more people in; a port-forward still reaches it. So does a
+`default` that names an option the chart doesn't have. Without any
+options, every profile's Ingresses have the chart's annotations, as ever.
+
 ## Forwards
 
 A forward publishes a server in a sandbox at an address of its own: a dev
@@ -181,7 +233,9 @@ For each forward it serves, the operator gives the profile one Service,
 `<profile>-forwards`, with each forward's port, and an Ingress,
 `<profile>-forward.<forward>`, with the chart's Ingress class and
 `profileDefaults.forwardIngressAnnotations` (without them, the VS Code
-Ingress's `ingressAnnotations`). The VS Code pod's NetworkPolicy lets the
+Ingress's `ingressAnnotations`), with the profile's access option's over
+them ([access options](#who-may-reach-a-profile-access-options)). The VS
+Code pod's NetworkPolicy lets the
 ports in. Nothing restarts: the pod itself doesn't change. A forward that
 goes takes its Ingress with it, and the last one the Service.
 
@@ -191,7 +245,8 @@ goes takes its Ingress with it, and the last one the Service.
   with `docker run -p` is a port of the pod too.
 - **A forward has no token.** Whoever reaches its address reaches the
   server: it is as open as its Ingress's annotations make it. Put your
-  sign-in in them, as for VS Code, and narrow who may reach the pods
+  sign-in in them (or in the access options'), as for VS Code, and narrow
+  who may reach the pods
   (`profileDefaults.networkPolicy.ingressFrom`, below).
 - **Not 8000 or 2376**: those are the pod's own (VS Code, and the Docker
   daemon's TLS API). A forward's name is a-z, 0-9 and `-`, up to 63
@@ -249,7 +304,8 @@ port-forward` doesn't go through these policies, and keeps working.
 | delete a sandbox and its volumes | **Delete profile** on the **Settings** tab | `kubectl delete profile <name>` |
 | let someone sign in | **＋ Add person** on **People** | `POST /api/users` |
 | give a sandbox to a member | **Owner** on the **Settings** tab | `spec.owner` |
-| decide what a member asked for | **Approve** or **Deny** on **Requests** | `POST /api/requests/{id}/approve` |
+| choose who may reach a sandbox's Ingresses | **Access** on the **Settings** tab | `spec.access` ([access options](#who-may-reach-a-profile-access-options)) |
+| decide what a member asked for | **Approve** or **Deny** on **Requests** (**Done** or **Decline** where the deployment defines the profiles) | `POST /api/requests/{id}/approve` |
 
 Changes are live within seconds: the operator applies a profile's
 changes five seconds after its last one, so several changes in a row are
@@ -268,6 +324,42 @@ installs the CRD on the first install only: apply the new one with
 `kubectl apply -f` from the chart's `crds/` folder when it changes. At its
 next pass (a minute at most), the operator brings every profile's
 allowlist up to the new version's entries and logs what changed.
+
+## Profiles defined by the deployment
+
+Where HardCode is deployed from infrastructure code (a Helm release in
+Terraform, CDKTF or Argo CD), everything that shapes a profile can live in
+that code and change only with a deploy. Set `admin.declarative: true`:
+
+- **The chart's values are the only source.** The admin UI and its API
+  refuse every change to a profile (making, editing, suspending or
+  deleting one; its allowlist, extensions, packages, forwards, access
+  option and settings) and to **All allowlists** and **All forwards**.
+  Every page about the profiles says they are defined by the deployment,
+  and shows them as they are.
+- **Describe the profiles in `profiles:`.** Every key of an entry but
+  `name` goes into the profile's spec as it is given, so any field of the
+  [`Profile` resource](#the-profile-resource) can be set there. What every
+  profile has is `profileDefaults.sharedAllowlist` and
+  `profileDefaults.forwards`.
+- **The cluster's shared list is ignored.** The operator doesn't read the
+  ConfigMap `hardcode-shared`, so nothing outside the chart shapes a
+  profile; if one is left from before, **All allowlists** says it is
+  ignored.
+- **Members still ask.** A member's request for an entry is recorded and
+  emailed to the admins as before, whether their rights say *ask* or
+  *edit*: nothing reaches the profile from the admin UI. On **Requests** an
+  admin sees the exact line to add to that profile's `allowlist` in the
+  values, with a **Copy** button; they add it, deploy, and mark the request
+  **Done**, or **Decline** it.
+- **What changes no profile still works**: its status, VS Code's address
+  and a new token, blocked traffic, the `kubectl port-forward` commands,
+  and the accounts on **People**.
+
+Off (the default), both the admin UI and the chart write profiles, and
+nothing reconciles the two: a `helm upgrade` puts back every field the
+chart gives a profile (its `allowlist` too, taking away an entry approved
+in the admin UI since) and keeps the fields only the admin UI set.
 
 ## Keeping a team's sandboxes safe
 
@@ -292,6 +384,15 @@ On a cluster, also:
   which forwards share without them): a forward has no token, and
   publishes a server in the sandbox to whoever reaches it
   ([Forwards](#forwards)).
+- **Give each profile the audience it needs** with access options
+  (`profileDefaults.access`): a profile picks one of the chart's sets of
+  annotations by name. One that names an option the chart doesn't have
+  gets no Ingress at all, never the default's
+  ([access options](#who-may-reach-a-profile-access-options)).
+- **Define the profiles in code** (`admin.declarative: true`) when the
+  chart is deployed from infrastructure code: nothing but the chart's
+  values can then change a profile, or what every profile has
+  ([Profiles defined by the deployment](#profiles-defined-by-the-deployment)).
 - **Let only the ingress controller reach the VS Code pods**
   (`profileDefaults.networkPolicy.ingressFrom`): by default, every pod in
   the cluster can reach VS Code and the forwards' servers directly.
@@ -347,6 +448,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `admin.smtp.from` | empty | the address the emails come from; needed with `admin.smtp.host` |
 | `admin.smtp.username`, `.password`, `.existingSecret` | empty | the server's login, when it wants one: both, kept in a Secret the chart makes, or a Secret with keys `username` and `password` |
 | `admin.ui.enabled` | `true` | serve the web UI and API; the operator runs regardless |
+| `admin.declarative` | `false` | `true`: the chart's values are the only source of a profile's configuration. The admin refuses every change to a profile and to the shared lists, a member's allowlist edit becomes a request whose line an admin adds to `profiles[]`, and the operator ignores the ConfigMap `hardcode-shared` ([Profiles defined by the deployment](#profiles-defined-by-the-deployment)). `true` or `false` only (anything else fails at `helm` time) |
 | `admin.service.type`, `.port` | `ClusterIP`, `80` | |
 | `admin.ingress.enabled`, `.className`, `.annotations`, `.host`, `.tls` | off | an Ingress for the admin UI; put TLS on it |
 | `admin.cookieSecure` | `auto` | `auto`: the session cookie is `Secure` when the request came over HTTPS, to the admin itself or to a proxy that says so (`X-Forwarded-Proto`); `always`; `never` (plain-HTTP port-forward) |
@@ -357,6 +459,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.image`, `.squidImage`, `.docker.image`, `.coredns.image` | `hardcode-vscode:latest`, `hardcode-squid:latest` (a released chart: the release's images on GHCR), `docker:29.9.2-dind-rootless`, `coredns/coredns:1.15.0` (each by digest) | images every profile uses unless its spec says otherwise. The last two are pinned by digest and Dependabot moves them (Docker's together with `images/docker`'s base, CoreDNS with `compose.yaml`'s), and the operator has no copy of its own: a profile whose Docker sidecar or CoreDNS has no image is reported with an error. The Docker sidecar here is still Docker's own image, so its containers and builds don't trust the proxy's CA by themselves (see below); HardCode's sidecar image, which Compose runs, comes to Kubernetes next |
 | `profileDefaults.imagePullPolicy`, `.imagePullSecrets` | `IfNotPresent`, `[]` | |
 | `profileDefaults.languages` | `[]` (all of them) | the languages and tools of a profile that doesn't list its own (`spec.languages`); see [Languages on Kubernetes](#languages-on-kubernetes) |
+| `profileDefaults.sharedAllowlist` | empty | allowlist entries every profile has, those made later too, in the allowlist's own form (a `\|` block): after HardCode's entries and before the cluster's shared list and the profile's own. A profile switches one off with `off <entry>`. A line that isn't an entry is left out and said in every profile's status ([The cluster's shared list](#the-clusters-shared-list)) |
 | `profileDefaults.upstreamDNS` | `/etc/resolv.conf` | where allowlisted names resolve (the node's resolvers), or IPs |
 | `profileDefaults.home`, `.shared`, `.docker` | sizes 20Gi / 5Gi / 30Gi, default StorageClass; `docker.enabled: true`, `docker.privileged: true` | volumes and the Docker sidecar |
 | `profileDefaults.docker.pruneHours` | `24` | clean up unused Docker images and build cache after this many hours: every hour, each Docker sidecar removes the images no container uses (running or stopped) that were built or pulled longer ago than that, and the build cache unused that long (`docker image prune --all` and `docker builder prune --all`, `--filter until=<hours>h`). Never containers, volumes or networks. Nothing else removes them, and the daemon's volume would fill up. The one surprise: an image someone built and hasn't run for that long goes too, and is built again when next needed. A whole number from 1 to 8760; `0`, empty or `null`: never (anything else fails at `helm` time). A profile can set its own (`spec.docker.pruneHours`). Each run is logged in the sidecar's log (`[prune] …`), a failure too. A change restarts the VS Code pod of every profile that takes this one |
@@ -374,8 +477,9 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.forwardHostTemplate` | empty: no forwards are served | every forward's host, made from its name and the profile's: `{forward}` and `{name}` once each, e.g. `{forward}-{name}.dev.example.com` (anything else fails at `helm` time) ([Forwards](#forwards)) |
 | `profileDefaults.forwards` | `[]` | the forwards every profile has, first: `[{name: app, port: 3000}]`; a name once, a port from 1 to 65535 other than 8000 and 2376 (checked at `helm` time). The cluster's shared forwards and a profile's own come after them |
 | `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
+| `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (or its `ingressAnnotations`) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
 | `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
-| `profiles[]` | `[]` | profiles to create with the chart: `name`, and optionally `allowlist` (default: the bundled `files/allowlist.txt`; `--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's), `languages` (empty: `profileDefaults.languages`), `extensions`, `owner`, `image`, `vscodeHost`, `forwards`, `suspended`, `home`, `docker`, `resources`, `env`. The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, its own or the default |
+| `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists' |
 
 ### A cluster without requests or limits
 
@@ -445,6 +549,7 @@ spec:
 | `upstreamDNS`, `internalRanges`, `clientRanges` | `profileDefaults` | |
 | `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only. Ignored while the chart's `profileDefaults.vscodeHostTemplate` names every profile's host: the status's message says so |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
+| `access` | empty: `profileDefaults.access.default`, or none | the access option its Ingresses get, by name: one of the chart's `profileDefaults.access.options`. A name the chart doesn't have leaves the profile without any Ingress, and its status says so ([access options](#who-may-reach-a-profile-access-options)) |
 | `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`, `docker.pruneHours`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar. `docker.pruneHours`: the profile's own hours for cleaning up unused Docker images and build cache (1 to 8760), `0` for never; unset, the chart's. The admin's Settings tab changes it |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
@@ -463,7 +568,8 @@ admin shows `Deleting` while Kubernetes removes a deleted profile),
 `message` (what it is waiting for, such as
 `waiting for vscode (ImagePullBackOff)`, or
 `changes apply a few seconds after the last one`, and what couldn't be
-made, such as `forward django not served: …`), `observedGeneration`,
+made, such as `forward django not served: …` or `Ingresses not applied:
+its access option ryan isn't one of the chart's …`), `observedGeneration`,
 `dnsClusterIP`, `proxyURL`, `vscodeService`, `tokenSecret`,
 `tokenRotatedAt` (when the new token VS Code was last given was asked
 for) and `lastReconciled`. `kubectl get profiles` (short name `hcp`) shows the
@@ -483,7 +589,7 @@ there decides:
 
 - **the allowlist**: its block of provided entries (its registries). The
   operator gives the proxy the provided entries of the profile's languages
-  and tools, and the cluster's shared ones, with `spec.allowlist`, the
+  and tools, and the chart's and the cluster's shared ones, with `spec.allowlist`, the
   profile's own entries and the provided ones it switches off
   (`off <entry>`), whenever it applies the profile, so the proxy follows a change of `spec.languages` within
   seconds, however it was made. An upgrade of HardCode whose blocks
@@ -525,11 +631,13 @@ own and HardCode's and the chart's: a ConfigMap in the release's
 namespace, `hardcode-shared`, which the admin makes the first time one of
 its pages (**All allowlists**, **All forwards**) writes to it. Helm
 doesn't own it, so `helm upgrade` never resets it, and `helm uninstall`
-leaves it, as it leaves the accounts' Secret.
+leaves it, as it leaves the accounts' Secret. Where the deployment defines
+the profiles (`admin.declarative`), it is ignored: the operator reads none
+of it, and the admin writes none.
 
 | Key | Holds |
 |---|---|
-| `allowlist.txt` | entries in the allowlist's own form ([format](allowlist.md#entry-format)), one a line: every profile's proxy gets them under *Shared*, after the profile's own, as it gets HardCode's. A profile switches one off with `off <entry>` in `spec.allowlist`. Commented-out, `off` and `lan` lines aren't entries of it, and a line the proxy couldn't make sense of is left out of every profile's rules rather than stopping their proxies |
+| `allowlist.txt` | entries in the allowlist's own form ([format](allowlist.md#entry-format)), one a line: every profile's proxy gets them under *Shared*, after HardCode's and the chart's and before the profile's own. A profile switches one off with `off <entry>` in `spec.allowlist`. Commented-out, `off` and `lan` lines aren't entries of it, and a line the proxy couldn't make sense of is left out of every profile's rules rather than stopping their proxies |
 | `forwards.json` | a JSON list of `{name, port}`: every profile's forwards after the chart's ([Forwards](#forwards)). A profile switches one off with `{name, enabled: false}` in `spec.forwards` |
 
 Nothing of it is copied into the profiles. Only admins change it, on the
@@ -537,6 +645,17 @@ admin UI or with `kubectl edit configmap hardcode-shared`; every profile
 gets a change within seconds of the admin making it (a minute with
 `kubectl`), and the proxies restart with a change of `allowlist.txt` as
 they do with any change of a profile's allowlist.
+
+The chart has a list of entries of its own, `profileDefaults.sharedAllowlist`,
+in the same form, which changes only with the chart's values: every
+profile's proxy gets it under *Shared by the chart*, after HardCode's
+entries and before the ConfigMap's. A profile switches one of its entries
+off in the same way. The operator checks it with the proxy's own rules: a
+line that isn't an entry is left out of every proxy's rules and said in
+every profile's status (`the chart's profileDefaults.sharedAllowlist: …`),
+and its `off` and `lan` lines are ignored, as they belong in a profile's
+own allowlist. **All allowlists** shows the chart's entries above the
+ConfigMap's, and what is wrong with any of them.
 
 ### What the operator does
 
@@ -559,17 +678,19 @@ they do with any change of a profile's allowlist.
   refuses puts the profile in `Error` with the reason, but leaves the
   isolated pods, and the other Ingresses, in place. It **removes** an
   Ingress, the forwards' Service or NetworkPolicies the profile no longer
-  wants (host cleared, a forward gone, policies switched off).
+  wants (host cleared, a forward gone, policies switched off, an access
+  option the chart doesn't have).
 - It reads the cluster's shared list, the ConfigMap `hardcode-shared`, on
-  every pass, so a change of it reaches every profile, those made later
+  every pass (never in declarative mode), so a change of it reaches every
+  profile, those made later
   too ([The shared list](#the-clusters-shared-list)). The admin has every
   profile reconciled at once after a change it makes; one made with
   `kubectl` arrives at the next pass, within a minute. A forwards list it
   can't read serves no shared forward, and every profile's status says
   so.
 - The proxy's allowlist is **computed on every pass**: `spec.allowlist`
-  with the cluster's shared entries and the entries this version of
-  HardCode provides to the profile's languages, into the
+  with the entries this version of HardCode provides to the profile's
+  languages, then the chart's and the cluster's shared entries, into the
   `<profile>-allowlist` ConfigMap; when that differs from what the
   ConfigMap had, each changed entry is logged.
 - **Ready means the current policy is what's running.** A squid or CoreDNS
@@ -698,7 +819,7 @@ one release per namespace.
 |---|---|
 | `profiles/<name>/` (`.env`, `allowlist.txt`, override) | a `Profile` object: `spec.allowlist`, `spec.languages`, `spec.extensions`, `spec.image`, sizes, mounts |
 | `hardcode -p name up` | the operator, as soon as the Profile exists |
-| `hardcode --all allow …` | **All allowlists** in the admin UI, or `POST /api/shared/allowlist`: the cluster's shared list, which profiles made later get too |
+| `hardcode --all allow …` | **All allowlists** in the admin UI, or `POST /api/shared/allowlist`: the cluster's shared list, which profiles made later get too; or the chart's `profileDefaults.sharedAllowlist` |
 | `hardcode enable` / `disable` (a language) | `spec.languages`, switched on the admin's **Languages / Tools** tab (its allowlist entries and extensions; the image stays as it is) |
 | `hardcode allowlist` | the admin's **Allowlist** tab, or `GET /api/profiles/{name}` (its `allowlist`) |
 | `profiles/<name>/proxy/allowlist.txt` | the `<profile>-allowlist` ConfigMap |

@@ -106,6 +106,20 @@ class MessageTests(unittest.TestCase):
         self.assertIn("open Requests", body)
         self.assertNotIn("#request/", body)
 
+    def test_where_the_deployment_defines_the_profiles_it_says_where_the_line_goes(self):
+        message = mail.request_message(
+            REQUEST, "hardcode@example.com", "admin@example.com", "https://admin.example.com", declarative=True
+        )
+
+        body = message.get_content()
+        self.assertIn("the line to add to the profile's allowlist in the\ndeployment's values", body)
+        self.assertIn("https://admin.example.com/#request/abc123", body)
+        self.assertIn("Nothing is allowed until the deployment's values allow it", body)
+        self.assertNotIn("approve", body, "nothing is approved in the portal")
+
+        without_address = mail.request_message(REQUEST, "hardcode@example.com", "admin@example.com", "", True)
+        self.assertIn("open Requests to see the line to add", without_address.get_content())
+
     def test_a_header_cant_be_given_another_line(self):
         sneaky = {**REQUEST, "profile": "team-a\nBcc: everyone@example.com"}
 
@@ -214,6 +228,11 @@ class ApprovalsTests(unittest.TestCase):
 
         with self.assertRaises(NoSuchRequest):
             self.approvals.decide("nothing", approvals.DENIED, "admin@example.com")
+
+        done, _ = self.approvals.ask(change(entry="example.org"))
+        self.assertEqual(self.approvals.decide(done["id"], approvals.DONE, "admin@example.com")["state"], "done")
+        with self.assertRaises(ApprovalError):
+            self.approvals.decide(done["id"], approvals.DONE, "admin@example.com")
 
         self.approvals.reopen(request["id"])
         self.assertEqual(self.approvals.find(request["id"])["state"], "pending")

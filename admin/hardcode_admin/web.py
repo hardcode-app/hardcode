@@ -21,7 +21,19 @@ sandbox reach more waits for an admin), or edit. The image, the Docker
 sidecar, the memory limits, the Ingress host, the forwards, the volumes and
 the rest of the settings, the shared list and the accounts are an admin's:
 a forward publishes a server in the sandbox, with no token, to whoever
-reaches its host, and the shared list reaches every profile.
+reaches its host, and the shared list reaches every profile. So is a
+profile's access option: which of the chart's named sets of Ingress
+annotations its Ingresses get (``profileDefaults.access``), which a member
+sees by its name or description, never its annotations.
+
+In declarative mode (the chart's ``admin.declarative``) the chart's values
+are the only source of a profile's configuration. Every write of a
+Profile's spec, and of the shared lists, is refused (``SPEC_WRITES``,
+``check_spec_write``), whoever asks; what doesn't write one stays (the
+token, the status, blocked traffic, the accounts). A member's allowlist
+edit that would open something becomes a request, as if they asked, and
+an admin adds the request's line to the deployment's values
+(``chart_lines``), then marks it done.
 """
 
 from __future__ import annotations
@@ -40,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_for
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import urlsplit
 
 from flask import Flask, g, has_request_context, jsonify, request, send_file
@@ -49,7 +61,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from hardcode_cli import allowlist, blocked, lan, langs, limits, packages, prune
 
 from . import manifests, operator, shared, totp
-from .approvals import APPROVED, DENIED, PENDING, ApprovalError, Approvals, NoSuchRequest
+from .approvals import APPROVED, DENIED, DONE, PENDING, ApprovalError, Approvals, NoSuchRequest
 from .auth import (
     MEMBER,
     AuthError,
@@ -230,7 +242,36 @@ MEMBER_EDITABLE = ("suspended", "languages")
 MEMBER_COPIED = ("allowlist", "languages", "extensions", "packages")
 
 # What a member may not give a new profile, in the words of the refusal.
-ADMIN_ONLY_ON_CREATE = {"image": "the image", "vscodeHost": "the VS Code host", "owner": "the owner"}
+ADMIN_ONLY_ON_CREATE = {
+    "image": "the image",
+    "vscodeHost": "the VS Code host",
+    "owner": "the owner",
+    "access": "the access option",
+}
+
+# The endpoints (their views' names) that write a Profile's spec, or the
+# cluster's shared lists, whoever asks: refused in declarative mode, where
+# the chart's values are their only source. The allowlist's and the
+# network's edits write the spec too, and are refused where they would
+# (``patch_allowlist_text``): a member's that would open something becomes
+# a request there instead.
+SPEC_WRITES = (
+    "create_profile",
+    "patch_profile",
+    "delete_profile",
+    "edit_extensions",
+    "edit_packages",
+    "edit_forwards",
+    "edit_shared_allowlist",
+    "edit_shared_forwards",
+    "approve_request",
+)
+
+# Why a write is refused in declarative mode.
+DECLARATIVE_REFUSAL = (
+    "this cluster's profiles are defined by its deployment (the chart's admin.declarative): "
+    "change them in the chart's values"
+)
 
 # The pods a change of a profile's allowlist restarts: the proxy's and the
 # DNS server's, with the policy.
@@ -470,6 +511,7 @@ class AdminApi:
         portal_url: str,
         resolve: lan.Resolver = lan.resolve,
         on_shared_change: Optional[Callable[[], None]] = None,
+        declarative: bool = False,
     ):
         self.k8s = k8s
         self.users = users
@@ -478,6 +520,7 @@ class AdminApi:
         self.portal_url = portal_url.rstrip("/")
         self.chart_defaults = defaults
         self.on_shared_change = on_shared_change
+        self.declarative = declarative
         self.cookie_secure = cookie_secure
         self.template_allowlist = template_allowlist
         self.sessions = sessions
@@ -551,6 +594,7 @@ class AdminApi:
             ("GET", "/api/requests", self.list_requests),
             ("POST", "/api/requests/<request_id>/approve", self.approve_request),
             ("POST", "/api/requests/<request_id>/deny", self.deny_request),
+            ("POST", "/api/requests/<request_id>/done", self.done_request),
             # Accounts
             ("GET", "/api/users", self.list_users),
             ("POST", "/api/users", self.add_user),
@@ -568,25 +612,36 @@ class AdminApi:
     def defaults(self) -> dict:
         """
         What every profile inherits: the chart's profileDefaults, with the
-        cluster's shared list (``shared.with_shared``) as it is now. The
-        list is read once a request, so that a change of it, here or with
-        kubectl, shows at the next; a write of it here forgets the copy
-        (``forget_shared``).
+        cluster's shared list (``shared.with_shared``) as it is now: none
+        in declarative mode, as the operator has it. The list is read once a
+        request, so that a change of it, here or with kubectl, shows at the
+        next; a write of it here forgets the copy (``forget_shared``).
         """
         if not has_request_context():
-            return shared.with_shared(self.chart_defaults, shared.read(self.k8s, self.namespace))
+            return shared.with_shared(self.chart_defaults, self.shared_list())
 
         if "inherited" not in g:
-            g.inherited = shared.with_shared(self.chart_defaults, shared.read(self.k8s, self.namespace))
+            g.inherited = shared.with_shared(self.chart_defaults, self.shared_list())
 
         return g.inherited
 
-    def shared_allowlist(self) -> str:
+    def shared_list(self) -> shared.Shared:
         """
-        The cluster's shared allowlist entries, as this request reads them
+        The cluster's shared list as it is now; an empty one in declarative
+        mode, whatever the ConfigMap holds.
+        """
+        if self.declarative:
+            return shared.Shared()
+
+        return shared.read(self.k8s, self.namespace)
+
+    def shared_allowlists(self) -> list[allowlist.SharedList]:
+        """
+        The lists of entries every profile inherits besides HardCode's (the
+        chart's, then the cluster's), as this request reads them
         (``defaults``).
         """
-        return str((self.defaults.get(manifests.SHARED) or {}).get("allowlist") or "")
+        return manifests.shared_allowlists(self.defaults)
 
     @staticmethod
     def forget_shared() -> None:
@@ -760,7 +815,12 @@ class AdminApi:
             raise HttpError(403, f"your account may have {limit} profiles, and has them: delete one, or ask an admin")
 
     @staticmethod
-    def opened_by(before: str, after: str, languages: list[str], shared: str = "") -> set[str]:
+    def opened_by(
+        before: str,
+        after: str,
+        languages: list[str],
+        shared: Sequence[allowlist.SharedList] = (),
+    ) -> set[str]:
         """
         What an edit of a profile's own allowlist from *before* to *after*
         would let its sandbox do that it couldn't: the access of each entry
@@ -774,8 +834,8 @@ class AdminApi:
         profile's *languages* and under every language: a member may switch
         languages, so taking away an admin's ``off`` line for a provided
         entry opens that entry whether its language is on now or later. The
-        cluster's *shared* entries count as provided ones: switching one
-        back on opens it.
+        entries of the cluster's *shared* lists count as provided ones:
+        switching one back on opens it.
         """
 
         def allowed(text: str, languages_on: list[str]) -> set[tuple[str, str]]:
@@ -841,7 +901,7 @@ class AdminApi:
         A profile as the list of profiles shows it.
         """
         spec = manifests.effective_spec(profile, self.defaults)
-        entries = allowlist.effective(spec["allowlist"], spec["languages"], spec["sharedAllowlist"])
+        entries = allowlist.effective(spec["allowlist"], spec["languages"], self.shared_allowlists())
         enabled = [entry for entry in entries if entry.enabled]
         status = profile.get("status") or {}
 
@@ -878,7 +938,9 @@ class AdminApi:
         Where the chart's vscodeHostTemplate gives it a host another Ingress
         in the namespace serves, it has no Ingress (the operator's
         ``vscode_host_taken``): its ``host`` is empty, its URL the
-        port-forward's, and ``hostTaken`` says whose the host is.
+        port-forward's, and ``hostTaken`` says whose the host is. So it is
+        with an access option it can't have (``manifests.access_option``),
+        which ``accessProblem`` says.
         """
         names = manifests.Names(profile["metadata"]["name"])
         spec = manifests.effective_spec(profile, self.defaults)
@@ -892,7 +954,7 @@ class AdminApi:
         if host and self.host_template():
             taken = manifests.vscode_host_taken(profile, self.defaults, self.ingresses())
 
-        if taken:
+        if taken or spec["accessProblem"]:
             host = ""
 
         if host:
@@ -906,7 +968,46 @@ class AdminApi:
             "portForward": f"kubectl -n {self.namespace} port-forward svc/{names.vscode} 8000:8000",
             "host": host,
             "hostTaken": f"{spec['vscodeHost']} is already {taken}" if taken else "",
+            "accessProblem": spec["accessProblem"],
         }
+
+    def access_option_view(self, profile: dict) -> dict:
+        """
+        A profile's access option as its page shows it: its ``name`` (empty
+        for none), its ``description``, ``own``: the name the profile
+        gives itself (``spec.access``; empty for the chart's default), and
+        ``problem``: what keeps it from having one, which leaves it no
+        Ingress (``manifests.access_option``). Never the option's
+        annotations: a member sees this.
+        """
+        spec = profile.get("spec") or {}
+        option, problem = manifests.access_option(spec, self.chart_defaults)
+
+        return {
+            "name": option.name if option else "",
+            "description": option.description if option else "",
+            "own": str(spec.get("access") or ""),
+            "problem": problem,
+        }
+
+    def access_option_name(self, value: object) -> Optional[str]:
+        """
+        An access option's name from a request, as an admin picks it: one
+        of the chart's options, or ``None`` when it is empty (the chart's
+        default, or none). 400 for a name the chart doesn't have, which
+        would leave the profile without Ingresses.
+        """
+        name = str(value or "").strip()
+        if not name:
+            return None
+
+        if name not in manifests.access_options(self.chart_defaults):
+            raise HttpError(
+                400,
+                f"access: {name} isn't one of this cluster's access options (the chart's profileDefaults.access.options)",
+            )
+
+        return name
 
     def extension_status(self, profile: dict) -> Optional[dict]:
         """
@@ -1009,14 +1110,14 @@ class AdminApi:
         """
         op, entry, flag = self.check_op(data)
         ssh = flag == "ssh"
-        shared_entries = self.shared_allowlist()
+        inherited = self.shared_allowlists()
 
         try:
             if op == "add":
-                return allowlist.allow(text, entry, flag, languages, shared_entries)[0]
+                return allowlist.allow(text, entry, flag, languages, inherited)[0]
             if op == "remove":
-                return allowlist.delete(text, entry, ssh, languages, shared_entries)[0]
-            return allowlist.switch(text, entry, op == "enable", ssh, languages, shared_entries)[0]
+                return allowlist.delete(text, entry, ssh, languages, inherited)[0]
+            return allowlist.switch(text, entry, op == "enable", ssh, languages, inherited)[0]
 
         except allowlist.AllowlistError as error:
             raise HttpError(400, str(error)) from error
@@ -1565,6 +1666,10 @@ class AdminApi:
         opens; with ``edit`` it is made, and with ``ask`` it becomes a
         request (*change*: what an admin's approval does), unless it would
         change nothing. One that only takes something away is made.
+
+        In declarative mode nothing is made: an edit that would open
+        something becomes a request with either right, and any other is
+        refused (``patch_allowlist_text``).
         """
         rights = rights_of(user)
         if rights["allowlist"] == "none":
@@ -1574,20 +1679,20 @@ class AdminApi:
 
         current = (profile.get("spec") or {}).get("allowlist") or ""
         updated = edit(current, profile)
-        opened = self.opened_by(current, updated, self.languages_of(profile), self.shared_allowlist())
+        opened = self.opened_by(current, updated, self.languages_of(profile), self.shared_allowlists())
         self.check_opening(rights, opened)
 
         if updated == current:
             return {"changed": False}, 200
 
-        if opened and rights["allowlist"] == "ask":
+        if opened and (rights["allowlist"] == "ask" or self.declarative):
             return self.ask(user, {**change, "profile": name, "access": self.access_of(opened)}, reason)
 
         def checked(latest_text: str, latest: dict) -> str:
             # The edit is made on the text as it is by then, which another
             # edit may have moved on: checked again on that.
             made = edit(latest_text, latest)
-            opens = self.opened_by(latest_text, made, self.languages_of(latest), self.shared_allowlist())
+            opens = self.opened_by(latest_text, made, self.languages_of(latest), self.shared_allowlists())
             self.check_opening(rights, opens)
 
             if opens and rights["allowlist"] == "ask":
@@ -1610,7 +1715,7 @@ class AdminApi:
 
         if new:
             admins = [admin["email"] for admin in self.users.admins()]
-            self.mailer.request_made(request, admins, self.portal_url)
+            self.mailer.request_made(request, admins, self.portal_url, self.declarative)
 
         return {"changed": False, "requested": True, "request": request}, 202
 
@@ -1628,7 +1733,9 @@ class AdminApi:
 
         Read, edit, and write conditionally on the version read. If another
         edit landed in between, read again and apply ours on top of it, so
-        neither is lost.
+        neither is lost. In declarative mode an edit that would change the
+        allowlist is refused (``check_spec_write``): every edit of a
+        profile's allowlist is made here.
         """
         for attempt in range(PATCH_RETRIES):
             profile = self.get_profile(name)
@@ -1640,6 +1747,8 @@ class AdminApi:
             updated = edit(current, profile)
             if updated == current:
                 return False
+
+            self.check_spec_write()
 
             try:
                 self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, {"spec": {"allowlist": updated}}))
@@ -1718,6 +1827,22 @@ class AdminApi:
 
         if not request.is_json:
             raise HttpError(415, "JSON body required")
+
+        # In declarative mode, a write of a profile's spec or of the shared
+        # lists is refused whoever asks, once they are signed in.
+        if self.declarative and request.endpoint in SPEC_WRITES:
+            self.require("full")
+            self.check_spec_write()
+
+    def check_spec_write(self) -> None:
+        """
+        Refuse (403) a write of a Profile's spec, or of the cluster's shared
+        lists, in declarative mode: the chart's values are their only
+        source, and a write here would last until the next deploy put the
+        chart's back, or, for a field the chart doesn't give, for ever.
+        """
+        if self.declarative:
+            raise HttpError(403, DECLARATIVE_REFUSAL)
 
     @staticmethod
     def headers(response):
@@ -1871,9 +1996,12 @@ class AdminApi:
         Who is signed in, and as what; ``null`` when nobody is. A member's
         rights come with it, and for everyone whether new requests are
         emailed to the admins, the chart's vscodeHostTemplate (empty
-        without one), which names every profile's VS Code host, and its
+        without one), which names every profile's VS Code host, its
         forwardHostTemplate, which names every forward's (empty: the
-        cluster serves none).
+        cluster serves none), and whether the profiles are defined by the
+        deployment (``declarative``). An admin's has the chart's access
+        options (``accessOptions``: each one's name and description, never
+        its annotations) and the default one's name (``accessDefault``).
         """
         try:
             user = self.require("full")
@@ -1881,6 +2009,10 @@ class AdminApi:
             return self.respond(None)
 
         admin = is_admin(user)
+        options = [
+            {"name": option.name, "description": option.description}
+            for option in manifests.access_options(self.chart_defaults).values()
+        ]
 
         return self.respond(
             {
@@ -1891,6 +2023,9 @@ class AdminApi:
                 "mail": self.mailer.enabled,
                 "vscodeHostTemplate": self.host_template(),
                 "forwardHostTemplate": self.forward_template(),
+                "declarative": self.declarative,
+                "accessOptions": options if admin else None,
+                "accessDefault": manifests.access_default(self.chart_defaults) if admin else None,
             }
         )
 
@@ -1929,10 +2064,11 @@ class AdminApi:
         provided ones it switches off; the provided entries follow its
         languages by themselves.
 
-        An admin may give it an ``owner``, an account's email. A member's is
-        their own, and only as many as their rights allow; they copy only
-        their own profiles, and only what they may set themselves
-        (``MEMBER_COPIED``), and can't give it an image, a host or an owner.
+        An admin may give it an ``owner``, an account's email, and an
+        ``access`` option (``access_option_name``). A member's is their own,
+        and only as many as their rights allow; they copy only their own
+        profiles, and only what they may set themselves (``MEMBER_COPIED``),
+        and can't give it an image, a host, an owner or an access option.
 
         With the chart's host templates, a name they make no host name of is
         refused: its VS Code host, or a forward's it would have (the chart's,
@@ -1978,6 +2114,7 @@ class AdminApi:
         languages = self.language_keys(chosen) if chosen is not None else None
 
         owner = self.owner_email(data.get("owner")) if admin else user["email"]
+        access = self.access_option_name(data.get("access")) if admin else None
         source = self.own_profile(user, str(data["from"])) if data.get("from") else None
 
         # Counted and created under one lock: two of a member's at once
@@ -2014,6 +2151,8 @@ class AdminApi:
                 spec["vscodeHost"] = self.own_host(data["vscodeHost"])
             if owner:
                 spec["owner"] = owner
+            if access:
+                spec["access"] = access
 
             if languages is not None:
                 spec["languages"] = languages
@@ -2050,13 +2189,14 @@ class AdminApi:
         (``profileDefaults.builtInResources``): only without, a container
         may have none. Its ``forwards`` are ``forwards_view``'s. ``prune``
         is the Docker sidecar's clean-up of unused images and build cache,
-        with the chart's default (``prune_view``).
+        with the chart's default (``prune_view``). ``accessOption`` is
+        ``access_option_view``'s.
         """
         user = self.require("full")
         profile = self.own_profile(user, name)
         spec = manifests.effective_spec(profile, self.defaults)
         enabled = spec["languages"]
-        entries = allowlist.as_dicts(allowlist.effective(spec["allowlist"], enabled, spec["sharedAllowlist"]))
+        entries = allowlist.as_dicts(allowlist.effective(spec["allowlist"], enabled, self.shared_allowlists()))
 
         waiting = [
             request
@@ -2065,7 +2205,7 @@ class AdminApi:
             and request["state"] == PENDING
             and (is_admin(user) or request["by"] == user["email"])
         ]
-        requests = self.request_views(waiting, [profile])
+        requests = self.request_views(waiting, [profile], with_lines=is_admin(user))
 
         return self.respond(
             {
@@ -2079,6 +2219,7 @@ class AdminApi:
                 "allowlist": entries,
                 "lan": self.lan_view(profile),
                 "access": self.vscode_access(profile),
+                "accessOption": self.access_option_view(profile),
                 "forwards": self.forwards_view(profile),
                 "requests": requests,
                 "builtInResources": manifests.built_in_resources(self.defaults),
@@ -2099,16 +2240,17 @@ class AdminApi:
         again; any other patch that loses such a race is refused.
 
         An admin may also give the profile an ``owner`` (an account's email;
-        empty: nobody's), and change the VS Code container's and the Docker
-        sidecar's memory limits (``memoryLimit``: ``memory_limit_patch``).
-        A member may change only ``MEMBER_EDITABLE``.
+        empty: nobody's) and an ``access`` option (``access_option_name``;
+        empty: the chart's default), and change the VS Code container's and
+        the Docker sidecar's memory limits (``memoryLimit``:
+        ``memory_limit_patch``). A member may change only ``MEMBER_EDITABLE``.
         """
         user = self.require("full")
         self.own_profile(user, name)
         data = self.body()
 
         if not is_admin(user):
-            fields = (*EDITABLE_FIELDS, "owner", "memoryLimit")
+            fields = (*EDITABLE_FIELDS, "owner", "memoryLimit", "access")
             refused = [field for field in fields if field in data and field not in MEMBER_EDITABLE]
             if refused:
                 raise HttpError(403, f"only an admin can change {', '.join(refused)}")
@@ -2116,6 +2258,8 @@ class AdminApi:
         spec = self.editable_spec(data)
         if "owner" in data:
             spec["owner"] = self.owner_email(data["owner"])
+        if "access" in data:
+            spec["access"] = self.access_option_name(data["access"])
 
         chosen = data.get("languages")
         languages = self.language_keys(chosen) if chosen is not None else None
@@ -2577,8 +2721,10 @@ class AdminApi:
         for attempt in range(PATCH_RETRIES):
             listed = shared.read(self.k8s, self.namespace)
 
+            chart = manifests.shared_allowlists(self.chart_defaults)[0].text
+
             try:
-                updated, message = shared.edit_allowlist(listed.allowlist, op, entry, flag)
+                updated, message = shared.edit_allowlist(listed.allowlist, op, entry, flag, chart)
             except allowlist.AllowlistError as error:
                 raise HttpError(400, str(error)) from error
 
@@ -2603,22 +2749,32 @@ class AdminApi:
         The cluster's shared list, as the All allowlists and All forwards
         pages show it: its ``allowlist`` entries (as a profile's allowlist
         lists them), its ``forwards`` (``{name, port}``, in their order), the
-        chart's (``chartForwards``), which come before them, and
-        ``problem``: what keeps a part of the ConfigMap from being read
-        (``""`` when nothing does). Admins only, as only they change it.
+        chart's (``chartAllowlist``, ``chartForwards``), which come before
+        them, what of the chart's entries no profile is given
+        (``chartProblems``), and ``problem``: what keeps a part of the
+        ConfigMap from being read (``""`` when nothing does). Admins only,
+        as only they change it.
+
+        In declarative mode (``declarative``) the ConfigMap is ignored:
+        ``ignored`` says whether there is one, which no profile gets.
         """
         self.require_admin()
         listed = shared.read(self.k8s, self.namespace)
+        chart = manifests.shared_allowlists(self.chart_defaults)[0]
 
         def entries(value: object) -> list[dict]:
             return [{"name": item["name"], "port": item["port"]} for item in manifests.forward_entries(value)]
 
         return self.respond(
             {
-                "allowlist": allowlist.as_dicts(allowlist.shared_entries(listed.allowlist)),
+                "allowlist": allowlist.as_dicts(allowlist.shared_entries(allowlist.SharedList(listed.allowlist))),
                 "forwards": entries(listed.forwards),
+                "chartAllowlist": allowlist.as_dicts(allowlist.shared_entries(chart)),
                 "chartForwards": entries(self.chart_defaults.get("forwards")),
-                "problem": listed.problem,
+                "chartProblems": manifests.chart_allowlist_problems(self.chart_defaults),
+                "problem": "" if self.declarative else listed.problem,
+                "declarative": self.declarative,
+                "ignored": self.declarative and listed.version is not None,
             }
         )
 
@@ -2765,24 +2921,74 @@ class AdminApi:
 
     # -- members' requests -----------------------------------------------------
 
-    def request_views(self, requests: list[dict], profiles: list[dict]) -> list[dict]:
+    def request_views(self, requests: list[dict], profiles: list[dict], with_lines: bool = False) -> list[dict]:
         """
         *requests* as the pages show them, for *profiles* (those there are):
         ``profileGone`` marks one whose profile has been deleted since (by
         kubectl: the admin's own deletions forget them), and ``notTheirs``
         one whose profile now belongs to someone else. Either can only be
-        denied.
+        denied. In declarative mode, *with_lines* (an admin's view) gives
+        each one waiting its ``chartLines`` (``chart_lines``).
         """
-        owners = {profile["metadata"]["name"]: self.owner_of(profile) for profile in profiles}
+        by_name = {profile["metadata"]["name"]: profile for profile in profiles}
+        owners = {name: self.owner_of(profile) for name, profile in by_name.items()}
+        views = []
 
-        return [
-            {
-                **request,
-                "profileGone": request["profile"] not in owners,
-                "notTheirs": request["profile"] in owners and owners[request["profile"]] != request["by"],
+        for asked in requests:
+            view = {
+                **asked,
+                "profileGone": asked["profile"] not in owners,
+                "notTheirs": asked["profile"] in owners and owners[asked["profile"]] != asked["by"],
             }
-            for request in requests
-        ]
+
+            if with_lines and self.declarative and asked["state"] == PENDING:
+                view["chartLines"] = self.chart_lines(asked, by_name.get(asked["profile"]))
+
+            views.append(view)
+
+        return views
+
+    def requested_edit(self, asked: dict) -> Callable[[str, dict], str]:
+        """
+        The edit a member's request (*asked*) asks for, as
+        ``patch_allowlist_text`` takes it: its entry's, or its name's on the
+        network.
+        """
+        if asked["kind"] == "lan":
+            return self.lan_edit(asked["op"], asked["entry"], asked["address"], [])
+
+        data = {"op": asked["op"], "entry": asked["entry"], "flag": asked["flag"]}
+
+        def edit(current: str, profile: dict) -> str:
+            return self.apply_op(current, data, self.languages_of(profile))
+
+        return edit
+
+    def chart_lines(self, asked: dict, profile: Optional[dict]) -> dict:
+        """
+        What an admin changes in the deployment's values for a member's
+        request (*asked*), in declarative mode, where nothing is approved
+        here: the lines to add to its profile's allowlist (``add``) and
+        those to take out (``remove``, as when it switches an entry back
+        on), as the edit an approval would make writes them
+        (``allowlist.line_changes``) on the profile's allowlist as it is
+        now. ``problem`` says why that edit can't be made, when it can't.
+        Both lists empty: the allowlist has it already, and the request is
+        done; or its profile has gone (*profile* ``None``).
+        """
+        lines: dict = {"add": [], "remove": [], "problem": ""}
+        if profile is None:
+            return lines
+
+        current = (profile.get("spec") or {}).get("allowlist") or ""
+        try:
+            updated = self.requested_edit(asked)(current, profile)
+        except HttpError as error:
+            return {**lines, "problem": str(error)}
+
+        added, removed = allowlist.line_changes(current, updated)
+
+        return {**lines, "add": added, "remove": removed}
 
     def list_requests(self):
         """
@@ -2795,6 +3001,7 @@ class AdminApi:
         visible = self.request_views(
             [request for request in self.approvals.list() if is_admin(user) or request["by"] == user["email"]],
             self.k8s.list(profiles_path(self.namespace)),
+            with_lines=is_admin(user),
         )
         waiting = [request for request in visible if request["state"] == PENDING]
         decided = [request for request in visible if request["state"] != PENDING]
@@ -2806,8 +3013,8 @@ class AdminApi:
 
     def decide(self, request_id: str, state: str, admin: dict) -> dict:
         """
-        Mark a request approved or denied by *admin*: 404 when there is no
-        such request, 409 when someone decided it already.
+        Mark a request approved, denied or done by *admin*: 404 when there
+        is no such request, 409 when someone decided it already.
         """
         try:
             return self.approvals.decide(request_id, state, admin["email"])
@@ -2849,17 +3056,7 @@ class AdminApi:
                 raise HttpError(409, f"{name} no longer belongs to {asked['by']}: deny the request")
 
         try:
-            if request["kind"] == "lan":
-                messages: list[str] = []
-                changed = self.patch_allowlist_text(
-                    name,
-                    self.lan_edit(request["op"], request["entry"], request["address"], messages),
-                    still_theirs,
-                )
-            else:
-                data = {"op": request["op"], "entry": request["entry"], "flag": request["flag"]}
-                changed = self.patch_allowlist(name, data, still_theirs)
-
+            changed = self.patch_allowlist_text(name, self.requested_edit(request), still_theirs)
         except (HttpError, ApiError):
             self.approvals.reopen(request_id)
             raise
@@ -2874,6 +3071,19 @@ class AdminApi:
         """
         admin = self.require_admin()
         return self.respond({"request": self.decide(request_id, DENIED, admin)})
+
+    def done_request(self, request_id: str):
+        """
+        Mark a member's request done, in declarative mode: an admin has
+        added its line to the deployment's values (``chart_lines``), which
+        the next deploy gives the profile. Nothing changes here. Refused
+        (400) otherwise, where approving it makes the change.
+        """
+        admin = self.require_admin()
+        if not self.declarative:
+            raise HttpError(400, "an admin approves a request here, which makes the change: approve it instead")
+
+        return self.respond({"request": self.decide(request_id, DONE, admin)})
 
     # -- accounts --------------------------------------------------------------
 
@@ -2985,6 +3195,7 @@ def create_app(
     mailer: Optional[Mailer] = None,
     portal_url: str = "",
     on_shared_change: Optional[Callable[[], None]] = None,
+    declarative: bool = False,
 ) -> Flask:
     """
     The admin's Flask app.
@@ -3001,7 +3212,8 @@ def create_app(
     *on_shared_change* is called after a write of the cluster's shared list,
     which reaches every profile: the operator, in the same process,
     reconciles all of them (``Operator.resync_all``); without it, its next
-    resync does.
+    resync does. *declarative* is the chart's ``admin.declarative``: the
+    chart's values are the only source of a profile's configuration.
     """
     api = AdminApi(
         k8s,
@@ -3017,5 +3229,6 @@ def create_app(
         portal_url=portal_url,
         resolve=resolve,
         on_shared_change=on_shared_change,
+        declarative=declarative,
     )
     return api.app

@@ -17,11 +17,13 @@ network; ``hardcode_cli.lan`` has the rules for the address). ``effective``
 lists the entries, as the CLI, the app and the admin show them, and ``pins``
 the names on your network.
 
-On Kubernetes, a cluster has a list of its own too, which its admins keep
-and every profile there has: its shared entries (``shared_entries``),
-given to every profile beside the provided ones, and switched off in a
-profile in the same way. A profile on your computer has none: every
-function here takes them as ``shared``, empty unless given.
+On Kubernetes, a cluster has lists of its own too, which every profile
+there has: the chart's (``profileDefaults.sharedAllowlist``) and its
+admins' (All allowlists), each a ``SharedList``. Their entries
+(``shared_entries``) come after HardCode's, the chart's first, and a
+profile switches one off as it does one of HardCode's. A profile on your
+computer has none: every function here takes them as ``shared``, none
+unless given.
 
 An entry's rules are the same as in ``images/squid/allowlist-render.sh``,
 which turns the rendered file into Squid and CoreDNS rules;
@@ -34,7 +36,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, replace
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 
 from . import lan, langs
 
@@ -68,7 +70,11 @@ HEADER_WIDTH = len(CUSTOM_HEADER)
 # Where an entry comes from, in a full list: one of the blocks' keys, or this.
 CUSTOM = "custom"
 
-# Where a cluster's shared entry comes from, in a full list, and its section.
+# Where a cluster's shared entry comes from, in a full list, and its
+# section: the chart's list (profileDefaults.sharedAllowlist), or the one
+# its admins keep (All allowlists).
+CHART = "chart"
+CHART_SECTION = "Shared by the chart"
 SHARED = "shared"
 SHARED_SECTION = "Shared"
 
@@ -86,6 +92,21 @@ class AllowlistError(ValueError):
 
 
 @dataclass(frozen=True)
+class SharedList:
+    """
+    A list of entries a cluster gives every profile on it, besides
+    HardCode's: its *text*, in the allowlist's own form, where its entries
+    come from (``source``: ``chart`` for the chart's
+    profileDefaults.sharedAllowlist, ``shared`` for the admins' All
+    allowlists) and the ``section`` they are listed under.
+    """
+
+    text: str
+    source: str = SHARED
+    section: str = SHARED_SECTION
+
+
+@dataclass(frozen=True)
 class Entry:
     """
     One allowlist entry: a line of ``allowlist.txt``, or one HardCode provides.
@@ -98,11 +119,12 @@ class Entry:
     the name and ``address`` the address, and it allows nothing by itself.
 
     In a full list (``effective``), ``source`` says where the entry comes
-    from (a block's key, ``custom``, or ``shared`` for one of the cluster's
-    shared entries), ``provided`` whether it comes with the profile rather
-    than being its own (HardCode's, or the cluster's: either is switched
-    off, not deleted), ``section`` names its block, and ``language`` is the
-    language or tool it comes with (``""`` for the others).
+    from (a block's key, ``custom``, or for one of a cluster's shared
+    entries ``chart`` or ``shared``), ``provided`` whether it comes with
+    the profile rather than being its own (HardCode's, or the cluster's:
+    either is switched off, not deleted), ``section`` names its block, and
+    ``language`` is the language or tool it comes with (``""`` for the
+    others).
     """
 
     entry: str
@@ -538,35 +560,62 @@ def _key(item: Entry) -> tuple[str, bool]:
     return canonical(item.entry, item.flag), item.flag == "ssh"
 
 
-def shared_entries(shared: str) -> list[Entry]:
+def shared_entries(shared: SharedList) -> list[Entry]:
     """
-    The entries of a cluster's shared list (*shared*, in the allowlist's
-    own form), as every profile on the cluster gets them: each switched
-    on, ``source`` shared, under ``SHARED_SECTION``, like a provided one.
+    The entries of one of a cluster's shared lists (*shared*), as every
+    profile on the cluster gets them: each switched on, with the list's
+    ``source`` and under its ``section``, like a provided one.
 
     Its commented-out lines and its ``off`` and ``lan`` lines aren't
     entries of it. A line the proxy couldn't make sense of is listed,
     invalid, and never given to the proxy (``render``): one line of the
-    cluster's mustn't stop every profile's proxy.
+    cluster's mustn't stop every profile's proxy. ``shared_problems``
+    says what of it is left out.
     """
     entries = []
 
-    for item in parse(shared):
+    for item in parse(shared.text):
         if not item.enabled or item.off_line or item.lan_line:
             continue
 
-        entries.append(replace(item, line=-1, section=SHARED_SECTION, language="", source=SHARED, provided=True))
+        entries.append(
+            replace(item, line=-1, section=shared.section, language="", source=shared.source, provided=True),
+        )
 
     return entries
 
 
-def provided(enabled: Iterable[str], shared: str = "") -> list[Entry]:
+def shared_problems(text: str) -> list[str]:
+    """
+    What of a shared list's *text* no profile is given, a sentence each: a
+    line that isn't an entry (``shared_entries`` leaves it out), and an
+    ``off`` or ``lan`` line, which only a profile's own allowlist has. Its
+    comments, and its entries commented out, are none.
+    """
+    lines = _lines(text)
+    problems = []
+
+    for item in parse(text):
+        written = lines[item.line].strip()
+
+        if item.off_line:
+            problems.append(f"{written}: an off line belongs in a profile's own allowlist, and is ignored here")
+        elif item.lan_line:
+            problems.append(f"{written}: a lan line belongs in a profile's own allowlist, and is ignored here")
+        elif item.enabled and item.invalid:
+            problems.append(f"{written}: not an allowlist entry, so no profile is given it")
+
+    return problems
+
+
+def provided(enabled: Iterable[str], shared: Sequence[SharedList] = ()) -> list[Entry]:
     """
     Every entry that comes with a profile with the *enabled* languages and
-    tools, each switched on: on a cluster, its shared entries (*shared*:
-    ``shared_entries``), then HardCode's, block by block.
+    tools, each switched on: HardCode's, block by block, and then on a
+    cluster the entries of its *shared* lists (``shared_entries``), in
+    their order.
     """
-    entries = shared_entries(shared)
+    entries = []
 
     for block in langs.blocks(enabled):
         language = "" if block.every_profile else block.key
@@ -583,24 +632,32 @@ def provided(enabled: Iterable[str], shared: str = "") -> list[Entry]:
             )
             entries.append(entry)
 
+    for listed in shared:
+        entries += shared_entries(listed)
+
     return entries
 
 
-def providers(enabled: Iterable[str], entry: str, ssh: bool = False, shared: str = "") -> list[Entry]:
+def providers(
+    enabled: Iterable[str],
+    entry: str,
+    ssh: bool = False,
+    shared: Sequence[SharedList] = (),
+) -> list[Entry]:
     """
     The provided entries that are *entry* (its HTTPS form, or with *ssh* its
     SSH form), among those a profile with the *enabled* languages has, and
-    on a cluster the *shared* ones.
+    on a cluster those of its *shared* lists.
     """
     return [item for item in provided(enabled, shared) if _matches(item, entry, ssh) and not item.invalid]
 
 
-def effective(text: str, enabled: Iterable[str], shared: str = "") -> list[Entry]:
+def effective(text: str, enabled: Iterable[str], shared: Sequence[SharedList] = ()) -> list[Entry]:
     """
     Everything a profile's allowlist has: the profile's own, as *text* has
-    them (``source`` custom), then the provided entries (on a cluster, its
-    *shared* ones first) block by block, each switched on unless an ``off``
-    line in *text* switches it off.
+    them (``source`` custom), then the provided entries (``provided``:
+    HardCode's block by block, then on a cluster its *shared* lists'), each
+    switched on unless an ``off`` line in *text* switches it off.
 
     The profile's own come first, so that the app, the admin and ``hardcode
     allowlist`` show one just added at the top rather than below every block.
@@ -648,12 +705,13 @@ def heading(title: str) -> str:
     return start + "-" * max(3, HEADER_WIDTH - len(start))
 
 
-def render(text: str, enabled: Iterable[str], shared: str = "") -> str:
+def render(text: str, enabled: Iterable[str], shared: Sequence[SharedList] = ()) -> str:
     """
     The file the proxy is given: the provided entries block by block (on a
-    cluster, its *shared* ones first, under Shared), those switched off
-    commented out, then the profile's own lines from *text*, under Custom,
-    and its ``lan`` lines under On your network.
+    cluster, its *shared* lists' after HardCode's, each under its own
+    section), those switched off commented out, then the profile's own
+    lines from *text*, under Custom, and its ``lan`` lines under On your
+    network.
 
     An entry with the same access already written above isn't written
     again. A line of the profile's the proxy can't make sense of is passed
@@ -739,6 +797,33 @@ def changes(before: str, after: str) -> list[str]:
     return added + removed
 
 
+def line_changes(before: str, after: str) -> tuple[list[str], list[str]]:
+    """
+    What an edit of a profile's own allowlist did to its lines, as written:
+    the lines *after* has that *before* hasn't, and those it took away.
+    Only lines that say something count (an entry, switched off or not, an
+    ``off`` line or a ``lan`` line): not a section's header or note, which
+    an edit adds with the first line of a section.
+
+    Every edit here touches single lines, so a line is its own measure: one
+    written twice counts twice.
+    """
+
+    def said(text: str) -> list[str]:
+        return [line for line in _lines(text) if parse_line(line) is not None]
+
+    remaining = said(before)
+    added = []
+
+    for line in said(after):
+        if line in remaining:
+            remaining.remove(line)
+        else:
+            added.append(line)
+
+    return added, remaining
+
+
 # -- edits that know about provided entries ------------------------------------
 
 
@@ -822,7 +907,13 @@ def _for_each_github_entry(text: str, entry: str, flag: str, edit) -> Optional[t
     return text, "; ".join(messages)
 
 
-def allow(text: str, entry: str, flag: str, enabled: Iterable[str], shared: str = "") -> tuple[str, str]:
+def allow(
+    text: str,
+    entry: str,
+    flag: str,
+    enabled: Iterable[str],
+    shared: Sequence[SharedList] = (),
+) -> tuple[str, str]:
     """
     Allow *entry* with *flag* in a profile with the *enabled* languages:
     the new text, and what to say about it.
@@ -833,8 +924,8 @@ def allow(text: str, entry: str, flag: str, enabled: Iterable[str], shared: str 
     read-only one) the profile gets an entry of its own.
 
     ``github:OWNER/REPO`` allows that repository's two entries
-    (``github_entries``), with *flag*. On a cluster, its *shared* entries
-    count as provided ones.
+    (``github_entries``), with *flag*. On a cluster, the entries of its
+    *shared* lists count as provided ones.
     """
     repository = _for_each_github_entry(
         text,
@@ -863,14 +954,22 @@ def allow(text: str, entry: str, flag: str, enabled: Iterable[str], shared: str 
     return after, f"allowed {shown}"
 
 
-def switch(text: str, entry: str, on: bool, ssh: bool, enabled: Iterable[str], shared: str = "") -> tuple[str, str]:
+def switch(
+    text: str,
+    entry: str,
+    on: bool,
+    ssh: bool,
+    enabled: Iterable[str],
+    shared: Sequence[SharedList] = (),
+) -> tuple[str, str]:
     """
     Switch *entry* on or off in a profile with the *enabled* languages: the
     profile's own lines for it are commented back in or out, and a provided
     one loses or gets its ``off`` line. The new text, and what to say about it.
 
     ``github:OWNER/REPO`` switches that repository's two entries. On a
-    cluster, its *shared* entries are switched as provided ones are.
+    cluster, the entries of its *shared* lists are switched as provided
+    ones are.
     """
     repository = _for_each_github_entry(
         text,
@@ -900,7 +999,13 @@ def switch(text: str, entry: str, on: bool, ssh: bool, enabled: Iterable[str], s
     return after, f"{state} {shown}"
 
 
-def delete(text: str, entry: str, ssh: bool, enabled: Iterable[str], shared: str = "") -> tuple[str, str]:
+def delete(
+    text: str,
+    entry: str,
+    ssh: bool,
+    enabled: Iterable[str],
+    shared: Sequence[SharedList] = (),
+) -> tuple[str, str]:
     """
     Delete the profile's own lines for *entry*, in a profile with the
     *enabled* languages: the new text, and what to say about it.
@@ -909,7 +1014,7 @@ def delete(text: str, entry: str, ssh: bool, enabled: Iterable[str], shared: str
     be switched off, which the refusal says.
 
     ``github:OWNER/REPO`` deletes that repository's two entries. On a
-    cluster, its *shared* entries can't be deleted either.
+    cluster, the entries of its *shared* lists can't be deleted either.
     """
     repository = _for_each_github_entry(
         text,

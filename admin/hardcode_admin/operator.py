@@ -12,6 +12,10 @@ it has gone ``QUIET_SECONDS`` without a change, and a change of the
 allowlist made while the last one's restart is under way waits for that
 restart to end, then as long again. Suspending or resuming a profile, and
 making one, aren't held: they are a stop and a start.
+
+In declarative mode (the chart's ``admin.declarative``) nothing outside
+the chart shapes a profile: the operator reads no cluster's shared list
+(the ConfigMap ``hardcode-shared``), and treats it as empty.
 """
 
 from __future__ import annotations
@@ -152,7 +156,9 @@ class _Waiting:
 
 class Operator:
     """
-    Reconciles every Profile in the client's namespace.
+    Reconciles every Profile in the client's namespace, with the chart's
+    profileDefaults (*defaults*); with *declarative*, without the cluster's
+    shared list.
     """
 
     def __init__(
@@ -161,11 +167,13 @@ class Operator:
         defaults: Optional[dict] = None,
         openssl: str = "openssl",
         clock: Callable[[], float] = time.monotonic,
+        declarative: bool = False,
     ):
         self.k8s = k8s
         self.defaults = defaults or {}
         self.openssl = openssl
         self.clock = clock
+        self.declarative = declarative
         self.stop = threading.Event()
 
         self._timers: dict[str, threading.Timer] = {}
@@ -490,7 +498,7 @@ class Operator:
 
         # What every profile has, the cluster's shared list included, as it
         # is now: a change of the list reaches every profile this way.
-        listed = shared.read(self.k8s, namespace)
+        listed = self.shared_list(namespace)
         defaults = shared.with_shared(self.defaults, listed)
 
         spec = manifests.effective_spec(profile, defaults)
@@ -503,6 +511,10 @@ class Operator:
         errors: list[str] = []
         if listed.problem:
             notes.append(listed.problem)
+
+        # The lines of the chart's shared list no profile is given: the
+        # chart can't check them, so every profile's status says so.
+        notes += manifests.chart_allowlist_problems(self.defaults)
 
         ca_cert = self._proxy_ca(profile, names)
         token = self._vscode_token(profile, names, spec)
@@ -577,6 +589,11 @@ class Operator:
                 "(the chart's vscodeHostTemplate makes it of the profile's name)"
             )
 
+        # An access option it can't have leaves it without any Ingress,
+        # VS Code's and the forwards', said once for all of them.
+        if spec["accessProblem"]:
+            errors.append(f"Ingresses not applied: {spec['accessProblem']}")
+
         forward_notes, forward_errors = self.forward_report(spec, ctx["takenHosts"])
         notes += forward_notes
         errors += forward_errors
@@ -586,13 +603,23 @@ class Operator:
 
         return status
 
+    def shared_list(self, namespace: str) -> shared.Shared:
+        """
+        The cluster's shared list in *namespace*, as it is now; an empty
+        one in declarative mode, whatever the ConfigMap holds.
+        """
+        if self.declarative:
+            return shared.Shared()
+
+        return shared.read(self.k8s, namespace)
+
     def inherited(self, namespace: str) -> dict:
         """
         What every profile in *namespace* inherits: the chart's
         profileDefaults, with the cluster's shared list as it is now
-        (``shared.with_shared``).
+        (``shared.with_shared``, ``shared_list``).
         """
-        return shared.with_shared(self.defaults, shared.read(self.k8s, namespace))
+        return shared.with_shared(self.defaults, self.shared_list(namespace))
 
     def ingresses_to_check(self, namespace: str, spec: dict) -> list[dict]:
         """
@@ -630,7 +657,9 @@ class Operator:
         the profile's. Otherwise, each forward that can't be served is an
         error that says why: its name, its port, a host that isn't one, or
         one somebody else has (*taken*). It has no Ingress, and the rest of
-        the profile runs. One the profile switched off is neither.
+        the profile runs. One the profile switched off is neither, and one
+        its access option keeps from being served is said once, for all of
+        them, with the VS Code Ingress (``reconcile``).
         """
         forwards = [forward for forward in spec["forwards"] if forward["enabled"]]
         if not forwards:
@@ -644,7 +673,7 @@ class Operator:
         errors = [
             f"forward {forward['name']} not served: {forward['problem']}"
             for forward in manifests.forward_states(forwards, taken)
-            if forward["problem"]
+            if forward["problem"] and forward["problem"] != spec["accessProblem"]
         ]
 
         return [], errors

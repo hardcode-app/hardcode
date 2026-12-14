@@ -140,6 +140,7 @@ declare -A SHOTS=(
   [admin-people]="$ADMIN?view=people"
   [admin-person]="$ADMIN?view=person"
   [admin-requests]="$ADMIN?view=requests#request/r8Xk2pQ"
+  [admin-declarative-requests]="$ADMIN?view=requests&declarative=1#request/r8Xk2pQ"
   [admin-member-allowlist]="$ADMIN?view=member-allowlist"
   [admin-new-profile]="$ADMIN?view=new-profile"
   [admin-raw-allowlist]="$ADMIN?view=raw-allowlist"

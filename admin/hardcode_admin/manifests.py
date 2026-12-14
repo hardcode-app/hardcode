@@ -15,7 +15,7 @@ import copy
 import hashlib
 import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from hardcode_cli import allowlist, lan, langs, packages, prune
@@ -123,6 +123,14 @@ FORWARDS_OFF = "this cluster serves no forwards (the chart's profileDefaults.for
 # around, carry the cluster's shared list (shared.with_shared): what every
 # profile inherits besides the chart's.
 SHARED = "shared"
+
+# An access option's name: a DNS label, as the chart checks the names of
+# profileDefaults.access.options and the CRD spec.access.
+ACCESS_OPTION_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+# The keys of an access option whose values are Ingress annotations: the VS
+# Code Ingress's, and the forwards'.
+ACCESS_ANNOTATIONS = ("ingressAnnotations", "forwardIngressAnnotations")
 
 # Squid's private networks to stay out of, unless the chart says otherwise:
 # RFC 1918, shared address space, link-local (cloud metadata) and loopback.
@@ -428,6 +436,196 @@ def vscode_host(profile: dict, defaults: Optional[dict] = None) -> tuple[str, st
     return host, ""
 
 
+@dataclass(frozen=True)
+class AccessOption:
+    """
+    One of the chart's access options (``profileDefaults.access.options``):
+    its ``name``, its ``description`` (empty without one), and the
+    annotations it lays over the chart's on a profile's VS Code Ingress
+    (``ingress_annotations``) and on its forwards' Ingresses
+    (``forward_ingress_annotations``), each empty when it has none.
+
+    Annotations are all an option has: who may reach a profile is the
+    ingress controller's to enforce (a Traefik middleware, say), and an
+    option changes no host and no TLS Secret.
+    """
+
+    name: str
+    description: str = ""
+    ingress_annotations: dict = field(default_factory=dict)
+    forward_ingress_annotations: dict = field(default_factory=dict)
+
+
+def _annotations(value: Any) -> Optional[dict]:
+    """
+    An access option's annotations as the chart gives them (*value*: a map
+    of strings, or nothing), as a dict; ``None`` for anything else.
+    """
+    if value is None:
+        return {}
+
+    if not isinstance(value, dict):
+        return None
+
+    if not all(isinstance(key, str) and isinstance(text, str) for key, text in value.items()):
+        return None
+
+    return dict(value)
+
+
+def _access_option(name: Any, settings: Any) -> Optional[AccessOption]:
+    """
+    The access option the chart calls *name*, from its *settings*; ``None``
+    for one the chart refuses (a name that isn't a DNS label, a key other
+    than ``description`` and the annotations, annotations that aren't a
+    map of strings), which only a profileDefaults written by other means
+    could have: a profile that names it then gets no Ingress, rather than
+    Ingresses wider than the option meant.
+    """
+    if not isinstance(name, str) or not ACCESS_OPTION_NAME.match(name) or not isinstance(settings, dict):
+        return None
+
+    if set(settings) - {"description", *ACCESS_ANNOTATIONS}:
+        return None
+
+    description = settings.get("description") or ""
+    vscode = _annotations(settings.get("ingressAnnotations"))
+    forwards = _annotations(settings.get("forwardIngressAnnotations"))
+
+    if not isinstance(description, str) or vscode is None or forwards is None:
+        return None
+
+    return AccessOption(name, description, vscode, forwards)
+
+
+def access_options(defaults: Optional[dict] = None) -> dict[str, AccessOption]:
+    """
+    The chart's access options (``profileDefaults.access.options``) by
+    name, in the chart's order; none without any. One the chart would have
+    refused is left out (``_access_option``).
+    """
+    access = (defaults or {}).get("access")
+    options = access.get("options") if isinstance(access, dict) else None
+    if not isinstance(options, dict):
+        return {}
+
+    found = {}
+    for name, settings in options.items():
+        option = _access_option(name, settings)
+        if option:
+            found[name] = option
+
+    return found
+
+
+def access_default(defaults: Optional[dict] = None) -> str:
+    """
+    The name of the access option a profile without one of its own gets
+    (``profileDefaults.access.default``); ``""`` when the chart names none.
+    """
+    access = (defaults or {}).get("access")
+    default = access.get("default") if isinstance(access, dict) else ""
+
+    return str(default or "")
+
+
+def access_option(spec: dict, defaults: Optional[dict] = None) -> tuple[Optional[AccessOption], str]:
+    """
+    The access option a profile's Ingresses get (its *spec*'s ``access``,
+    or without one the chart's default), and what keeps it from having one
+    (``""`` when nothing does). ``None`` and no problem: the chart names
+    no option for it, and its Ingresses have the chart's annotations.
+
+    It fails closed. A profile that names an option the chart doesn't have
+    (removed from the chart since, say), or that would get a default the
+    chart doesn't have, gets a problem, and with it no Ingress at all,
+    never the default's or the chart's annotations: either may let more
+    people reach it than the option it names.
+    """
+    options = access_options(defaults)
+
+    own = str(spec.get("access") or "")
+    if own:
+        if own in options:
+            return options[own], ""
+
+        return None, f"its access option {own} isn't one of the chart's (profileDefaults.access.options)"
+
+    default = access_default(defaults)
+    if not default:
+        return None, ""
+
+    if default in options:
+        return options[default], ""
+
+    return (
+        None,
+        f"the chart's default access option {default} (profileDefaults.access.default) isn't one of its options",
+    )
+
+
+def vscode_ingress_annotations(defaults: Optional[dict], option: Optional[AccessOption]) -> dict:
+    """
+    The annotations of a profile's VS Code Ingress: the chart's
+    (``profileDefaults.ingressAnnotations``), with those of its access
+    *option* (``None`` for none) laid over them, key by key.
+    """
+    annotations = dict((defaults or {}).get("ingressAnnotations") or {})
+
+    if option:
+        annotations.update(option.ingress_annotations)
+
+    return annotations
+
+
+def forward_ingress_annotations(defaults: Optional[dict], option: Optional[AccessOption]) -> dict:
+    """
+    The annotations of a profile's forwards' Ingresses: the chart's for
+    forwards (``profileDefaults.forwardIngressAnnotations``, or without
+    any its ``ingressAnnotations``), with those of its access *option* laid
+    over them, key by key: the option's for forwards, or without any its
+    ``ingressAnnotations``. So VS Code and the forwards can differ (VS
+    Code its owner's alone, the forwards the team's), or share an option's.
+    """
+    defaults = defaults or {}
+    annotations = dict(defaults.get("forwardIngressAnnotations") or defaults.get("ingressAnnotations") or {})
+
+    if option:
+        annotations.update(option.forward_ingress_annotations or option.ingress_annotations)
+
+    return annotations
+
+
+def shared_allowlists(defaults: Optional[dict] = None) -> list[allowlist.SharedList]:
+    """
+    The lists of entries every profile inherits besides HardCode's, as
+    ``hardcode_cli.allowlist`` takes them, in order: the chart's
+    (``profileDefaults.sharedAllowlist``), then the cluster's shared list
+    (``SHARED``: the ConfigMap the admins keep, which declarative mode
+    leaves empty).
+    """
+    defaults = defaults or {}
+    chart = str(defaults.get("sharedAllowlist") or "")
+    admins = str((defaults.get(SHARED) or {}).get("allowlist") or "")
+
+    return [
+        allowlist.SharedList(chart, allowlist.CHART, allowlist.CHART_SECTION),
+        allowlist.SharedList(admins, allowlist.SHARED, allowlist.SHARED_SECTION),
+    ]
+
+
+def chart_allowlist_problems(defaults: Optional[dict] = None) -> list[str]:
+    """
+    What of the chart's shared list (``profileDefaults.sharedAllowlist``)
+    no profile is given (``allowlist.shared_problems``), each saying where
+    it is, as every profile's status says it. The chart can't check the
+    list's lines: the allowlist's parser is this one, and the proxy's.
+    """
+    text = str((defaults or {}).get("sharedAllowlist") or "")
+
+    return [f"the chart's profileDefaults.sharedAllowlist: {problem}" for problem in allowlist.shared_problems(text)]
+
+
 def forward_port(value: Any) -> Optional[int]:
     """
     A forward's port as a number, from a spec (an integer, or a whole
@@ -526,13 +724,15 @@ def effective_forwards(profile: dict, defaults: Optional[dict] = None) -> list[d
     ``enabled`` (false when the profile switched it off), ``host`` (what
     the chart's forwardHostTemplate makes of it; empty while the cluster
     has none, or for a forward that isn't served) and ``problem``: why it
-    can't be served (its name, its port, or a host that isn't a host
-    name), empty when nothing keeps it from it. Whether another profile has
-    its host already is ``taken_hosts``' to say.
+    can't be served (its name, its port, a host that isn't a host name, or
+    the profile's access option, ``access_option``, which leaves it no
+    Ingress), empty when nothing keeps it from it. Whether another profile
+    has its host already is ``taken_hosts``' to say.
     """
     defaults = defaults or {}
     name = (profile.get("metadata") or {}).get("name", "")
     template = str(defaults.get("forwardHostTemplate") or "")
+    _, access_problem = access_option(profile.get("spec") or {}, defaults)
 
     inherited = inherited_forwards(defaults)
     inherited_names = {entry["name"] for entry in inherited}
@@ -577,6 +777,8 @@ def effective_forwards(profile: dict, defaults: Optional[dict] = None) -> list[d
             host, wrong = templated_host(template, name, entry["name"])
             if wrong:
                 problem = f"the chart's forwardHostTemplate makes {host} of it, which isn't a host name ({wrong})"
+            elif access_problem:
+                problem = access_problem
 
         port = forward_port(entry["port"])
         forwards.append({**entry, "port": entry["port"] if port is None else port, "host": host, "problem": problem})
@@ -829,10 +1031,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     """
     The profile's spec, with the operator's defaults filled in, and
     ``proxyAllowlist``: the allowlist the proxy is given, the profile's own
-    (``allowlist``) with the cluster's shared entries (``sharedAllowlist``,
-    from *defaults*' ``SHARED``) and the entries this HardCode provides to
-    its languages, and without the pins the operator ignores (``lan``,
-    ``effective_pins``).
+    (``allowlist``) with the entries this HardCode provides to its
+    languages, the chart's shared entries (``chartAllowlist``) and the
+    cluster's (``sharedAllowlist``, from *defaults*' ``SHARED``), and
+    without the pins the operator ignores (``lan``, ``effective_pins``).
 
     The Docker sidecar's and CoreDNS's images have no built-in default: the
     chart pins them (``profileDefaults``), and they are None without one
@@ -850,7 +1052,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     status says about that. ``forwards`` are its forwards
     (``effective_forwards``), and ``networkPolicy.ingressFrom`` the peers
     that may reach its VS Code pod, which only the chart sets (empty:
-    anywhere).
+    anywhere). ``accessOption`` is the name of the access option its
+    Ingresses get (``access_option``; empty for none), and
+    ``accessProblem`` what keeps it from having one, which leaves it no
+    Ingress at all; its annotations aren't here, as members see this.
     """
     spec = profile.get("spec") or {}
     own_resources = built_in_resources(defaults)
@@ -872,8 +1077,9 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         return with_memory_limit(pick(key, fallback=built_in), inherited)
 
     own_allowlist = spec.get("allowlist") or ""
-    shared_allowlist = str(((defaults or {}).get(SHARED) or {}).get("allowlist") or "")
+    inherited_lists = shared_allowlists(defaults)
     languages = effective_languages(spec, defaults)
+    access, access_problem = access_option(spec, defaults)
 
     internal_ranges = pick("internalRanges", fallback="")
     lan_config = lan_settings(defaults)
@@ -894,8 +1100,9 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "imagePullPolicy": pick("imagePullPolicy", fallback="IfNotPresent"),
         "imagePullSecrets": pick("imagePullSecrets", fallback=[]),
         "allowlist": own_allowlist,
-        "sharedAllowlist": shared_allowlist,
-        "proxyAllowlist": allowlist.render(allowlist.ignore_pins(own_allowlist, ignored), languages, shared_allowlist),
+        "chartAllowlist": inherited_lists[0].text,
+        "sharedAllowlist": inherited_lists[1].text,
+        "proxyAllowlist": allowlist.render(allowlist.ignore_pins(own_allowlist, ignored), languages, inherited_lists),
         "lan": {**lan_config, "pins": pins},
         "languages": languages,
         "extensions": list(spec.get("extensions") or []),
@@ -933,6 +1140,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "vscodeHost": vscode_host_name,
         "vscodeHostNote": vscode_host_note,
         "vscodeToken": spec.get("vscodeToken") or "",
+        "accessOption": access.name if access else "",
+        "accessProblem": access_problem,
         "forwards": effective_forwards(profile, defaults),
         "networkPolicy": {
             "enabled": pick("networkPolicy", "enabled", fallback=True),
@@ -1099,6 +1308,15 @@ class _Build:
         (the operator's ``takenHosts``; nobody's without them).
         """
         return served_forwards(self.spec["forwards"], self.ctx.get("takenHosts") or {})
+
+    @property
+    def access_option(self) -> Optional[AccessOption]:
+        """
+        The access option the profile's Ingresses get (``access_option``);
+        ``None`` for none, or for one it can't have, when it gets no
+        Ingress at all.
+        """
+        return access_option(self.profile.get("spec") or {}, self.defaults)[0]
 
     @property
     def forward_ports(self) -> list[int]:
@@ -1681,10 +1899,12 @@ def _ingress(build: _Build) -> Optional[dict]:
     """
     The VS Code container's Ingress, when the profile has a host name for it
     that nobody else has (the operator's ``vscodeHostTaken``:
-    ``vscode_host_taken``).
+    ``vscode_host_taken``), and an access option it can have: one it can't
+    leaves it none (``access_option``). Its annotations are the chart's
+    with its access option's over them (``vscode_ingress_annotations``).
     """
     host = build.spec["vscodeHost"]
-    if not host or build.ctx.get("vscodeHostTaken"):
+    if not host or build.ctx.get("vscodeHostTaken") or build.spec["accessProblem"]:
         return None
 
     defaults = build.defaults
@@ -1694,7 +1914,7 @@ def _ingress(build: _Build) -> Optional[dict]:
         host=host,
         service=build.names.vscode,
         port=8000,
-        annotations=defaults.get("ingressAnnotations") or {},
+        annotations=vscode_ingress_annotations(defaults, build.access_option),
         tls_secret=defaults.get("ingressTLSSecret") or "",
     )
 
@@ -1708,10 +1928,13 @@ def _forward_ingresses(build: _Build) -> list[dict]:
     alone in its TLS block. Forwards often sit under another wildcard
     certificate than the VS Code hosts, and may be meant to have other
     annotations: the chart's forwardIngressAnnotations and
-    forwardIngressTLSSecret, or, without them, the VS Code Ingress's.
+    forwardIngressTLSSecret, or, without them, the VS Code Ingress's, with
+    the profile's access option's over the annotations
+    (``forward_ingress_annotations``). A profile with an access option it
+    can't have serves no forward (``effective_forwards``).
     """
     defaults = build.defaults
-    annotations = defaults.get("forwardIngressAnnotations") or defaults.get("ingressAnnotations") or {}
+    annotations = forward_ingress_annotations(defaults, build.access_option)
     tls_secret = defaults.get("forwardIngressTLSSecret") or defaults.get("ingressTLSSecret") or ""
 
     ingresses = []
@@ -1818,7 +2041,7 @@ def _pin_rules(build: _Build) -> list[dict]:
     /128), on the ports its allowlist entries use (an SSH entry's port, or
     80 and 443). A pin no entry uses gets none, as it allows nothing.
     """
-    entries = allowlist.effective(build.spec["allowlist"], build.spec["languages"], build.spec["sharedAllowlist"])
+    entries = allowlist.effective(build.spec["allowlist"], build.spec["languages"], shared_allowlists(build.defaults))
     rules = []
 
     for pin in build.spec["lan"]["pins"]:

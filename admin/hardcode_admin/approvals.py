@@ -9,6 +9,12 @@ makes the change, or denies it. The requests are kept in a Secret of their
 own (``requests.json``), versioned like the accounts, so that two admins
 deciding at once can't undo each other.
 
+In declarative mode (the chart's ``admin.declarative``) the chart's values
+are the only source of a profile's allowlist: every member's edit that
+would open something is a request, and nothing is approved into a
+profile. An admin adds the request's line to the deployment's values
+instead, and marks it done, or denies it.
+
 A request is a dict:
 
     id          random, for the links in the admins' emails
@@ -23,7 +29,8 @@ A request is a dict:
     address     the address a name may reach ("" for an entry)
     reason      what the member said, if anything
     createdAt   when it was made
-    state       "pending", "approved" or "denied"
+    state       "pending", "approved", "denied", or "done" (declarative
+                mode: an admin added it to the deployment's values)
     decidedBy   the admin who decided, and decidedAt when
 """
 
@@ -40,6 +47,7 @@ from .auth import canonical, modify_versioned
 PENDING = "pending"
 APPROVED = "approved"
 DENIED = "denied"
+DONE = "done"
 
 # A member's requests waiting at once, at most: each one is an email to
 # every admin.
@@ -170,8 +178,9 @@ class Approvals:
 
     def decide(self, request_id: str, state: str, by: str) -> dict:
         """
-        Mark a pending request *state* (approved or denied) by the admin
-        *by*. A request someone has decided meanwhile is refused, saying who.
+        Mark a pending request *state* (approved, denied, or done) by the
+        admin *by*. A request someone has decided meanwhile is refused,
+        saying who.
         Only the latest ``DECIDED_KEPT`` decided requests are kept.
         """
 

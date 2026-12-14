@@ -349,13 +349,14 @@ languages while the chart's `profileDefaults.languages` is empty.
   before and after it, with the profile's languages, not by what the
   request names: switching on an entry an admin switched off, or
   `github:OWNER/REPO`, counts as the read-write entries it turns back on,
-  whichever languages are on at the time. The cluster's shared entries
-  count as HardCode's: switching one back on that an admin switched off
-  needs the rights it opens.
+  whichever languages are on at the time. The cluster's shared entries,
+  the chart's and the admins', count as HardCode's: switching one back on
+  that an admin switched off needs the rights it opens.
   Taking something away is never held back.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
   Docker sidecar, the volumes and extra mounts, the environment, the
-  network policy settings, the Ingress host and the forwards. A member's
+  network policy settings, the Ingress host, the access option and the
+  forwards. A member's
   own profiles, and their copies of them, get the chart's defaults for
   these, as many as their rights allow; a copy keeps its source's
   allowlist, read-write entries included, but not its forwards.
@@ -363,7 +364,32 @@ languages while the chart's `profileDefaults.languages` is empty.
   (the ConfigMap `hardcode-shared`) reach every profile, those made later
   and members' included, so only an admin adds or removes them; a profile
   may switch one off. Anyone who can edit that ConfigMap with the
-  Kubernetes API can do the same.
+  Kubernetes API can do the same. The chart's own shared entries
+  (`profileDefaults.sharedAllowlist`) change only with its values; the
+  operator checks each line with the allowlist's own parser, and a line
+  that isn't an entry is left out of every proxy's rules (and said in every
+  profile's status) rather than given to them.
+- **Access options fail closed.** Who may reach a profile's VS Code and
+  forwards is the ingress controller's to enforce, through annotations;
+  the chart names sets of them (`profileDefaults.access.options`), and a
+  profile picks one by name. An option lays its annotations over the
+  chart's and can change nothing else: the chart refuses an option with
+  any other key, so no option can move a host or a certificate. A profile
+  that names an option the chart doesn't have, or would take a default
+  that isn't one, gets no Ingress at all, VS Code's or its forwards', and
+  an `Error` status saying why: it never falls back to the default or to
+  the chart's annotations alone, either of which may let more people in.
+  Only an admin picks a profile's option, and the admin UI refuses a name
+  the chart doesn't have; a member sees its description, never its
+  annotations.
+- **Declarative mode keeps a profile's configuration in the chart.** With
+  `admin.declarative`, the admin API refuses every write to a Profile's
+  spec, and to the shared lists, whoever asks (members' requests are
+  recorded, and an admin adds them to the deployment's values), and the
+  operator ignores `hardcode-shared`. Nothing but the chart's values, and
+  whoever can write Profiles with the Kubernetes API, can then change what
+  a profile may reach or who may reach it; a `helm upgrade` can't quietly
+  undo, or keep, a change made in the admin UI.
 - **A forward is an admin's decision.** It publishes a server in the
   sandbox, with no token, to whoever reaches its address: a way in that
   the allowlist doesn't cover, through which code in the sandbox can hand
@@ -529,7 +555,8 @@ languages while the chart's `profileDefaults.languages` is empty.
   can serve anything the sandbox holds (its files, the credentials in it)
   to anyone who reaches the host, whatever the allowlist says. A forward
   is as open as its Ingress's annotations make it: put your sign-in in
-  them (`profileDefaults.forwardIngressAnnotations`). And by default any
+  them (`profileDefaults.forwardIngressAnnotations`, or an access
+  option's). And by default any
   pod in the cluster can reach a VS Code pod's forwarded ports, and
   VS Code's, directly: `profileDefaults.networkPolicy.ingressFrom` keeps
   everything but the peers it names (your ingress controller's namespace)

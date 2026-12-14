@@ -15,6 +15,10 @@ Configured through the environment:
     SMTP_TLS, SMTP_FROM,    from (mail.settings_from); without SMTP_HOST, they
     SMTP_USERNAME,          are only shown in the portal
     SMTP_PASSWORD
+    DECLARATIVE=1           the chart's values are the only source of a
+                            profile's configuration: the admin writes no
+                            Profile's spec and no shared list, and the
+                            operator ignores the cluster's shared list
     OPERATOR=0, ADMIN=0     run only one half
 """
 
@@ -61,6 +65,7 @@ def build(env: dict | None = None) -> Flask:
 
     defaults_json = environment.get("PROFILE_DEFAULTS_JSON")
     defaults = json.loads(defaults_json) if defaults_json else {}
+    declarative = environment.get("DECLARATIVE", "0") == "1"
 
     users = Users(SecretStore(k8s, environment.get("USERS_SECRET", "hardcode-admin-users")))
 
@@ -74,7 +79,7 @@ def build(env: dict | None = None) -> Flask:
     # its own resync does within a minute.
     operator = None
     if environment.get("OPERATOR", "1") != "0":
-        operator = Operator(k8s, defaults)
+        operator = Operator(k8s, defaults, declarative=declarative)
         operator.start()
 
     if environment.get("ADMIN", "1") != "0":
@@ -87,6 +92,7 @@ def build(env: dict | None = None) -> Flask:
             mailer=Mailer(settings_from(environment)),
             portal_url=portal_url(environment),
             on_shared_change=operator.resync_all if operator else None,
+            declarative=declarative,
         )
 
     health_only = Flask("hardcode_admin_operator_only")

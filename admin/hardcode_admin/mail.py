@@ -5,7 +5,10 @@ They are sent only when the chart gives an SMTP server (``SMTP_HOST``),
 with Python's own ``smtplib``, in the background: a slow or unreachable
 server delays no one's request, and a failure is logged. The email links to
 the request in the admin portal; approving or denying it takes a signed-in
-admin there, never the link alone, which a mail scanner may open first.
+admin there, never the link alone, which a mail scanner may open first. In
+declarative mode (the chart's ``admin.declarative``) nothing is approved in
+the portal: the email says the request's line goes into the deployment's
+values, which the portal shows.
 """
 
 from __future__ import annotations
@@ -96,10 +99,18 @@ def describe(request: dict) -> str:
     return request["entry"]
 
 
-def request_message(request: dict, sender: str, to: str, portal_url: str) -> EmailMessage:
+def request_message(
+    request: dict,
+    sender: str,
+    to: str,
+    portal_url: str,
+    declarative: bool = False,
+) -> EmailMessage:
     """
     The email telling the admin *to* about *request*. Its link opens the
     request in the portal; the reason is quoted, as the member wrote it.
+    With *declarative*, the profiles are the deployment's: the portal shows
+    the line to add to its values, rather than approving it.
     """
     what = describe(request)
 
@@ -117,7 +128,18 @@ def request_message(request: dict, sender: str, to: str, portal_url: str) -> Ema
         lines += [f"> {line}" for line in request["reason"].splitlines()]
 
     lines.append("")
-    if portal_url:
+    if declarative and portal_url:
+        lines += [
+            "Open the request and sign in to see the line to add to the profile's allowlist in the",
+            "deployment's values; mark it done there once deployed, or deny it:",
+            f"{portal_url}/#request/{request['id']}",
+        ]
+    elif declarative:
+        lines.append(
+            "Sign in to the admin portal and open Requests to see the line to add to the profile's allowlist "
+            "in the deployment's values."
+        )
+    elif portal_url:
         lines += [
             "Open the request, sign in, and approve or deny it there:",
             f"{portal_url}/#request/{request['id']}",
@@ -125,7 +147,10 @@ def request_message(request: dict, sender: str, to: str, portal_url: str) -> Ema
     else:
         lines.append("Sign in to the admin portal and open Requests to approve or deny it.")
 
-    lines += ["", "Nothing is allowed until an admin approves it in the portal."]
+    if declarative:
+        lines += ["", "Nothing is allowed until the deployment's values allow it: the profiles are defined there."]
+    else:
+        lines += ["", "Nothing is allowed until an admin approves it in the portal."]
 
     message = EmailMessage()
     message["Subject"] = f"HardCode: {request['by']} asks to allow {what} on {request['profile']}"
@@ -162,15 +187,16 @@ class Mailer:
     def enabled(self) -> bool:
         return self.settings is not None
 
-    def request_made(self, request: dict, admins: list[str], portal_url: str) -> None:
+    def request_made(self, request: dict, admins: list[str], portal_url: str, declarative: bool = False) -> None:
         """
         Tell every admin in *admins* about a new *request*: one email each,
-        sent in the background. Nothing without settings, or admins.
+        sent in the background. Nothing without settings, or admins. With
+        *declarative*, the emails say where the request's line goes.
         """
         if not self.enabled or not admins:
             return
 
-        messages = [request_message(request, self.settings.sender, admin, portal_url) for admin in admins]
+        messages = [request_message(request, self.settings.sender, admin, portal_url, declarative) for admin in admins]
 
         def deliver() -> None:
             # Whatever goes wrong is logged: in a thread of its own, an error

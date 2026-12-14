@@ -51,14 +51,37 @@ DEFAULTS = {
     "forwards": [{"name": "app", "port": 3000}],
     # The chart's own default for the Docker sidecar's clean-up.
     "docker": {"pruneHours": 24},
+    # Who may reach a profile, as the ingress controller decides it (Traefik
+    # middlewares): the whole team, unless a profile is its owner's alone.
+    "access": {
+        "default": "developers",
+        "options": {
+            "developers": {
+                "description": "All developers",
+                "ingressAnnotations": {
+                    "traefik.ingress.kubernetes.io/router.middlewares": "hardcode-developers@kubernetescrd",
+                },
+            },
+            "priya": {
+                "description": "Priya only (her forwards: all developers)",
+                "ingressAnnotations": {
+                    "traefik.ingress.kubernetes.io/router.middlewares": "hardcode-developer-priya@kubernetescrd",
+                },
+                "forwardIngressAnnotations": {
+                    "traefik.ingress.kubernetes.io/router.middlewares": "hardcode-developers@kubernetescrd",
+                },
+            },
+        },
+    },
+    # The chart's shared list: the company's package mirror, which every
+    # profile has from the deployment.
+    "sharedAllowlist": "artifacts.ourcompany.example    # the company's package mirror\n",
 }
 
 # The cluster's shared list, which every profile has too, and what every
-# profile inherits with it: the company's package mirror and code
-# analysis, and the Go docs, which the page adds to it.
-SHARED_ALLOWLIST = (
-    "artifacts.ourcompany.example\nsonar.ourcompany.example    rw    # code analysis uploads\npkg.go.dev\n"
-)
+# profile inherits with it: the company's code analysis, and the Go docs,
+# which the page adds to it.
+SHARED_ALLOWLIST = "sonar.ourcompany.example    rw    # code analysis uploads\npkg.go.dev\n"
 SHARED_FORWARDS = [{"name": "storybook", "port": 6006}, {"name": "docs", "port": 8080}]
 INHERITED = shared.with_shared(DEFAULTS, shared.Shared(allowlist=SHARED_ALLOWLIST, forwards=SHARED_FORWARDS))
 
@@ -138,6 +161,40 @@ REQUESTS = [
 ]
 
 
+def chart_lines(text: str, languages: list[str], asked: dict) -> dict:
+    """
+    What the Requests page shows an admin for a request waiting (*asked*)
+    where the deployment defines the profiles: the lines for team-a's
+    allowlist (its own, *text*) in the deployment's values, made as the
+    admin's chart_lines makes them, without the cluster's shared list,
+    which is ignored there.
+    """
+    inherited = manifests.shared_allowlists(shared.with_shared(DEFAULTS, shared.Shared()))
+    after, _ = allowlist.allow(text, asked["entry"], asked["flag"], languages, inherited)
+    added, removed = allowlist.line_changes(text, after)
+
+    return {"add": added, "remove": removed, "problem": ""}
+
+
+def declarative_requests(text: str, languages: list[str]) -> list[dict]:
+    """
+    The requests where the deployment defines the profiles: those waiting
+    with their lines for the deployment (``chart_lines``), and one an admin
+    has added to it, done.
+    """
+    found = []
+
+    for item in REQUESTS:
+        if item["state"] == "pending":
+            found.append({**item, "chartLines": chart_lines(text, languages, item)})
+        elif item["state"] == "approved":
+            found.append({**item, "state": "done"})
+        else:
+            found.append(item)
+
+    return found
+
+
 def profile_object(name: str, spec: dict, phase: str, message: str, created: str, dns_ip: str) -> dict:
     """
     A Profile as the API server would return it, status included.
@@ -171,7 +228,7 @@ def summarise(obj: dict) -> dict:
     A profile as the admin's list of profiles shows it.
     """
     spec = manifests.effective_spec(obj, INHERITED)
-    entries = allowlist.effective(spec["allowlist"], spec["languages"], spec["sharedAllowlist"])
+    entries = allowlist.effective(spec["allowlist"], spec["languages"], manifests.shared_allowlists(INHERITED))
     enabled = [entry for entry in entries if entry.enabled]
 
     return {
@@ -339,6 +396,8 @@ def main(stage: Path) -> None:
             "vscodeHost": "team-a.code.example.com",
             "home": {"size": "50Gi"},
             "owner": MEMBER,
+            # Its VS Code its owner's alone, its forwards the team's.
+            "access": "priya",
             # A forward of its own, and the shared storybook switched off.
             "forwards": [{"name": "django", "port": 9000}, {"name": "storybook", "enabled": False}],
         },
@@ -391,7 +450,7 @@ def main(stage: Path) -> None:
         "spec": {**team_a["spec"], "effective": effective},
         "status": team_a["status"],
         "allowlist": allowlist.as_dicts(
-            allowlist.effective(effective["allowlist"], effective["languages"], effective["sharedAllowlist"])
+            allowlist.effective(effective["allowlist"], effective["languages"], manifests.shared_allowlists(INHERITED))
         ),
         "packages": ["postgresql-client"],
         "lan": {
@@ -403,6 +462,14 @@ def main(stage: Path) -> None:
             "url": f"https://team-a.code.example.com/?tkn={TOKEN}",
             "portForward": "kubectl -n sandbox port-forward svc/team-a-vscode 8000:8000",
             "host": "team-a.code.example.com",
+            "hostTaken": "",
+            "accessProblem": "",
+        },
+        "accessOption": {
+            "name": "priya",
+            "description": DEFAULTS["access"]["options"]["priya"]["description"],
+            "own": "priya",
+            "problem": "",
         },
         "forwards": [
             {
@@ -436,16 +503,26 @@ def main(stage: Path) -> None:
         "template": template,
         "users": PEOPLE,
         "requests": REQUESTS,
+        "declarativeRequests": declarative_requests(team_a_text, team_a_languages),
+        "accessOptions": [
+            {"name": name, "description": option["description"]}
+            for name, option in DEFAULTS["access"]["options"].items()
+        ],
+        "accessDefault": DEFAULTS["access"]["default"],
         "member": {"email": MEMBER, "rights": MEMBER_RIGHTS},
         "otpauth": otpauth,
         "secret": TOTP_SECRET,
         "qr": qr,
         "forwardHostTemplate": DEFAULTS["forwardHostTemplate"],
         "shared": {
-            "allowlist": allowlist.as_dicts(allowlist.shared_entries(SHARED_ALLOWLIST)),
+            "allowlist": allowlist.as_dicts(allowlist.shared_entries(allowlist.SharedList(SHARED_ALLOWLIST))),
             "forwards": SHARED_FORWARDS,
+            "chartAllowlist": allowlist.as_dicts(allowlist.shared_entries(manifests.shared_allowlists(DEFAULTS)[0])),
             "chartForwards": DEFAULTS["forwards"],
+            "chartProblems": manifests.chart_allowlist_problems(DEFAULTS),
             "problem": "",
+            "declarative": False,
+            "ignored": False,
         },
         # What adding the Go docs to every profile answers with.
         "sharedEntryAdded": {

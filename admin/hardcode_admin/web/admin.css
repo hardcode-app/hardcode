@@ -432,3 +432,26 @@ tr.highlight td:first-child {
 .prune-setting input:disabled {
     opacity: .45;
 }
+
+/* A request's lines for the deployment's values, where it defines the
+   profiles: each block of lines with its Copy button beside it. */
+.chart-lines {
+    margin-top: 6px;
+}
+
+.chart-line-block {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 4px 0 6px;
+}
+
+.chart-line-block pre {
+    margin: 0;
+    padding: 5px 9px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-2);
+    white-space: pre-wrap;
+    word-break: break-all;
+}
