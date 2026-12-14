@@ -386,8 +386,10 @@ languages while the chart's `profileDefaults.languages` is empty.
   quietly give a profile the default: while the chart has access options,
   the operator checks the installed CRD as it starts and at every pass,
   with a dry-run create (no new permission, nothing stored), and until it
-  keeps `spec.access`, or while the check can't be made, no profile gets
-  an Ingress. A profile of the chart's is told by an annotation the chart
+  keeps `spec.access` no profile gets an Ingress. A check that fails keeps
+  the last answer, so that a passing API error neither takes the
+  Ingresses away nor gives them back; before the first answer since the
+  operator started, a failed check fails closed. A profile of the chart's is told by an annotation the chart
   writes itself (`hardcode-app.github.io/release`), not by Helm's own,
   which a `helm template` pipeline such as Argo CD never writes.
 - **Declarative mode keeps a profile's configuration in the chart.** With

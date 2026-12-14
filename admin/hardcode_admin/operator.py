@@ -187,8 +187,11 @@ class Operator:
 
         # What keeps every profile from having an access option, as
         # check_crd last found: a CRD that can't keep spec.access. Nothing
-        # until it has looked.
+        # until it has looked. And the last definite answer the API server
+        # gave (None until it has given one), which a check that fails
+        # keeps.
         self.crd_problem = ""
+        self._crd_answer: Optional[str] = None
 
         self._timers: dict[str, threading.Timer] = {}
         self._lock = threading.Lock()
@@ -260,15 +263,21 @@ class Operator:
         It asks the API server to create a Profile with an access option in
         a dry run (``dryRun=All``, with the create permission the operator
         has already): the answer is the Profile as it would be stored, after
-        the schema's pruning, and nothing is stored. One that can't be
-        asked (an admission webhook that refuses dry runs, say) fails every
-        profile closed too, saying why. Without access options, nothing is
-        asked, and nothing is kept from any profile.
+        the schema's pruning, and nothing is stored. Without access options,
+        nothing is asked, and nothing is kept from any profile.
+
+        A check that fails (a timeout, an API server restarting, an
+        admission webhook that refuses dry runs) is logged, and the last
+        definite answer stands: a hiccup during a resync mustn't take every
+        profile's Ingresses away, nor give them back. Only while there has
+        been no definite answer since the operator started does a failed
+        check fail every profile closed, saying it couldn't be checked; the
+        next resync asks again.
         """
         if not manifests.access_options(self.defaults):
             problem = ""
         else:
-            problem = self._crd_check()
+            problem = self._crd_problem_now()
 
         if problem != self.crd_problem:
             log.warning("profiles' access options: %s", problem or "the Profile CRD keeps spec.access again")
@@ -276,9 +285,31 @@ class Operator:
         self.crd_problem = problem
         return problem
 
-    def _crd_check(self) -> str:
+    def _crd_problem_now(self) -> str:
         """
-        The dry run ``check_crd`` makes, and what it found.
+        What ``check_crd`` finds now: the API server's answer to its dry run
+        (``_crd_answer_now``), or, when it can't be asked, the last definite
+        answer, or with none yet a problem saying it couldn't be checked.
+        """
+        try:
+            self._crd_answer = self._crd_answer_now()
+        except (ApiError, OSError) as error:
+            log.warning("the Profile CRD couldn't be checked for spec.access: %s", error)
+
+            if self._crd_answer is None:
+                return (
+                    f"the cluster's Profile CRD couldn't be checked for spec.access ({error}): "
+                    "no profile gets an Ingress until it can be"
+                )
+
+        return self._crd_answer
+
+    def _crd_answer_now(self) -> str:
+        """
+        The dry run ``check_crd`` makes, and what the API server's answer
+        says: ``""`` when it kept the Profile's access option, and
+        ``manifests.CRD_WITHOUT_ACCESS`` when it dropped it. ``ApiError`` or
+        ``OSError`` when it couldn't be asked.
         """
         namespace = self.k8s.namespace
         probe = {
@@ -288,14 +319,7 @@ class Operator:
             "spec": {"access": CRD_CHECK_OPTION},
         }
 
-        try:
-            made = self.k8s.create(profiles_path(namespace), probe, dry_run=True)
-        except (ApiError, OSError) as error:
-            return (
-                f"the cluster's Profile CRD couldn't be checked for spec.access ({error}): "
-                "no profile gets an Ingress until it can be"
-            )
-
+        made = self.k8s.create(profiles_path(namespace), probe, dry_run=True)
         kept = ((made or {}).get("spec") or {}).get("access") == CRD_CHECK_OPTION
 
         return "" if kept else manifests.CRD_WITHOUT_ACCESS

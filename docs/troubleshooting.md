@@ -324,6 +324,25 @@ VS Code or squid image isn't where `profileDefaults` says;
 pod needs a privileged container for its Docker sidecar unless
 `docker.enabled` is `false`.
 
+### Every profile is in `Error`: its Profile CRD *couldn't be checked*
+
+While the chart has access options, the operator makes sure the cluster's
+`Profile` CRD keeps a profile's access option, by asking the API server to
+create a Profile in a dry run, which stores nothing. Until it has an
+answer, no profile gets an Ingress, and each one's status says
+`Ingresses not applied: the cluster's Profile CRD couldn't be checked for
+spec.access (…)`, with the API server's reason. When that reason is
+`admission webhook "…" does not support dry run`, a validating or mutating
+webhook on Profiles (or on everything) declares side effects other than
+`None` or `NoneOnDryRun`, and Kubernetes refuses every dry run it would
+see: give the webhook `sideEffects: None` (or `NoneOnDryRun`), or leave
+Profiles out of its rules. Once a check gets an answer, the next pass (a
+minute at most) puts the Ingresses back. After a first answer, a check
+that fails changes nothing: the last answer stands, and the admin's log
+says `the Profile CRD couldn't be checked for spec.access: …`. A status that says the CRD *is
+older than this chart* is the other case: apply the chart's CRD with
+`kubectl apply -f crds/` ([Kubernetes](kubernetes.md#running-it-day-to-day)).
+
 ### The allowlist works, but the sandbox reaches anything
 
 The cluster's network plugin (CNI) doesn't enforce NetworkPolicy. The

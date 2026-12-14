@@ -339,14 +339,18 @@ get the default. So while the chart has access options, the operator
 checks the installed CRD as it starts and at every pass: it asks the API
 server to create a Profile with an access option in a dry run, which
 stores nothing, and looks at what would have been stored. If the option
-is gone, or the check can't be made (an admission webhook that refuses
-dry runs, say), **no profile gets an Ingress**: each is in `Error`, saying
-`the cluster's Profile CRD is older than this chart (it has no
-spec.access): apply the chart's CRD with kubectl apply -f crds/`, and the
-admin UI shows admins the same on every page. Applying the CRD clears it
-at the next pass. An admin who gives a profile an access option the
-cluster drops is told so at once. Without access options nothing is
-checked.
+is gone, **no profile gets an Ingress**: each is in `Error`, saying `the
+cluster's Profile CRD is older than this chart (it has no spec.access):
+apply the chart's CRD with kubectl apply -f crds/`, and the admin UI shows
+admins the same on every page. Applying the CRD clears it at the next
+pass. A check that fails (a timeout, an API server restarting) is logged,
+and the last answer stands, so a hiccup takes no Ingress away; only until
+the first answer since the operator started does a failed check keep
+every profile without Ingresses, saying it `couldn't be checked`. An
+admission webhook that refuses dry runs makes every check fail
+([Troubleshooting](troubleshooting.md#every-profile-is-in-error-its-profile-crd-couldnt-be-checked)).
+An admin who gives a profile an access option the cluster drops is told
+so at once. Without access options nothing is checked.
 
 ## Profiles defined by the deployment
 

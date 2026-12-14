@@ -2234,12 +2234,41 @@ class AccessOptionTests(unittest.TestCase):
         self.assertEqual(operator.check_crd(), "")
         self.assertEqual(self.k8s.dry_runs, [])
 
-    def test_a_check_that_cant_be_made_fails_closed(self):
+    def test_a_check_that_fails_keeps_a_crd_that_keeps_the_option(self):
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "access": "ryan"}))
+        self.assertEqual(self.operator.check_crd(), "")
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-vscode"])
+
+        # A hiccup at the next resync: the last answer stands, and the
+        # Ingress with it.
+        self.k8s.refuse_dry_run = 503
+        self.assertEqual(self.operator.check_crd(), "")
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-vscode"])
+        self.assertNotEqual(status["phase"], "Error")
+
+    def test_a_check_that_fails_keeps_a_crd_that_drops_the_option(self):
+        self.k8s.profile_crd_lacks = {"access"}
+        self.assertEqual(self.operator.check_crd(), manifests.CRD_WITHOUT_ACCESS)
+
+        self.k8s.refuse_dry_run = 503
+        self.assertEqual(self.operator.check_crd(), manifests.CRD_WITHOUT_ACCESS, "still closed")
+
+    def test_a_check_that_has_never_been_made_fails_closed_until_it_is(self):
         self.k8s.refuse_dry_run = 400
 
-        problem = self.operator.check_crd()
-        self.assertTrue(problem.startswith("the cluster's Profile CRD couldn't be checked for spec.access"), problem)
-        self.assertIsNone(manifests.access_option({}, self.operator.inherited("test"))[0])
+        for _ in range(2):
+            problem = self.operator.check_crd()
+            self.assertTrue(
+                problem.startswith("the cluster's Profile CRD couldn't be checked for spec.access"), problem
+            )
+            self.assertIsNone(manifests.access_option({}, self.operator.inherited("test"))[0])
+
+        # The next resync gets an answer: open again.
+        self.k8s.refuse_dry_run = 0
+        self.assertEqual(self.operator.check_crd(), "")
+        self.assertEqual(manifests.access_option({}, self.operator.inherited("test"))[0].name, "developers")
 
     def test_a_default_that_isnt_an_option_leaves_every_profile_without_ingresses(self):
         self.operator = Operator(self.k8s, self.chart(default="gone"))
