@@ -65,13 +65,32 @@ POLICY_COMPONENTS = ("squid", "coredns")
 CRD_CHECK_NAME = "hardcode-crd-check-"
 CRD_CHECK_OPTION = "crd-check"
 
-# How the operator asks again while it has no answer about its CRD yet, as
-# when an upgrade of the control plane or of a node that moved it makes the
-# first ask fail: as it starts, a few more times, waiting longer each time
-# (15 seconds in all), and then, in the background, every few seconds
-# until an answer lands. Every profile is without Ingresses meanwhile.
-CRD_START_WAITS = (1.0, 2.0, 4.0, 8.0)
+# How the operator asks about its CRD, in a thread of its own from the
+# moment it starts: at once, then again after 1, 2 and 4 seconds, then every
+# 5, until an answer lands (an upgrade of the control plane or of a node
+# that moved the operator can make the first asks fail). Each ask gives up
+# after CRD_CHECK_TIMEOUT. None of it holds up start(): the gunicorn
+# worker builds the app, operator included, as it imports it, and is
+# killed and started again when that takes longer than its 30 second
+# timeout; the liveness probe gives up on /healthz after about 60 seconds
+# (every 20, three times). Starting the asks and returning takes no time.
+CRD_CHECK_WAITS = (1.0, 2.0, 4.0)
 CRD_RETRY_SECONDS = 5.0
+CRD_CHECK_TIMEOUT = 5.0
+
+# How long after it starts the operator holds every reconcile while it has
+# no answer about its CRD: nothing is applied and nothing pruned, so that a
+# blip as it starts takes no Ingress away. After it, a profile without an
+# answer fails closed, and the asks carry on. Seven asks fit in it even
+# when each takes its whole CRD_CHECK_TIMEOUT. It holds no request: the
+# admin answers /healthz throughout.
+CRD_HOLD_SECONDS = 60.0
+
+# What every profile's status says while the operator hasn't asked about
+# its CRD yet, should a reconcile get past the hold: closed until it has.
+CRD_NOT_CHECKED_YET = (
+    "the cluster's Profile CRD hasn't been checked for spec.access yet: no profile gets an Ingress until it has been"
+)
 
 
 def profiles_path(namespace: str) -> str:
@@ -202,6 +221,11 @@ class Operator:
         self.crd_problem = ""
         self._crd_answer: Optional[str] = None
 
+        # Until when reconciles wait for that answer (begin_crd_wait; None:
+        # they don't), and the profiles whose reconciles wait meanwhile.
+        self._crd_deadline: Optional[float] = None
+        self._held: set[str] = set()
+
         self._timers: dict[str, threading.Timer] = {}
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
@@ -223,14 +247,10 @@ class Operator:
         log.info("watching profiles in %s", namespace)
 
         # Before the first reconcile: a profile's Ingresses must never be
-        # made with an access option the CRD has quietly dropped. Asked
-        # again a few times while it gets no answer: until it has one, every
-        # profile goes without Ingresses.
-        self.check_crd()
-        for wait in CRD_START_WAITS:
-            if not self.crd_unknown or self.stop.wait(wait):
-                break
-            self.check_crd()
+        # made with an access option the CRD has quietly dropped. The CRD
+        # is asked about in the background, and reconciles wait for the
+        # answer meanwhile.
+        self.begin_crd_wait()
 
         watch = threading.Thread(
             target=self.k8s.watch,
@@ -247,27 +267,80 @@ class Operator:
         watch.start()
         resync.start()
 
-        # Still no answer: asked every few seconds until one lands, rather
-        # than at the next resync, a minute on.
         if self.crd_unknown:
-            threading.Thread(target=self._crd_retry_loop, daemon=True, name="crd-check").start()
+            threading.Thread(target=self._crd_check_loop, daemon=True, name="crd-check").start()
 
-    def _crd_retry_loop(self) -> None:
+    def begin_crd_wait(self) -> None:
         """
-        Ask about the CRD every ``CRD_RETRY_SECONDS`` until an answer lands,
-        then queue every profile, so that the Ingresses an answer gives
-        back come back at once.
+        Make reconciles wait for an answer about the CRD (``check_crd``),
+        for ``CRD_HOLD_SECONDS`` at most from now, while the chart has
+        access options; until a check has been made, every profile is
+        closed (``CRD_NOT_CHECKED_YET``). Nothing waits without options.
         """
-        while self.crd_unknown and not self.stop.wait(CRD_RETRY_SECONDS):
-            self.check_crd()
-
-        if self.stop.is_set():
+        if not self.crd_unknown:
             return
 
-        try:
+        self.crd_problem = CRD_NOT_CHECKED_YET
+        self._crd_deadline = self.clock() + CRD_HOLD_SECONDS
+
+    def _crd_check_loop(self) -> None:
+        """
+        Ask about the CRD (``crd_check_step``) at once, then after each of
+        ``CRD_CHECK_WAITS`` and every ``CRD_RETRY_SECONDS`` after them,
+        until an answer lands. Whatever a step raises is logged, and the
+        asks carry on.
+        """
+        waits = iter(CRD_CHECK_WAITS)
+
+        while not self.stop.is_set():
+            try:
+                answered = self.crd_check_step()
+            except Exception as error:  # noqa: BLE001 - one failed ask mustn't end the asking
+                log.error("checking the Profile CRD: %s", error)
+                answered = False
+
+            if answered or self.stop.wait(next(waits, CRD_RETRY_SECONDS)):
+                return
+
+    def crd_check_step(self) -> bool:
+        """
+        One ask about the CRD while there is no answer (``check_crd``), and
+        whether it got one. With one, the reconciles that waited go ahead
+        (``release_held``), and every profile is queued, so that what the
+        answer gives back comes back at once. Without one, once
+        ``CRD_HOLD_SECONDS`` are up, they go ahead too, closed.
+        """
+        self.check_crd()
+
+        if not self.crd_unknown:
+            self.release_held()
             self.enqueue_all()
-        except Exception as error:  # noqa: BLE001 - the resync queues them later, and this is logged
-            log.error("queueing the profiles after the CRD check: %s", error)
+            return True
+
+        if not self.holding():
+            self.release_held()
+
+        return False
+
+    def holding(self) -> bool:
+        """
+        Whether reconciles wait for an answer about the CRD: the chart has
+        access options, there has been no answer since the operator
+        started, and ``CRD_HOLD_SECONDS`` aren't up (``begin_crd_wait``).
+        """
+        return self._crd_deadline is not None and self.crd_unknown and self.clock() < self._crd_deadline
+
+    def release_held(self) -> None:
+        """
+        Queue the profiles whose reconciles waited for an answer about the
+        CRD.
+        """
+        with self._lock:
+            held = sorted(self._held)
+            self._held.clear()
+
+        for name in held:
+            self.enqueue(name)
 
     def _resync_loop(self, interval: float) -> None:
         while not self.stop.wait(interval):
@@ -323,8 +396,8 @@ class Operator:
         profile's Ingresses away, nor give them back. Only while there has
         been no definite answer since the operator started does a failed
         check fail every profile closed, saying it couldn't be checked, and
-        it is asked again soon (``CRD_START_WAITS`` as the operator starts,
-        then every ``CRD_RETRY_SECONDS``) rather than at the next resync.
+        it is asked again soon (``_crd_check_loop``) rather than at the
+        next resync.
         """
         if not manifests.access_options(self.defaults):
             problem = ""
@@ -374,7 +447,7 @@ class Operator:
             "spec": {"access": CRD_CHECK_OPTION},
         }
 
-        made = self.k8s.create(profiles_path(namespace), probe, dry_run=True)
+        made = self.k8s.create(profiles_path(namespace), probe, dry_run=True, timeout=CRD_CHECK_TIMEOUT)
         if not isinstance(made, dict):
             raise ValueError(f"the API server's answer isn't a Profile: {str(made)[:120]}")
 
@@ -420,9 +493,17 @@ class Operator:
     def reconcile_by_name(self, name: str) -> None:
         """
         Reconcile one Profile, one thread at a time, and record a failure in
-        its status.
+        its status. While the operator waits for an answer about its CRD
+        (``holding``), the profile waits too: nothing is applied or pruned,
+        and it is queued again once there is one, or the wait is up.
         """
         with self._lock:
+            # Decided under the lock that release_held takes, so that a
+            # profile held as the answer lands is released with the others.
+            if self.holding():
+                self._held.add(name)
+                return
+
             busy = name in self._inflight
             if not busy:
                 self._inflight.add(name)

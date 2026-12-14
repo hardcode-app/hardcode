@@ -87,6 +87,7 @@ class FakeK8s:
         self.refuse: dict[str, int] = {}
         self.profile_crd_lacks: set[str] = set()
         self.dry_runs: list[str] = []
+        self.dry_run_timeouts: list[float] = []
         self.refuse_dry_run: int = 0
         self.refuse_next_dry_runs: int = 0
         self._ips = 10
@@ -164,10 +165,11 @@ class FakeK8s:
             for field in self.profile_crd_lacks:
                 obj["spec"].pop(field, None)
 
-    def create(self, path: str, obj: dict, dry_run: bool = False) -> dict:
+    def create(self, path: str, obj: dict, dry_run: bool = False, timeout: float = 30) -> dict:
         stored = copy.deepcopy(obj)
         if dry_run:
             self.dry_runs.append(path)
+            self.dry_run_timeouts.append(timeout)
             if self.refuse_dry_run:
                 raise ApiError(self.refuse_dry_run, "admission webhook refused the dry run")
             if self.refuse_next_dry_runs:

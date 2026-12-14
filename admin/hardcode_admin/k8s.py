@@ -232,16 +232,17 @@ class K8s:
 
         return body
 
-    def create(self, path: str, obj: dict, dry_run: bool = False) -> dict:
+    def create(self, path: str, obj: dict, dry_run: bool = False, timeout: float = 30) -> dict:
         """
         Create an object; 409 if one of that name exists. With *dry_run*,
         the API server takes it through everything a create does (its
         defaults, its schema's pruning, admission) and answers with the
-        object as it would be stored, but stores nothing.
+        object as it would be stored, but stores nothing. *timeout* is how
+        long the answer is waited for, in seconds.
         """
         query = {"dryRun": "All"} if dry_run else None
 
-        status, body = self.request("POST", path, obj, query=query)
+        status, body = self.request("POST", path, obj, query=query, timeout=timeout)
         if status >= 300:
             raise self._error(status, body, f"POST {path}")
 

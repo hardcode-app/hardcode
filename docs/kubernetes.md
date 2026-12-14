@@ -344,12 +344,15 @@ cluster's Profile CRD is older than this chart (it has no spec.access):
 apply the chart's CRD with kubectl apply -f crds/`, and the admin UI shows
 admins the same on every page. Applying the CRD clears it at the next
 pass. A check that fails (a timeout, an API server restarting) is logged,
-and the last answer stands, so a hiccup takes no Ingress away. Only until
-the first answer since the operator started does a failed check keep
-every profile without Ingresses, saying it `couldn't be checked`: as it
-starts, the operator asks again a few times over about 15 seconds, then
-every few seconds until an answer lands, and puts the Ingresses back at
-once. An admission webhook that refuses dry runs makes every check fail
+and the last answer stands, so a hiccup takes no Ingress away. As it
+starts, the operator asks in the background at once, then after 1, 2 and
+4 seconds and every 5 after them, each ask giving up after 5 seconds; it
+applies nothing until the first answer, for a minute at most, so a blip
+as it restarts takes nothing away. Still without an answer after that
+minute, every profile is without Ingresses, saying the CRD `couldn't be
+checked`, and the asks carry on; the first answer puts the Ingresses
+back at once. An admission webhook that refuses dry runs makes every
+check fail
 ([Troubleshooting](troubleshooting.md#every-profile-is-in-error-its-profile-crd-couldnt-be-checked)).
 An admin who gives a profile an access option the cluster drops is told
 so at once. Without access options nothing is checked.

@@ -328,8 +328,9 @@ pod needs a privileged container for its Docker sidecar unless
 
 While the chart has access options, the operator makes sure the cluster's
 `Profile` CRD keeps a profile's access option, by asking the API server to
-create a Profile in a dry run, which stores nothing. Until it has an
-answer, no profile gets an Ingress, and each one's status says
+create a Profile in a dry run, which stores nothing. For its first
+minute it changes nothing while it waits for an answer; after that,
+without one, no profile gets an Ingress, and each one's status says
 `Ingresses not applied: the cluster's Profile CRD couldn't be checked for
 spec.access (…)`, with the API server's reason. When that reason is
 `admission webhook "…" does not support dry run`, a validating or mutating

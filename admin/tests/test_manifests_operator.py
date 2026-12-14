@@ -2221,13 +2221,26 @@ class AccessOptionTests(unittest.TestCase):
         self.assertEqual(self.ingresses(), ["ryan-vscode"])
         self.assertNotEqual(status["phase"], "Error")
 
-    def test_the_operator_looks_as_it_starts(self):
+    def wait_for(self, condition, seconds=10.0):
+        """
+        Wait, for *seconds* at most, until *condition* holds: for what a
+        background thread of the operator's does.
+        """
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        return condition()
+
+    def test_the_operator_asks_as_it_starts(self):
         self.k8s.profile_crd_lacks = {"access"}
 
         self.operator.start(resync_seconds=3600)
+        answered = self.wait_for(lambda: self.operator.crd_problem == manifests.CRD_WITHOUT_ACCESS)
         self.operator.stop.set()
 
-        self.assertEqual(self.operator.crd_problem, manifests.CRD_WITHOUT_ACCESS)
+        self.assertTrue(answered, self.operator.crd_problem)
+        self.assertEqual(self.k8s.dry_run_timeouts[0], operator.CRD_CHECK_TIMEOUT, "an ask of its own length")
 
     def test_without_options_nothing_is_asked(self):
         self.k8s.profile_crd_lacks = {"access"}
@@ -2278,58 +2291,145 @@ class AccessOptionTests(unittest.TestCase):
         """
         return [path for path in self.k8s.deleted if path.startswith(f"{INGRESSES}/")]
 
-    def test_a_first_failure_then_an_answer_as_it_starts_prunes_no_ingress(self):
+    def restarted(self, now):
+        """
+        A new operator, as after a restart, on the clock *now* (a one-item
+        list the test moves), waiting for its CRD's answer as start()
+        makes it, with the reconciles it queues recorded in
+        ``self.enqueued`` rather than timed.
+        """
+        restarted = Operator(self.k8s, self.defaults, clock=lambda: now[0])
+        self.enqueued = []
+        restarted.enqueue = lambda name, delay=0.3: self.enqueued.append(name)
+        restarted.begin_crd_wait()
+
+        return restarted
+
+    def with_an_ingress(self):
+        """
+        Profile ryan, with its VS Code Ingress made by an operator that had
+        its answer.
+        """
         self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "access": "ryan"}))
         self.operator.check_crd()
         self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
         self.assertEqual(self.ingresses(), ["ryan-vscode"])
 
-        # The operator moves to another node; its first ask meets an API
-        # server that is restarting.
-        restarted = Operator(self.k8s, self.defaults)
+    def test_start_returns_at_once_whatever_the_asks_take(self):
+        asking = threading.Event()
+        done = threading.Event()
+
+        def slow(path, obj, dry_run=False, timeout=30):
+            # Every ask takes its whole timeout, and longer.
+            asking.set()
+            done.wait(timeout=30)
+            raise OSError("timed out")
+
+        self.k8s.create = slow
+
+        began = time.monotonic()
+        self.operator.start(resync_seconds=3600)
+        took = time.monotonic() - began
+
+        self.assertTrue(asking.wait(timeout=5), "the ask runs, in the background")
+        problem = self.operator.crd_problem
+        self.operator.stop.set()
+        done.set()
+
+        self.assertLess(took, 1.0, "start() waits for no ask")
+        self.assertEqual(problem, operator.CRD_NOT_CHECKED_YET, "closed until it has asked")
+
+    def test_a_first_failure_then_an_answer_prunes_no_ingress(self):
+        self.with_an_ingress()
+        now = [0.0]
+        restarted = self.restarted(now)
+
+        # The first ask meets an API server that is restarting.
         self.k8s.refuse_next_dry_runs = 1
+        self.assertFalse(restarted.crd_check_step())
 
-        with mock.patch.object(operator, "CRD_START_WAITS", (0.0, 0.0)):
-            restarted.start(resync_seconds=3600)
-        restarted.stop.set()
+        # The watch's events and the resync are held, not reconciled.
+        applied = len(self.k8s.applied)
+        restarted.reconcile_by_name("ryan")
+        self.assertEqual(len(self.k8s.applied), applied, "nothing applied while it waits")
+        self.assertEqual(self.ingresses(), ["ryan-vscode"])
 
-        self.assertEqual(restarted.crd_problem, "", "asked again, and answered, as it starts")
-        self.assertEqual(len(self.k8s.dry_runs), 3)
+        # The next ask is answered: the held reconcile goes ahead, with it.
+        now[0] = 1.0
+        self.assertTrue(restarted.crd_check_step())
+        self.assertIn("ryan", self.enqueued)
 
-        restarted.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        restarted.reconcile_by_name("ryan")
         self.assertEqual(self.ingresses(), ["ryan-vscode"])
         self.assertEqual(self.ingress_deletions(), [], "never pruned")
 
-    def test_still_unknown_once_started_it_asks_every_few_seconds_until_it_knows(self):
+    def test_reconciles_are_held_then_released_by_the_first_answer(self):
         self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com"}))
-        self.k8s.refuse_next_dry_runs = 4
-        enqueued = []
-        self.operator.enqueue = lambda name, delay=0.3: enqueued.append(name)
+        self.k8s.create(PROFILES, profile("lee", {"vscodeHost": "lee.example.com"}))
+        restarted = self.restarted([0.0])
+        self.k8s.refuse_next_dry_runs = 1
 
-        with mock.patch.object(operator, "CRD_START_WAITS", (0.0, 0.0)):
-            with mock.patch.object(operator, "CRD_RETRY_SECONDS", 0.05):
-                self.operator.start(resync_seconds=3600)
-                self.assertTrue(self.operator.crd_unknown, "three asks as it started, none answered")
-                self.assertIn("couldn't be checked", self.operator.crd_problem)
+        self.assertFalse(restarted.crd_check_step())
+        for name in ("ryan", "lee"):
+            restarted.reconcile_by_name(name)
 
-                deadline = time.monotonic() + 10
-                while not enqueued and time.monotonic() < deadline:
-                    time.sleep(0.02)
+        self.assertTrue(restarted.holding())
+        self.assertEqual(self.ingresses(), [], "none made meanwhile")
+        self.assertEqual(self.enqueued, [])
 
-        self.operator.stop.set()
+        self.assertTrue(restarted.crd_check_step())
+        self.assertFalse(restarted.holding())
+        self.assertEqual(sorted(set(self.enqueued)), ["lee", "ryan"], "the held ones, and every profile")
 
-        self.assertEqual(self.operator.crd_problem, "", "answered by the background asks")
-        self.assertEqual(enqueued, ["ryan"], "every profile queued at once, with its Ingresses back")
+    def test_at_the_deadline_an_unknown_answer_fails_closed(self):
+        self.with_an_ingress()
+        now = [0.0]
+        restarted = self.restarted(now)
+        self.k8s.refuse_dry_run = 503
+
+        self.assertFalse(restarted.crd_check_step())
+        restarted.reconcile_by_name("ryan")
+        self.assertEqual(self.ingresses(), ["ryan-vscode"], "held, not pruned, within the wait")
+
+        # The wait is up, and still no answer: the held reconcile goes ahead,
+        # closed, and the asks carry on.
+        now[0] = operator.CRD_HOLD_SECONDS
+        self.assertFalse(restarted.crd_check_step())
+        self.assertEqual(self.enqueued, ["ryan"])
+        self.assertFalse(restarted.holding())
+
+        status = restarted.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), [])
+        self.assertIn("couldn't be checked for spec.access", status["message"])
+
+    def test_the_asks_survive_whatever_one_raises(self):
+        restarted = self.restarted([0.0])
+        asks = []
+        check = restarted.check_crd
+
+        def failing_once():
+            asks.append(1)
+            if len(asks) == 1:
+                raise RuntimeError("something nobody expected")
+            return check()
+
+        restarted.check_crd = failing_once
+
+        with mock.patch.object(operator, "CRD_CHECK_WAITS", (0.0,)):
+            restarted._crd_check_loop()
+
+        self.assertEqual(len(asks), 2, "asked again after the exception")
+        self.assertEqual(restarted.crd_problem, "")
 
     def test_an_answer_that_isnt_a_profile_or_is_cut_short_is_no_answer(self):
         self.assertEqual(self.operator.check_crd(), "")
 
         answers = {
-            "a body that isn't JSON": lambda path, obj, dry_run=False: "<html>Bad Gateway</html>",
-            "a list": lambda path, obj, dry_run=False: [],
+            "a body that isn't JSON": lambda path, obj, dry_run=False, timeout=30: "<html>Bad Gateway</html>",
+            "a list": lambda path, obj, dry_run=False, timeout=30: [],
         }
 
-        def cut_short(path, obj, dry_run=False):
+        def cut_short(path, obj, dry_run=False, timeout=30):
             raise http.client.IncompleteRead(b"{")
 
         answers["a read cut short"] = cut_short
@@ -2338,12 +2438,9 @@ class AccessOptionTests(unittest.TestCase):
             self.k8s.create = create
             self.assertEqual(self.operator.check_crd(), "", f"{case}: the last answer stands")
 
-            fresh = Operator(self.k8s, self.defaults)
-            with mock.patch.object(operator, "CRD_START_WAITS", ()):
-                fresh.start(resync_seconds=3600)
-            fresh.stop.set()
-
-            self.assertIn("couldn't be checked", fresh.crd_problem, f"{case}: no answer yet, closed")
+            restarted = self.restarted([0.0])
+            self.assertFalse(restarted.crd_check_step(), f"{case}: no answer, and nothing raised")
+            self.assertIn("couldn't be checked", restarted.crd_problem, f"{case}: no answer yet, closed")
 
     def test_a_default_that_isnt_an_option_leaves_every_profile_without_ingresses(self):
         self.operator = Operator(self.k8s, self.chart(default="gone"))
