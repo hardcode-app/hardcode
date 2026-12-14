@@ -1227,6 +1227,11 @@ td.actions {
   box-shadow: none;
 }
 
+/* The dialog for the Docker daemon's clean-up: as wide as the limits'. */
+.modal-card.prune-card {
+  width: 520px;
+}
+
 /* The logs dialog: wide and tall, the log scrolling inside it. */
 .modal-card.logs-card {
   width: min(1100px, 92vw);

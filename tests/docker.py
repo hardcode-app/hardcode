@@ -20,9 +20,11 @@ build step the profile's proxy CA.
    bundle paths are hostile symlinks, a FIFO and a huge file; read-only
    containers, the container's own mounts, exec, opting out,
    update-ca-certificates in a build, and Java's proxy settings.
-4. The daemon: the sidecar started as compose.yaml starts it, the same
-   images loaded into it, and docker run, exec and build there. This
-   needs a Docker daemon that can run rootless Docker in a container. A
+4. The daemon: the sidecar started as compose.yaml starts it (its
+   clean-up's loop first, tini a subreaper), the same images loaded into
+   it, and docker run, exec and build there; then the clean-up's loop
+   with its hour cut to seconds, and what the clean-up removes and keeps.
+   This needs a Docker daemon that can run rootless Docker in a container. A
    rootless daemon can't (the kernel refuses the nested user namespace's
    id map, for Docker's own image as for this one): there the section says
    so and is skipped.
@@ -38,7 +40,9 @@ import re
 import secrets
 import subprocess
 import tarfile
+import time
 from pathlib import Path
+from typing import Optional
 
 import harness
 from harness import FIXTURES, ROOT, Docker, Suite
@@ -72,6 +76,9 @@ SECURITY = [
 ]
 COMPOSE_SETTINGS = [
     "build: ./images/docker",
+    'TINI_SUBREAPER: "1"',
+    "    entrypoint:\n      - sh\n      - -c\n      - |\n",
+    "      - docker-prune\n      - ${DOCKER_PRUNE_HOURS:-24}\n",
     "apparmor=${DOCKER_APPARMOR_PROFILE:-rootlesskit}",
     "seccomp=unconfined",
     "systempaths=unconfined",
@@ -116,6 +123,23 @@ MOUNT_POINTS = {
     "dev/pts",
     "dev/shm",
 }
+
+
+def compose_entrypoint() -> list[str]:
+    """
+    The sidecar's entrypoint as compose.yaml has it, as Compose runs it:
+    each $$ a $, and the clean-up's hours compose.yaml's default. Its
+    script is the clean-up's loop, then Docker's own entrypoint.
+    """
+    # PyYAML comes from the build image; imported here because this file
+    # first runs on the workstation, to get into the image.
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    entrypoint = compose["services"]["docker"]["entrypoint"]
+    hours = re.sub(r"^\$\{[A-Z_]+:-(.*)\}$", r"\1", entrypoint[-1])
+
+    return [part.replace("$$", "$") for part in entrypoint[:-1]] + [hours]
 
 
 def wrapper_constant(name: str) -> str:
@@ -526,22 +550,34 @@ class Sidecar:
         self.volume = volume
         self.mounts = mounts
 
-    def start(self, suite: Suite, network: str, environment: tuple[str, ...] = ()) -> None:
+    def start(
+        self,
+        suite: Suite,
+        network: str,
+        environment: tuple[str, ...] = (),
+        entrypoint: Optional[list[str]] = None,
+    ) -> None:
         """
-        Start it (again: its images stay in the volume) and wait for its daemon.
+        Start it (again: its images stay in the volume) and wait for its
+        daemon: with compose.yaml's entrypoint (or *entrypoint*), the
+        clean-up's loop first, and tini a subreaper.
         """
+        entrypoint = entrypoint or compose_entrypoint()
+
         harness.run(["docker", "rm", "--force", self.name])
 
         arguments = ["docker", "run", "--detach", "--name", self.name, "--network", network, "--hostname", "docker"]
         arguments += ["--memory", "3g", "--memory-swap", "3g", "--pids-limit", "2048", *SECURITY]
         arguments += ["--env", "DOCKER_TLS_CERTDIR=/certs", "--env", "DOCKER_TLS_SAN=DNS:docker"]
+        arguments += ["--env", "TINI_SUBREAPER=1"]
         for variable in environment:
             arguments += ["--env", variable]
         arguments += ["--volume", f"{self.volume}:/home/rootless/.local/share/docker"]
         for mount in self.mounts:
             arguments += ["--volume", mount]
+        arguments += ["--entrypoint", entrypoint[0]]
 
-        started = harness.run([*arguments, SIDECAR_IMAGE])
+        started = harness.run([*arguments, SIDECAR_IMAGE, *entrypoint[1:]])
         suite.require("the sidecar starts", started.ok, started.text)
 
         ready = harness.wait_until(lambda: self.docker("info").ok, timeout=180, interval=2)
@@ -726,6 +762,7 @@ def check_daemon(suite: Suite, docker: Docker, scratch: Path, tls: Path, proxy_c
         check_update_ca_certificates(suite, sidecar, host, proxy, certificate_line(tls / "company.crt"))
         check_bundles_go(suite, sidecar)
         check_java_proxy(suite, sidecar, network)
+        check_clean_up(suite, sidecar, network)
     finally:
         harness.run(["docker", "rm", "--force", sidecar.name])
         harness.run(["docker", "volume", "rm", "--force", volume])
@@ -949,6 +986,113 @@ def check_java_proxy(suite: Suite, sidecar: Sidecar, network: str) -> None:
         input=dockerfile,
     )
     suite.check("and a build step's", "-Dhttps.proxyHost=proxy.test" in built.text, built.tail(20))
+
+
+def check_clean_up(suite: Suite, sidecar: Sidecar, network: str) -> None:
+    """
+    The daemon's clean-up of unused images and build cache: its loop beside
+    the daemon, with the hour cut to seconds, through the daemon's socket,
+    each run logged, and nothing the suite loaded today removed; tini
+    reaping what containers leave; then the clean-up's two commands, with
+    their hours cut to a second, removing the images no container uses and
+    the build cache, and keeping a stopped container's image, the
+    container, a volume and a network.
+    """
+    suite.section("the daemon's clean-up of unused images and build cache")
+
+    # The loop's hour, as five seconds: the entrypoint as compose.yaml has
+    # it otherwise, which takes compose.yaml's default, 24 hours.
+    entrypoint = compose_entrypoint()
+    script = entrypoint[2]
+    hour = "while sleep 3600; do"
+    suite.require("the clean-up's loop waits an hour", script.count(hour) == 1 and entrypoint[-1] == "24", script)
+    entrypoint[2] = script.replace(hour, "while sleep 5; do")
+    sidecar.start(suite, network, entrypoint=entrypoint)
+
+    def logs() -> str:
+        return harness.run(["docker", "logs", sidecar.name]).text
+
+    expected = [
+        "[prune] images unused for 24 hours removed: Total reclaimed space:",
+        "[prune] build cache unused for 24 hours removed: Total:",
+    ]
+    ran = harness.wait_until(lambda: all(line in logs() for line in expected), timeout=60, interval=2)
+    suite.check("every hour, it cleans up images, then build cache, and says so", ran, logs()[-3000:])
+    suite.check("tini doesn't warn that it can't reap", "Tini is not running as PID 1" not in logs(), logs()[-3000:])
+
+    processes = harness.run(["docker", "exec", sidecar.name, "ps", "-o", "pid,stat,args"])
+    lines = [line.strip() for line in processes.text.splitlines()]
+    suite.check(
+        "the loop runs beside the daemon, whose rootlesskit is still the container's first process",
+        any(line.startswith("1 ") and "rootlesskit" in line for line in lines)
+        and any("sleep 5" in line for line in lines),
+        processes.text,
+    )
+
+    loaded = [f"hc-docker-test/{name}:latest" for name in IMAGES]
+    listed = sidecar.docker("images", "--format", "{{.Repository}}:{{.Tag}}").text.split()
+    suite.check(
+        "nothing pulled or loaded within 24 hours is removed",
+        all(image in listed for image in loaded),
+        " ".join(listed),
+    )
+
+    # Containers that exited leave their shims to tini, which reaps them.
+    for _ in range(3):
+        sidecar.docker("run", "--rm", "--network", "none", "hc-docker-test/alpine:latest", "true")
+    states = harness.run(["docker", "exec", sidecar.name, "ps", "-o", "stat"]).text.split()
+    suite.check("containers that exited leave no zombies", "Z" not in [state[:1] for state in states], " ".join(states))
+
+    # The clean-up's two commands, as the script runs them, with their
+    # hours cut to a second.
+    command = 'docker "$1" prune --all --force --filter "until=${hours}h"'
+    runs = "prune image images" in script and 'prune builder "build cache"' in script
+    suite.require("the script runs docker image prune and builder prune", command in script and runs, script)
+
+    sidecar.docker("create", "--name", "hc-kept", "hc-docker-test/alpine:latest", "true")
+    sidecar.docker("volume", "create", "hc-kept")
+    sidecar.docker("network", "create", "hc-kept")
+    built = sidecar.docker(
+        "build",
+        "--tag",
+        "hc-built:latest",
+        "--file",
+        "-",
+        "/context",
+        input="FROM hc-docker-test/debian:latest\nRUN echo built > /built\n",
+    )
+    suite.require("an image is built, which leaves build cache", built.ok, built.tail(20))
+
+    # Older than the second the commands are given.
+    time.sleep(2)
+    cleaned = {}
+    for what in ("image", "builder"):
+        cleaned[what] = sidecar.docker(what, "prune", "--all", "--force", "--filter", "until=1s")
+        suite.check(f"docker {what} prune --all runs", cleaned[what].ok, cleaned[what].text)
+
+    listed = sidecar.docker("images", "--format", "{{.Repository}}:{{.Tag}}").text.split()
+    unused = [f"hc-docker-test/{name}:latest" for name in IMAGES if name != "alpine"] + ["hc-built:latest"]
+    suite.check(
+        "images no container uses are removed, the one a stopped container uses is kept",
+        "hc-docker-test/alpine:latest" in listed and not any(image in listed for image in unused),
+        " ".join(listed),
+    )
+    kept = [
+        sidecar.docker("container", "inspect", "hc-kept").ok,
+        sidecar.docker("volume", "inspect", "hc-kept").ok,
+        sidecar.docker("network", "inspect", "hc-kept").ok,
+    ]
+    suite.check("the container, the volume and the network are kept", all(kept), str(kept))
+
+    # The build's own cache, reached through the daemon's socket and
+    # removed. (Records of the images just removed can still be listed
+    # right after: they aren't what this checks.)
+    reclaimed = re.findall(r"^Total:\s*(\S+)$", cleaned["builder"].text, re.MULTILINE)
+    suite.check(
+        "docker builder prune removes the daemon's build cache",
+        bool(reclaimed) and reclaimed[-1] != "0B",
+        cleaned["builder"].tail(20),
+    )
 
 
 def body(suite: Suite) -> None:

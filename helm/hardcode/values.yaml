@@ -105,16 +105,17 @@ profileDefaults:
     image: docker:29.9.2-dind-rootless@sha256:ae083cc7de51e7a8e5a597f8fb774ca7914c408a95fc0f1477826a913479518a
     size: 30Gi
     storageClass: ""
-    # Nothing removes the daemon's images by itself, so its volume fills
-    # up over time. A number of hours (e.g. 24) has the sidecar prune every
-    # hour what its daemon has had for longer than that and nothing uses:
-    # stopped containers (with any files they kept outside a volume),
-    # unused networks, images no container uses, the build cache (docker
-    # system prune --all --filter until=<hours>h). Volumes stay, and so do
-    # the images of running containers. A whole number, 1 or more; empty:
-    # nothing is pruned. Only the chart sets it; a change restarts every
-    # profile's VS Code pod.
-    pruneHours: ""
+    # Clean up unused Docker images and build cache after this many hours:
+    # every hour, each Docker sidecar removes the images no container uses
+    # (running or stopped) that were built or pulled longer ago than that,
+    # and the build cache unused that long. Never containers, volumes or
+    # networks. An image someone built and hasn't run goes too, and is
+    # built again when next needed. Nothing else removes them, and the
+    # daemon's volume would fill up. A whole number of hours from 1 to
+    # 8760; 0, empty or null: never. A profile can set its own
+    # (spec.docker.pruneHours, 0 for never). A change restarts the VS Code
+    # pod of every profile that takes this one.
+    pruneHours: 24
   coredns:
     image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
   # The CPU and memory every container the operator creates asks for and is

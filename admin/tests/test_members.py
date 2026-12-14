@@ -166,6 +166,8 @@ class OwnProfilesTests(MemberTestCase):
             ("vscodeHost", "mine.example.com"),
             ("home", {"size": "100Gi"}),
             ("docker", {"enabled": True}),
+            ("docker", {"pruneHours": 0}),
+            ("docker", {"pruneHours": None}),
             ("resources", {"limits": {"memory": "64Gi"}}),
             ("memoryLimit", {"vscode": "64Gi"}),
             ("env", {"X": "1"}),
@@ -178,7 +180,12 @@ class OwnProfilesTests(MemberTestCase):
             self.assertIn(f"only an admin can change {field}", response.json["error"])
 
         self.assertNotIn("image", self.stored_spec("mine"))
+        self.assertNotIn("docker", self.stored_spec("mine"))
         self.assertEqual(self.stored_spec("mine")["owner"], MEMBER_EMAIL)
+
+        # What an admin decides, they see: the Docker sidecar's clean-up in its words.
+        prune = member.get("/api/profiles/mine").json["prune"]
+        self.assertEqual(prune["words"], "Unused Docker images and build cache are kept", "this chart has none")
 
     def test_a_member_makes_as_many_profiles_as_their_rights_allow(self):
         member = self.member(profiles=2)

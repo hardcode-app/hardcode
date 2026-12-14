@@ -658,6 +658,50 @@ def check_docker_daemon(suite: Suite, home: Home) -> None:
     suite.expect("docker on", hc("docker", "on"), r"docker on")
     suite.check("the docker service is back", "docker" in services())
 
+    check_docker_clean_up(suite, home)
+
+
+def check_docker_clean_up(suite: Suite, home: Home) -> None:
+    """
+    The Docker daemon's clean-up of unused images and build cache, as the
+    real ``docker compose config`` resolves the ``.env`` the command
+    writes: compose.yaml's default 24 hours handed to the daemon's
+    wrapper, the profile's own, off as 0, and the default back, which
+    leaves the ``.env`` as it was.
+    """
+    hc = home.hardcode
+    resolved_file = home.root.parent / "clean-up.json"
+
+    def hours() -> str:
+        """
+        The hours compose.yaml hands the Docker daemon's wrapper, last in
+        its entrypoint; "" when Compose can't resolve the files.
+        """
+        output = hc("compose", "config", "--format", "json", "--output", resolved_file)
+        if not output.ok:
+            return ""
+        docker = json.loads(resolved_file.read_text(encoding="utf-8"))["services"]["docker"]
+        return str(docker["entrypoint"][-1])
+
+    def stored() -> list[str]:
+        """
+        The setting the profile's .env has, if it has it.
+        """
+        return re.findall(r"^DOCKER_PRUNE_HOURS=.*$", home.profile_file("default", ".env"), re.MULTILINE)
+
+    suite.expect("docker prune says the default", hc("docker", "prune"), r"after 24 hours \(the default\)")
+    suite.check("the daemon is handed 24 hours by default", hours() == "24", hours())
+
+    suite.expect("docker prune 72", hc("docker", "prune", "72"), r"after 72 hours")
+    suite.check("...in the .env, and handed to the daemon", stored() == ["DOCKER_PRUNE_HOURS=72"] and hours() == "72")
+
+    suite.expect("docker prune off", hc("docker", "prune", "off"), r"are kept")
+    suite.check("...is 0", stored() == ["DOCKER_PRUNE_HOURS=0"] and hours() == "0", str(stored()))
+    suite.expect_failure("hours that aren't any are refused", hc("docker", "prune", "9000"), r"from 1 to 8760")
+
+    suite.expect("docker prune 24", hc("docker", "prune", "24"), r"after 24 hours")
+    suite.check("...the default, out of the .env again", stored() == [] and hours() == "24", str(stored()))
+
 
 def check_languages(suite: Suite, home: Home) -> None:
     hc = home.hardcode

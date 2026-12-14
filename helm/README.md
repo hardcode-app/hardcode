@@ -115,8 +115,8 @@ See [values.yaml](hardcode/values.yaml); every key is commented. The main
 ones: `admin.email`/`admin.password` (or `admin.existingSecret`),
 `admin.image`, `admin.ingress`, `admin.url` and `admin.smtp` (the admins'
 emails about members' requests), `profileDefaults.*` (images, sizes, docker,
-`docker.pruneHours` to have every Docker sidecar prune what has been
-unused that long, network policy, Ingress class for profiles with a VS
+`docker.pruneHours`: after how many hours every Docker sidecar cleans up
+unused images and build cache, 24 by default, network policy, Ingress class for profiles with a VS
 Code host, `vscodeHostTemplate` to name every profile's host from its
 name, `forwardHostTemplate` and `forwards` for forwards, and
 `networkPolicy.ingressFrom` for who may reach the VS Code pods), and

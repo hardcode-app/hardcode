@@ -191,6 +191,16 @@ spec:
                     image: { type: string, description: The Docker sidecar's image (defaults to the operator's profileDefaults.docker.image). }
                     size: { type: string }
                     storageClass: { type: string }
+                    pruneHours:
+                      type: integer
+                      minimum: 0
+                      maximum: 8760
+                      description: >-
+                        Clean up unused Docker images and build cache after this many hours: every
+                        hour the sidecar removes the images no container uses that were built or
+                        pulled longer ago, and the build cache unused that long; never containers,
+                        volumes or networks. 0: never. Unset: the chart's
+                        profileDefaults.docker.pruneHours (24 by default).
                 coredns:
                   type: object
                   properties:

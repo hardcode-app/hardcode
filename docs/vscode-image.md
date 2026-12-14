@@ -273,6 +273,15 @@ row of the app's Overview.
 - **Pushing images isn't possible**: the container registries are
   read-only on the allowlist.
 - **Testcontainers** works: `TESTCONTAINERS_HOST_OVERRIDE=docker` is set.
+- **Unused images and build cache are cleaned up** after 24 hours: every
+  hour, the daemon removes the images no container uses (running or
+  stopped) that were built or downloaded more than 24 hours ago, and the
+  build cache not used for that long. Containers, volumes and networks
+  are never removed. An image you built and haven't run since goes too,
+  so build it again (or keep a stopped container of it with `docker
+  create`) when you need it. `hardcode docker prune` (or the app's
+  Limits card) changes the hours or switches it off; on Kubernetes, the
+  profile's Settings tab in the admin.
 
 ## Devices of your computer
 

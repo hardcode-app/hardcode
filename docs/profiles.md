@@ -147,6 +147,25 @@ a container has no memory limit the app's header says **weakened: no
 memory limit**. Give it a limit again the same way. The number of
 processes always has a limit.
 
+**Docker's clean-up.** Images and build cache pile up in the Docker
+daemon's storage, so every hour it cleans up what has been unused for 24
+hours: the images no container uses (running or stopped) that were built
+or downloaded more than 24 hours ago, and the build cache not used for
+that long. It never removes containers, volumes or networks. The one
+surprise: an image you built and haven't run since goes too, and is
+built again when you next need it. The **Docker clean-up** row on the
+**Limits** card switches it off or on, and *change* sets the hours; with
+the command:
+
+```sh
+hardcode docker prune                            # the profile's setting
+hardcode docker prune 72                         # after 72 hours instead
+hardcode docker prune off                        # never
+```
+
+The Docker daemon restarts with it a few seconds later (its containers
+stop as it restarts).
+
 ## Change every profile at once
 
 `--all` makes one change in every profile, and reports on each:
@@ -293,6 +312,7 @@ Every setting a profile's `.env` can hold, with its default:
 | `VSCODE_DEFAULT_FOLDER` | empty (the home folder) | The folder VS Code opens when the address doesn't name one. |
 | `DEV_USER`, `DEV_UID`, `DEV_GID` | `dev`, `1000`, `1000` | The user inside the sandbox. Match your own user and group ids (`id -u`, `id -g`) if you mount folders; the Docker daemon always runs as 1000, so with other values its containers see those files as owned by "nobody". |
 | `ENABLE_DOCKER` | `true` | The Docker daemon beside VS Code. On only when exactly `true` (or unset). `false` leaves it out entirely: nothing privileged runs for the profile, and there is no `docker` inside. `hardcode docker on` and `off` write it. |
+| `DOCKER_PRUNE_HOURS` | `24` | Clean up unused Docker images and build cache after this many hours: every hour, the Docker daemon removes the images no container uses (running or stopped) that were built or downloaded longer ago than that, and the build cache not used for that long. It never removes containers, volumes or networks. An image you built and haven't run since goes too, and is built again when you next need it. `0`: never, and the daemon's volume keeps growing. `hardcode docker prune` and the switch on the app's Limits card write it. |
 | `DOCKER_JAVA_PROXY` | `false` | `true` lets Java programs in Docker containers and image builds reach the internet. It's off by default because Java then prints an extra line each time it starts. |
 | `VSCODE_MEMORY`, `DOCKER_MEMORY` | `8g`, `4g` | Hard memory limits on the VS Code container and on the Docker daemon (its containers count against it), with no swap on top: a size such as `16g` or `1536m`, at least `512m`. `0` is no limit, which weakens the sandbox ([memory and processes](#memory-and-processes)). The proxy (512m), the DNS server (128m) and the gateway (64m) have fixed limits. `hardcode limit` writes them. |
 | `VSCODE_PIDS`, `DOCKER_PIDS` | `4096`, `2048` | How many processes each may run, from 512 to 4194304. `hardcode limit` writes them. |

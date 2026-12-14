@@ -171,16 +171,17 @@ spec:
             {{- fail "profileDefaults.builtInResources is true or false" }}
             {{- end }}
             {{- /*
-              The Docker sidecar's prune: empty (or null) for none, else a
-              number of hours, whole and 1 or more. A number from a values
-              file is a float to Helm (24 prints as 24), one from --set an
-              int; a quoted "24" is refused, as the operator would ignore it.
+              The Docker sidecar's clean-up: empty, null or 0 for never,
+              else a whole number of hours up to 8760. A number from a
+              values file is a float to Helm (24 prints as 24), one from
+              --set an int; a quoted "24" is refused, as it would be in a
+              profile.
             */}}
             {{- $pruneHours := .Values.profileDefaults.docker.pruneHours }}
             {{- if and (not (kindIs "invalid" $pruneHours)) (ne (toString $pruneHours) "") }}
             {{- $number := or (kindIs "int64" $pruneHours) (kindIs "float64" $pruneHours) }}
-            {{- if not (and $number (regexMatch "^[1-9][0-9]*$" (toString $pruneHours))) }}
-            {{- fail "profileDefaults.docker.pruneHours is a whole number of hours, 1 or more (e.g. 24), or empty for no pruning" }}
+            {{- if not (and $number (regexMatch "^[0-9]+$" (toString $pruneHours)) (le (float64 $pruneHours) 8760.0)) }}
+            {{- fail "profileDefaults.docker.pruneHours is a whole number of hours from 1 to 8760 (e.g. 24), or 0 or empty for no clean-up" }}
             {{- end }}
             {{- end }}
             {{- /*

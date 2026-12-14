@@ -32,6 +32,7 @@ from . import (
     override,
     packages,
     profiles,
+    prune,
     stack,
     version_text,
     yamlio,
@@ -62,6 +63,7 @@ hardcode [-p NAME | --all] [--json] [--config DIR] <command> [args]
   forward <port> [vscode|docker] [target]                              unforward <port>
   mount <local> <remote> [--ro]  (--all)                             unmount <remote>  (--all)
   docker on|off  (--all)    the Docker daemon beside the VS Code container (off: nothing privileged, no docker)
+  docker prune [HOURS|off]  (--all)  clean up unused Docker images and build cache after HOURS (24 unless set)
   devices                 this computer's devices the VS Code container may use (kvm, gpu, nvidia), on or off
   device on|off <name> [--yes]  switch one on (it weakens the sandbox: asks first, or --yes) or off
   limits                  the memory and process limits of the VS Code container and the Docker daemon
@@ -92,6 +94,7 @@ USER_ERRORS = (
     home.HomeError,
     stack.StackError,
     profiles.ProfileError,
+    prune.PruneError,
     allowlist.AllowlistError,
     override.OverrideError,
     langs.LangError,
@@ -804,7 +807,45 @@ def cmd_extension(app: App, args: argparse.Namespace) -> int:
 
 
 def cmd_docker(app: App, args: argparse.Namespace) -> int:
+    """
+    docker on and docker off; and docker prune: how long the Docker daemon
+    keeps unused images and build cache before it cleans them up, or with
+    a number of hours (or off), a change of it.
+    """
+    if args.state == "prune":
+        if args.hours is None:
+            return _show_prune(app, args)
+
+        return _for_each(app, args, lambda ops: ops.set_prune(args.hours))
+
+    if args.hours is not None:
+        raise CommandError(f"docker {args.state} takes nothing more: hardcode docker {args.state}")
+
     return _for_each(app, args, lambda ops: ops.set_docker(args.state == "on"))
+
+
+def _show_prune(app: App, args: argparse.Namespace) -> int:
+    """
+    docker prune without hours: the setting of the profile (or, with
+    ``--all``, of each), its default, and how to change it.
+    """
+    found = {}
+    for name in app.targets(args.profile, args.all):
+        ops = app.ops(name)
+        found[name] = {**ops.prune(), "docker": ops.compose.docker_enabled()}
+
+    if app.json_output:
+        app.out(json.dumps(found if args.all else found[args.profile], indent=2))
+        return 0
+
+    for name, setting in found.items():
+        prefix = f"[{name}] " if args.all else ""
+        default = " (the default)" if setting["hours"] == setting["default"] else ""
+        off = "; the Docker daemon is off" if not setting["docker"] else ""
+        app.out(f"{prefix}{setting['words']}{default}{off}")
+
+    app.out(f"hardcode docker prune HOURS (1 to {prune.MAX_HOURS}) or off changes it")
+    return 0
 
 
 def cmd_devices(app: App, args: argparse.Namespace) -> int:
@@ -1155,6 +1196,7 @@ def cmd_show(app: App, args: argparse.Namespace) -> int:
     app.out("forwards:  " + (", ".join(forwards) or "none"))
     app.out("mounts:    " + (", ".join(mounts) or "none"))
     app.out("docker:      " + ("on" if state["docker"] else "off (no Docker daemon; nothing privileged)"))
+    app.out("cleanup:   " + state["prune"]["words"])
     app.out("devices:   " + (f"{', '.join(devices_on)} (each weakens the sandbox)" if devices_on else "none"))
     app.out("limits:    " + "; ".join(limit_words))
 
@@ -1409,9 +1451,15 @@ def _add_image_commands(sub) -> None:
     image.set_defaults(func=cmd_image)
 
     docker = sub.add_parser(
-        "docker", help="the Docker daemon beside the VS Code container: on, or off for a harder sandbox"
+        "docker",
+        help="the Docker daemon beside the VS Code container: on, or off for a harder sandbox; prune: its clean-up",
     )
-    docker.add_argument("state", choices=["on", "off"])
+    docker.add_argument("state", choices=["on", "off", "prune"])
+    docker.add_argument(
+        "hours",
+        nargs="?",
+        help=f"with prune: clean up unused images and build cache after this many hours (1 to {prune.MAX_HOURS}), or off",
+    )
     docker.set_defaults(func=cmd_docker)
 
     rebuild = sub.add_parser("rebuild", help="rebuild the VS Code image and recreate the container")

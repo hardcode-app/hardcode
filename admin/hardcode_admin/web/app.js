@@ -1214,7 +1214,7 @@ function ownerOptions(selected) {
   return nobody + gone + people;
 }
 
-/** An admin's settings of a profile: who owns it, its image, its host, its home volume, its Docker sidecar and the memory limits. */
+/** An admin's settings of a profile: who owns it, its image, its host, its home volume, its Docker sidecar and its clean-up, and the memory limits. */
 function adminSettings(profile) {
   const spec = profile.spec;
   const effective = spec.effective;
@@ -1224,6 +1224,7 @@ function adminSettings(profile) {
       <div class="k">VS Code host (Ingress)</div><div>${hostSetting(profile)}</div>
       <div class="k">Home volume</div><div><input type="text" class="mono" id="st-home" value="${esc((spec.home && spec.home.size) || '')}" placeholder="${esc(effective.home.size)}" style="width:120px"> <span class="muted small">(an existing volume is grown when its StorageClass allows; it can't shrink)</span></div>
       <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
+      <div class="k">Docker clean-up</div><div>${pruneSetting(profile)}</div>
       <div class="k">VS Code memory limit</div><div>${memoryLimitField(profile, 'vscode')}</div>
       <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>`;
 }
@@ -1245,6 +1246,28 @@ function hostSetting(profile) {
   const note = effective.vscodeHostNote ? `<div class="muted small">${esc(effective.vscodeHostNote)}</div>` : '';
 
   return `<span class="mono small">${esc(address)}</span> <span class="muted small">(the cluster names every profile's host)</span>${note}`;
+}
+
+/**
+ * The Docker sidecar's clean-up of unused images and build cache in the
+ * settings, in the words of the command and the app: ticked, after the
+ * hours in the box, the profile's own, or, with the box left empty, the
+ * cluster's default, which the placeholder and the note show; unticked,
+ * they are kept. Sent only when it changes (changedPruneHours).
+ */
+function pruneSetting(profile) {
+  const prune = profile.prune;
+  const docker = profile.spec.docker || {};
+  const own = docker.pruneHours > 0 ? String(docker.pruneHours) : '';
+  const on = prune.hours > 0;
+
+  const unit = prune.default === 1 ? 'hour' : 'hours';
+  const fallback = prune.default > 0 ? `${prune.default} ${unit}` : 'never';
+
+  const tick = `<label class="check"><input type="checkbox" id="st-prune" ${on ? 'checked' : ''}> Clean up unused Docker images and build cache after</label>`;
+  const box = `<input type="text" class="mono" id="st-prune-hours" value="${esc(own)}" placeholder="${esc(prune.default || '')}" inputmode="numeric" style="width:70px" ${on ? '' : 'disabled'}>`;
+
+  return `<div class="prune-setting">${tick}<span>${box} hours</span><span class="muted small">(empty: the cluster's default, ${esc(fallback)})</span></div>`;
 }
 
 /** A container's memory limit as the operator gives it (*container*: vscode, docker); '' for none. */
@@ -1280,6 +1303,7 @@ function memberSettings(profile) {
       <div class="k">VS Code host</div><div class="mono small">${esc(host)}</div>
       <div class="k">Home volume</div><div class="mono small">${esc(effective.home.size)}</div>
       <div class="k">Docker sidecar</div><div class="small">${effective.docker.enabled ? 'on' : 'off'}</div>
+      <div class="k">Docker clean-up</div><div class="small">${esc(profile.prune.words)}</div>
       <div class="k">Memory limits</div><div class="small">VS Code container <span class="mono">${esc(memoryLimitOf(profile, 'vscode') || 'none')}</span>, Docker sidecar <span class="mono">${esc(memoryLimitOf(profile, 'docker') || 'none')}</span></div>
       <div class="k"></div><div class="muted small">An admin decides these.</div>`;
 }
@@ -2070,6 +2094,33 @@ function changedMemoryLimits() {
 }
 
 /**
+ * The Docker sidecar's clean-up as PATCH /api/profiles/<name> takes it
+ * (docker.pruneHours): a number of hours, 0 for never, or null for the
+ * cluster's default; undefined when the form has it as it was drawn. Hours
+ * that aren't a whole number go as they were typed, and the API says what
+ * it takes.
+ */
+function changedPruneHours() {
+  const on = $('#st-prune');
+  const box = $('#st-prune-hours');
+  const hours = box.value.trim();
+
+  if (on.checked === on.defaultChecked && hours === box.defaultValue) {
+    return undefined;
+  }
+
+  if (!on.checked) {
+    return 0;
+  }
+
+  if (!hours) {
+    return null;
+  }
+
+  return /^\d+$/.test(hours) ? Number(hours) : hours;
+}
+
+/**
  * Ask before taking the memory limit away from the containers *names*
  * says: what that lets code in the sandbox do. Resolves to the answer.
  */
@@ -2280,12 +2331,23 @@ const actions = {
       body.owner = owner.value;
     }
 
-    // The sidecar's box is drawn from the effective value, which may be the
-    // chart's default. Sent only when it was changed, so saving the form
-    // doesn't pin the profile to today's default.
+    // The sidecar's box and its clean-up are drawn from the effective
+    // values, which may be the chart's defaults. Each is sent only when it
+    // was changed, so saving the form doesn't pin the profile to today's
+    // default; the API merges what is sent into the profile's own.
     const docker = $('#st-docker');
+    const dockerChanges = {};
     if (docker.checked !== docker.defaultChecked) {
-      body.docker = { enabled: docker.checked };
+      dockerChanges.enabled = docker.checked;
+    }
+
+    const pruneHours = changedPruneHours();
+    if (pruneHours !== undefined) {
+      dockerChanges.pruneHours = pruneHours;
+    }
+
+    if (Object.keys(dockerChanges).length) {
+      body.docker = dockerChanges;
     }
 
     const home = $('#st-home').value.trim();
@@ -2542,6 +2604,14 @@ function bind() {
       if (!box.checked && !input.value) {
         input.value = input.dataset.was;
       }
+    };
+  });
+
+  // The clean-up's hours are in use only while it is ticked: unticked,
+  // unused images and build cache are kept.
+  each('#st-prune', (box) => {
+    box.onchange = () => {
+      $('#st-prune-hours').disabled = !box.checked;
     };
   });
 

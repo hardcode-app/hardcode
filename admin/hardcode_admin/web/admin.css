@@ -413,18 +413,22 @@ tr.highlight td:first-child {
 }
 
 /* A container's memory limit in the settings: its box, "no limit" where the
-   chart allows none, and what that means, on one line. */
-.memory-limit {
+   chart allows none, and what that means, on one line; and the Docker
+   sidecar's clean-up: its tick, its hours and the cluster's default. */
+.memory-limit,
+.prune-setting {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 12px;
 }
 
-.memory-limit .check {
+.memory-limit .check,
+.prune-setting .check {
     padding-bottom: 0;
 }
 
-.memory-limit input:disabled {
+.memory-limit input:disabled,
+.prune-setting input:disabled {
     opacity: .45;
 }

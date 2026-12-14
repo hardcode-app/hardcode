@@ -47,16 +47,16 @@ allowlist as it is now: after you edited `allowlist.txt` by hand, or when
 the proxy refused a change (hover over it for why).
 
 Some changes restart a container: VS Code's port, a port forward, a
-mount, the Docker daemon on or off, a device, a container's limits, a new
-token. The app saves the change at once and tells you what restarts, and
-when: *gateway restarts in 5 seconds*. The containers restart five
-seconds after your last such change, all at once, so several changes in
-a row are one restart; meanwhile the state counts down (*gateway, vscode
-in 3s*), then says *restarting*. If a container can't start with your
-changes (a port another program on your computer uses, say), they are
-undone: the app says which, and why, and the state shows *changes
-undone* until your next change. **Apply now**, on the Allowlist page,
-makes every change waiting at once.
+mount, the Docker daemon on or off, its clean-up, a device, a
+container's limits, a new token. The app saves the change at once and
+tells you what restarts, and when: *gateway restarts in 5 seconds*. The
+containers restart five seconds after your last such change, all at
+once, so several changes in a row are one restart; meanwhile the state
+counts down (*gateway, vscode in 3s*), then says *restarting*. If a
+container can't start with your changes (a port another program on your
+computer uses, say), they are undone: the app says which, and why, and
+the state shows *changes undone* until your next change. **Apply now**,
+on the Allowlist page, makes every change waiting at once.
 
 The app opens on the profile you used last. Closing the app doesn't stop
 any sandbox.
@@ -115,6 +115,19 @@ sandbox: code in it can then use all of your computer's memory. While a
 container has no memory limit, its row says so and the header says
 **weakened: no memory limit**; **Change…** gives it one back
 ([memory and processes](profiles.md#memory-and-processes)).
+
+**Docker clean-up**, the last row of **Limits**, keeps the Docker
+daemon's storage from filling up. Every hour, it removes the Docker
+images no container uses (running or stopped) that were built or
+downloaded more than 24 hours ago, and the build cache unused for 24
+hours. It never removes containers, volumes or networks. The one
+surprise: an image you built goes too, once it is more than 24 hours old
+and no container uses it, so you build it again the next time you need
+it (one you downloaded is downloaded again). Its switch turns it off:
+everything is kept. Switched on again, it cleans up after 24 hours.
+**change**, beside its name, takes another number of hours, from 1 to
+8760 (a year). A running Docker daemon restarts with either a few
+seconds later, and the containers it runs stop.
 
 **The buttons under the containers:**
 

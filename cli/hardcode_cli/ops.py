@@ -35,6 +35,7 @@ from . import (
     override,
     packages,
     profiles,
+    prune,
     stack,
 )
 from .compose import Compose, ComposeError, Runner
@@ -949,6 +950,42 @@ class Ops:
         else:
             envfile.set_value(self.profile.env_file, "ENABLE_DOCKER", "false")
 
+    def prune(self) -> dict:
+        """
+        How long the Docker daemon keeps unused images and build cache
+        before it cleans them up (``prune.state``).
+        """
+        return prune.state(envfile.read(self.profile.env_file), stack.defaults())
+
+    def set_prune(self, asked: str) -> Result:
+        """
+        Have the Docker daemon clean up its unused images and build cache
+        after *asked* hours, or never (``off``): ``DOCKER_PRUNE_HOURS`` in
+        the ``.env``, unset when it is compose.yaml's default, and the
+        daemon recreated with it a few seconds later if the profile is
+        running (``applier``): its containers stop with it. While the daemon
+        is off, it starts with it when it is switched on.
+        """
+        hours = prune.check_hours(asked)
+        found = self.prune()
+
+        if hours == found["hours"]:
+            return Result(self.profile.name, f"{prune.words(hours)} already", changed=False)
+
+        before = applier.snapshot(self.profile)
+
+        if hours == found["default"]:
+            envfile.unset(self.profile.env_file, prune.ENV_KEY)
+        else:
+            envfile.set_value(self.profile.env_file, prune.ENV_KEY, str(hours))
+
+        message = prune.words(hours)
+
+        if not self.compose.docker_enabled():
+            return Result(self.profile.name, f"{message} (the Docker daemon is off: it does when switched on)")
+
+        return self._made(message, ["docker"], before)
+
     # -- devices of this computer ----------------------------------------------
 
     def devices_on(self) -> list[str]:
@@ -1604,6 +1641,7 @@ class Ops:
             "rebuildNeeded": None if reasons is None else bool(reasons),
             "rebuildReasons": reasons,
             "docker": self.compose.docker_enabled(),
+            "prune": self.prune(),
             "devices": self.device_states(),
         }
 

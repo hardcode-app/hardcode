@@ -599,47 +599,59 @@ def check_host_template(suite: Suite) -> None:
 
 def check_prune_hours(suite: Suite) -> None:
     """
-    profileDefaults.docker.pruneHours: none by default, a whole number of
-    hours handed to the operator, which reads it as the sidecar's hourly
-    prune, and anything else refused at helm's time.
+    profileDefaults.docker.pruneHours: after how many hours every Docker
+    sidecar cleans up unused images and build cache, 24 by default; 0,
+    empty or null for never; a whole number handed to the operator, which
+    reads it as the sidecars' setting; anything else refused at helm's
+    time.
     """
     # The operator's own reading of what the chart hands it, imported here
     # because this file first runs outside the build image.
     sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
     from hardcode_admin import manifests
 
+    def hours(documents: list[dict]) -> int:
+        """
+        The hours the operator takes from the rendered *documents*.
+        """
+        return manifests.prune_hours({}, profile_defaults(documents))
+
     rendered, documents = render_admin()
     suite.require("the admin renders", rendered.ok, rendered.text)
     defaults = profile_defaults(documents)
     suite.check(
-        "by default, nothing is pruned",
-        defaults["docker"]["pruneHours"] == "" and manifests.prune_hours(defaults) is None,
+        "by default, every sidecar cleans up after 24 hours",
+        defaults["docker"]["pruneHours"] == 24 and hours(documents) == 24,
         json.dumps(defaults["docker"]),
     )
 
     # From --set, a number of hours is an int to Helm; from a values file
     # (or --set-json), a float.
     for option in ("--set", "--set-json"):
-        rendered, documents = render_admin(options=(option, "profileDefaults.docker.pruneHours=24"))
-        suite.require(f"the admin renders with 24 hours ({option})", rendered.ok, rendered.text)
-
-        defaults = profile_defaults(documents)
+        rendered, documents = render_admin(options=(option, "profileDefaults.docker.pruneHours=48"))
+        suite.require(f"the admin renders with 48 hours ({option})", rendered.ok, rendered.text)
         suite.check(
-            f"24 hours ({option}) reach the operator as 24",
-            defaults["docker"]["pruneHours"] == 24 and manifests.prune_hours(defaults) == 24,
-            json.dumps(defaults["docker"]),
+            f"48 hours ({option}) reach the operator as 48",
+            profile_defaults(documents)["docker"]["pruneHours"] == 48 and hours(documents) == 48,
+            json.dumps(profile_defaults(documents)["docker"]),
         )
 
-    rendered, documents = render_admin(options=("--set-json", "profileDefaults.docker.pruneHours=null"))
-    suite.check(
-        "null is none too",
-        rendered.ok and manifests.prune_hours(profile_defaults(documents)) is None,
-        rendered.text,
-    )
+    never = {
+        "0": ("--set", "0"),
+        "empty": ("--set", ""),
+        "null": ("--set-json", "null"),
+    }
+    for case, (option, value) in never.items():
+        rendered, documents = render_admin(options=(option, f"profileDefaults.docker.pruneHours={value}"))
+        suite.check(
+            f"{case} is never",
+            rendered.ok and hours(documents) == 0,
+            rendered.text,
+        )
 
     refused = {
-        "nought": ("--set", "0"),
         "below nought": ("--set", "-1"),
+        "over a year": ("--set", "8761"),
         "a fraction": ("--set-json", "1.5"),
         "a quoted number": ("--set-string", "24"),
         "a word": ("--set", "daily"),
@@ -811,7 +823,7 @@ def run_checks(suite: Suite) -> None:
     suite.section("the VS Code host template")
     check_host_template(suite)
 
-    suite.section("the Docker sidecar's prune")
+    suite.section("the Docker sidecar's clean-up")
     check_prune_hours(suite)
 
     suite.section("forwards")

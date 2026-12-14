@@ -359,7 +359,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.languages` | `[]` (all of them) | the languages and tools of a profile that doesn't list its own (`spec.languages`); see [Languages on Kubernetes](#languages-on-kubernetes) |
 | `profileDefaults.upstreamDNS` | `/etc/resolv.conf` | where allowlisted names resolve (the node's resolvers), or IPs |
 | `profileDefaults.home`, `.shared`, `.docker` | sizes 20Gi / 5Gi / 30Gi, default StorageClass; `docker.enabled: true`, `docker.privileged: true` | volumes and the Docker sidecar |
-| `profileDefaults.docker.pruneHours` | empty: nothing is pruned | nothing removes the Docker daemon's images by itself, so its volume fills up over time. A number of hours (e.g. `24`, a whole number, 1 or more; anything else fails at `helm` time) has every Docker sidecar prune once an hour what its daemon has had for longer than that and nothing uses: stopped containers, with any files they kept outside a volume; networks no container uses; images no container uses, by when they were pulled or built; the build cache (`docker system prune --all --filter until=<hours>h`). Volumes stay, and so do the images of containers that run. Each prune is logged in the sidecar's log (`[prune] …`), a failure too. Only the chart sets it; a change restarts every profile's VS Code pod |
+| `profileDefaults.docker.pruneHours` | `24` | clean up unused Docker images and build cache after this many hours: every hour, each Docker sidecar removes the images no container uses (running or stopped) that were built or pulled longer ago than that, and the build cache unused that long (`docker image prune --all` and `docker builder prune --all`, `--filter until=<hours>h`). Never containers, volumes or networks. Nothing else removes them, and the daemon's volume would fill up. The one surprise: an image someone built and hasn't run for that long goes too, and is built again when next needed. A whole number from 1 to 8760; `0`, empty or `null`: never (anything else fails at `helm` time). A profile can set its own (`spec.docker.pruneHours`). Each run is logged in the sidecar's log (`[prune] …`), a failure too. A change restarts the VS Code pod of every profile that takes this one |
 | `profileDefaults.builtInResources` | `true` | whether the operator gives containers resources of its own: its requests and memory limits (below) where nothing is configured, and a memory limit on any block without one. `false` for clusters that run their pods without requests or limits on purpose: each container then gets exactly the block configured for it, and none without one. Give `resources` and `dockerResources` as `null` too, as `values.yaml` sets them ([below](#a-cluster-without-requests-or-limits)) |
 | `profileDefaults.resources`, `.dockerResources` | 250m CPU / 1Gi requests, 8Gi limit; 100m / 256Mi, 4Gi | the VS Code container's and the sidecar's resources (Kubernetes `resources` blocks: requests and limits, CPU and memory). A profile can set its own. While `builtInResources` is on, a profile's without a memory limit gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi) |
 | `profileDefaults.squidResources`, `.corednsResources` | unset: the operator's own, 50m / 128Mi requests and a 512Mi limit; 20m / 32Mi and 128Mi | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart sets them |
@@ -446,7 +446,7 @@ spec:
 | `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only. Ignored while the chart's `profileDefaults.vscodeHostTemplate` names every profile's host: the status's message says so |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
 | `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
-| `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar |
+| `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`, `docker.pruneHours`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar. `docker.pruneHours`: the profile's own hours for cleaning up unused Docker images and build cache (1 to 8760), `0` for never; unset, the chart's. The admin's Settings tab changes it |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
 | `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount`. The pod has no `fsGroup`, and `chown-volumes` leaves these alone: their files must be readable (and writable, where they should be) by uid 1000 by their own owner and mode, such as a Secret's or ConfigMap's default mode, 0644 |
@@ -659,11 +659,14 @@ daemon under `rootlesskit` and Docker's `tini` (`docker-init`). There
 `tini` isn't the first process, so the sidecar sets `TINI_SUBREAPER`:
 `tini` then takes in the containerd shim each container leaves behind as
 it exits, and reaps it, where it would otherwise stay a zombie (and
-`tini` warns as it starts). With `profileDefaults.docker.pruneHours`, the
-sidecar's command is a short loop that prunes once an hour, through the
-daemon's own socket (`unix:///run/user/1000/docker.sock`), and then the
-image's entrypoint in its place, so the daemon starts and is watched as
-without it.
+`tini` warns as it starts). While it cleans up unused images and build
+cache (`docker.pruneHours`, 24 hours unless the chart or the profile
+says otherwise), the sidecar's command is a short loop that runs `docker
+image prune --all` and `docker builder prune --all` once an hour, through
+the daemon's own socket (`unix:///run/user/1000/docker.sock`), and then
+the image's entrypoint in its place, so the daemon starts and is watched
+as without it. It is the same script as Compose's
+(`cli/hardcode_cli/prune.py`).
 
 The sidecar still runs Docker's own image, without HardCode's setup for
 the proxy's certificate. A container that makes HTTPS requests needs

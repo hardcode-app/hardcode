@@ -19,7 +19,7 @@ import yaml
 
 from hardcode_admin import manifests, operator, shared
 from hardcode_admin.operator import Operator, _status_only, allowlist_hash, generate_ca, profiles_path
-from hardcode_cli import allowlist, langs
+from hardcode_cli import allowlist, langs, prune
 
 from .helpers import VALUES, FakeK8s, chart_defaults, profile, ready_pod
 
@@ -2109,7 +2109,9 @@ class VolumeOwnershipTests(unittest.TestCase):
 class DockerSidecarTests(unittest.TestCase):
     """
     The Docker sidecar's own settings: tini reaping the shims its
-    containers leave, and the hourly prune the chart can switch on.
+    containers leave, and its hourly clean-up of unused images and build
+    cache (hardcode_cli.prune, whose script cli/tests run): after the
+    profile's own hours, else the chart's, 24 by default.
     """
 
     CTX = {"dnsClusterIP": "10.96.0.5", "caCert": "CERT", "allowlistHash": "h", "tokenHash": "t"}
@@ -2126,124 +2128,71 @@ class DockerSidecarTests(unittest.TestCase):
     def test_tini_reaps_what_the_daemons_containers_leave(self):
         self.assertEqual(env_of(self.sidecar())["TINI_SUBREAPER"], "1")
 
-    def test_without_pruning_the_images_own_entrypoint(self):
+    def test_by_default_it_cleans_up_after_24_hours_then_runs_the_images_entrypoint(self):
         sidecar = self.sidecar()
 
-        self.assertNotIn("command", sidecar, "the image's entrypoint, as it is")
+        self.assertEqual(sidecar["command"], ["sh", "-c", prune.SCRIPT, "docker-prune", "24"], "Compose's script")
         self.assertNotIn("args", sidecar)
+        self.assertTrue(prune.SCRIPT.rstrip().endswith("exec dockerd-entrypoint.sh"))
 
-    def test_with_pruning_the_loop_then_the_images_entrypoint(self):
-        sidecar = self.sidecar(defaults=chart_defaults({"docker": {"pruneHours": 24}}))
+    def test_off_the_images_own_entrypoint(self):
+        cases = {
+            "the profile's 0": ({"docker": {"pruneHours": 0}}, chart_defaults()),
+            "the chart's 0": ({}, chart_defaults({"docker": {"pruneHours": 0}})),
+            "the chart's empty": ({}, chart_defaults({"docker": {"pruneHours": ""}})),
+            "the chart's null": ({}, chart_defaults({"docker": {"pruneHours": None}})),
+        }
 
-        self.assertEqual(sidecar["command"], ["sh", "-c", manifests.DOCKER_PRUNE, "docker-prune", "24"])
-        self.assertTrue(manifests.DOCKER_PRUNE.rstrip().endswith("exec dockerd-entrypoint.sh"))
+        for case, (spec, defaults) in cases.items():
+            with self.subTest(case=case):
+                sidecar = self.sidecar(spec, defaults)
+                self.assertNotIn("command", sidecar, "the image's entrypoint, as it is")
+                self.assertNotIn("args", sidecar)
 
-    def test_prune_hours_are_a_whole_number_of_one_or_more(self):
-        # Pairs, not a dict: 24 and 24.0, 1 and True, are one key to Python.
+    def test_the_hours_are_the_profiles_else_the_charts(self):
+        # The profile's own, the chart's, and what the sidecar takes. A
+        # value that isn't hours counts as unset: the CRD refuses one in a
+        # profile, and the chart one in its values.
         cases = [
-            (None, None),
-            ("", None),
-            (24, 24),
-            (24.0, 24),
-            (1, 1),
-            (0, None),
-            (-3, None),
-            (1.5, None),
-            ("24", None),
-            (True, None),
+            (None, 24, 24),
+            (48, 24, 48),
+            (0, 24, 0),
+            (6, "", 6),
+            (None, "", 0),
+            (None, None, 0),
+            (None, 0, 0),
+            (24.0, 12, 24),
+            (8760, 12, 8760),
+            (8761, 12, 12),
+            (-1, 12, 12),
+            (1.5, 12, 12),
+            ("junk", 12, 12),
+            (True, 12, 12),
         ]
 
-        for value, expected in cases:
-            with self.subTest(value=value):
-                defaults = chart_defaults({"docker": {"pruneHours": value}})
-                self.assertEqual(manifests.prune_hours(defaults), expected)
+        for own, chart, expected in cases:
+            with self.subTest(own=own, chart=chart):
+                spec = {"docker": {"pruneHours": own}} if own is not None else {}
+                defaults = chart_defaults({"docker": {"pruneHours": chart}})
 
-        self.assertIsNone(manifests.prune_hours(None))
-        self.assertIsNone(manifests.prune_hours({"docker": "junk"}))
+                effective = manifests.effective_spec(profile("p", spec), defaults)
+                self.assertEqual(effective["docker"]["pruneHours"], expected)
 
-    def test_values_yaml_prunes_nothing(self):
-        self.assertIsNone(manifests.prune_hours(chart_defaults()))
+    def test_values_yaml_cleans_up_after_24_hours(self):
+        self.assertEqual(chart_defaults()["docker"]["pruneHours"], 24)
+        self.assertEqual(manifests.prune_hours({}, chart_defaults()), 24)
 
-    def test_a_profile_cant_set_it(self):
-        spec = manifests.effective_spec(profile("p", {"docker": {"pruneHours": 5}}), chart_defaults())
-        self.assertIsNone(spec["docker"]["pruneHours"])
-
-        chart = chart_defaults({"docker": {"pruneHours": 48}})
-        spec = manifests.effective_spec(profile("p", {"docker": {"pruneHours": 5}}), chart)
-        self.assertEqual(spec["docker"]["pruneHours"], 48)
-
-
-@unittest.skipUnless(shutil.which("sh") and os.name != "nt", "needs a POSIX shell")
-class DockerPruneTests(unittest.TestCase):
-    """
-    The Docker sidecar's prune loop, run for real, with stand-ins for sleep,
-    docker and the image's entrypoint on PATH.
-    """
-
-    # The loop's hour: over at once, and the third one fails, which ends
-    # the loop.
-    SLEEP = """#!/bin/sh
-count=$(cat "$STUBS/sleeps" 2>/dev/null || echo 0)
-count=$((count + 1))
-echo "$count" > "$STUBS/sleeps"
-[ "$count" -lt 3 ]
-"""
-
-    # Says how it was called; the first prune fails, as when the daemon
-    # isn't up yet.
-    DOCKER = """#!/bin/sh
-echo "${DOCKER_HOST:-unset} $*" >> "$STUBS/docker-calls"
-if [ ! -e "$STUBS/failed-once" ]; then
-  touch "$STUBS/failed-once"
-  echo "Cannot connect to the Docker daemon"
-  exit 1
-fi
-printf 'Deleted Images:\\nuntagged: alpine:3\\n\\nTotal reclaimed space: 1.5GB\\n'
-"""
-
-    ENTRYPOINT = """#!/bin/sh
-echo "entrypoint with $# arguments"
-"""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.stubs = Path(self.tmp.name)
-
-        for name, script in (
-            ("sleep", self.SLEEP),
-            ("docker", self.DOCKER),
-            ("dockerd-entrypoint.sh", self.ENTRYPOINT),
-        ):
-            stub = self.stubs / name
-            stub.write_text(script, encoding="utf-8")
-            stub.chmod(0o755)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_every_hour_it_prunes_through_the_daemons_socket_and_says_what_happened(self):
-        environment = {key: value for key, value in os.environ.items() if key != "DOCKER_HOST"}
-        environment.update({"PATH": f"{self.stubs}{os.pathsep}{os.environ['PATH']}", "STUBS": str(self.stubs)})
-
-        # Its output is read to the end, which the loop holds open: this
-        # returns once the loop is over too.
-        result = subprocess.run(
-            ["sh", "-c", manifests.DOCKER_PRUNE, "docker-prune", "24"],
-            capture_output=True,
-            text=True,
-            env=environment,
-            timeout=30,
+    def test_the_crd_takes_the_hours_the_cli_takes(self):
+        crd = yaml.safe_load(
+            (REPO / "helm" / "hardcode" / "crds" / "profiles.hardcode-app.github.io.yaml").read_text(encoding="utf-8")
         )
+        spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        hours = spec["properties"]["docker"]["properties"]["pruneHours"]
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("entrypoint with 0 arguments", result.stdout, "the image's entrypoint takes the shell's place")
-
-        calls = (self.stubs / "docker-calls").read_text(encoding="utf-8").splitlines()
-        prune = "unix:///run/user/1000/docker.sock system prune --all --force --filter until=24h"
-        self.assertEqual(calls, [prune, prune], "once an hour, through the rootless daemon's own socket")
-
-        self.assertIn("[prune] failed: Cannot connect to the Docker daemon", result.stderr, "a failure is logged")
-        self.assertIn("[prune] what was unused for 24 hours: Total reclaimed space: 1.5GB", result.stdout)
+        self.assertEqual(
+            (hours["type"], hours["minimum"], hours["maximum"]),
+            ("integer", prune.OFF, prune.MAX_HOURS),
+        )
 
 
 @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs bash")

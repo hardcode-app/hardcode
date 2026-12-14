@@ -190,7 +190,7 @@ the list, it keeps the rules it has, and `ps --json` says why
 refused, it fails (exit 1, the change kept) with the reason.
 
 A change that recreates containers (`port`, `forward`, `unforward`,
-`mount`, `unmount`, `docker on|off`, `device on|off`, `limit`, `token
+`mount`, `unmount`, `docker on|off`, `docker prune`, `device on|off`, `limit`, `token
 rotate`) on a running profile is checked and written at once, and says
 which containers restart: `forwarding localhost:3000 -> vscode:3000
 (gateway restarts in 5 seconds; hardcode apply: now)`. They are
@@ -219,11 +219,12 @@ with it.
 | Command | Does |
 |---|---|
 | `docker on\|off` | The Docker daemon beside the VS Code container. `off` leaves it out of the profile: nothing privileged runs for it, and there is no `docker` inside (the harder sandbox). On a running profile it applies a few seconds later: the daemon's container is stopped and removed (its data is kept for `on`), the VS Code container is recreated, and nothing recreates the daemon while it is off. `down` always covers it. |
+| `docker prune [HOURS\|off]` | Clean up unused Docker images and build cache after `HOURS` hours (24 unless the profile says otherwise): every hour, the Docker daemon removes the images no container uses (running or stopped) that were built or pulled longer ago than that, and the build cache unused that long; never containers, volumes or networks. An image you built and haven't run goes too, and is built again when you next need it. Without `HOURS`, says the profile's setting (`--json`: `hours`, 0 for off, `default`, `max`, `words` and whether the daemon is `docker` on). `HOURS` is from 1 to 8760; `off` (or `0`) is never. It is `DOCKER_PRUNE_HOURS` in the profile's `.env`, taken out again when it is the default. The Docker daemon restarts a few seconds later if the profile runs (its containers stop with it); while it is off, it takes it when switched on. With `--all`, every profile. |
 | `devices` | The devices of this computer the VS Code container may use (`kvm`, `gpu`, `nvidia`): each one on or off, and whether this computer has it. |
 | `device on\|off <name> [--yes]` | Give the VS Code container a device of this computer, or take it away; the container restarts a few seconds later. `on` asks first, since it weakens the sandbox, and needs `--yes` without a terminal. Linux only ([devices of your computer](vscode-image.md#devices-of-your-computer)). |
 | `limits` | How much memory, and how many processes, the VS Code container (`vscode`) and the Docker daemon (`docker`) may use, each marked when it is the default, and how much memory this computer's Docker has (on macOS and Windows, its virtual machine's) when Docker can say. A container without a memory limit is named, with the command that puts one back. |
 | `limit vscode\|docker [--memory SIZE] [--processes N] [--yes]` | Change a container's memory limit, its process limit, or both, in the profile's `.env` (`VSCODE_MEMORY`, `VSCODE_PIDS`, `DOCKER_MEMORY`, `DOCKER_PIDS`); a limit set to its default is taken out of the `.env` again. `SIZE` is a size such as `16g` or `1536m` (`16G` and `16GiB` are `16g`), at least `512m`: less is refused, as a container doesn't start in it. `--memory none` takes the memory limit away (`0` in the `.env`, which Compose takes as none); it weakens the sandbox, so it asks first, and needs `--yes` without a terminal. `N` is from 512 to 4194304: a process limit is never taken away. The container restarts a few seconds later if the profile runs (the Docker daemon's containers stop with it); while the Docker daemon is off, its limits wait for it. One profile at a time: no `--all`. |
-| `show` | The profile's languages, extensions, allowlist, forwards and mounts, devices and limits at a glance, and whether the image needs a rebuild. |
+| `show` | The profile's languages, extensions, allowlist, forwards and mounts, the Docker daemon and its clean-up, devices and limits at a glance, and whether the image needs a rebuild. |
 
 ### Environment variables
 

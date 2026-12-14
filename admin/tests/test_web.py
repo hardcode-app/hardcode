@@ -1559,6 +1559,84 @@ class WebTests(unittest.TestCase):
         self.memory_limit(vscode="8Gi")
         self.assertEqual(self.stored_spec("team-a")["resources"]["limits"], {"memory": "8Gi"})
 
+    def prune_hours(self, hours):
+        """
+        A PATCH of team-a's Docker clean-up: after *hours*, 0 for never,
+        None for the chart's.
+        """
+        return self.client.patch("/api/profiles/team-a", json={"docker": {"pruneHours": hours}})
+
+    def test_the_docker_clean_up_is_the_charts_until_a_profile_has_its_own(self):
+        self.with_chart()
+        self.assertEqual(
+            self.client.get("/api/profiles/team-a").json["prune"],
+            {"hours": 24, "default": 24, "words": "Clean up unused Docker images and build cache after 24 hours"},
+            "the chart's values.yaml has 24",
+        )
+
+        answer = self.prune_hours(0).json
+        self.assertEqual(answer["restarts"], ["vscode"], "the sidecar is in the VS Code pod")
+        self.assertEqual(self.stored_spec("team-a")["docker"], {"pruneHours": 0})
+
+        shown = self.client.get("/api/profiles/team-a").json
+        self.assertEqual(
+            shown["prune"],
+            {"hours": 0, "default": 24, "words": "Unused Docker images and build cache are kept"},
+        )
+        self.assertEqual(shown["spec"]["effective"]["docker"]["pruneHours"], 0)
+
+        for hours in (1, 8760):
+            self.assertEqual(self.prune_hours(hours).status_code, 200, hours)
+            self.assertEqual(self.stored_spec("team-a")["docker"]["pruneHours"], hours)
+
+        # JSON has one kind of number: 24.0 is 24, stored as the integer the CRD takes.
+        self.assertEqual(self.prune_hours(24.0).status_code, 200)
+        self.assertIs(type(self.stored_spec("team-a")["docker"]["pruneHours"]), int)
+
+        answer = self.prune_hours(None).json
+        self.assertNotIn("restarts", answer, "the chart's is the same 24 hours")
+        self.assertNotIn("pruneHours", self.stored_spec("team-a")["docker"], "null goes back to the chart's")
+        self.assertEqual(self.client.get("/api/profiles/team-a").json["prune"]["hours"], 24)
+
+    def test_without_the_charts_clean_up_a_profile_has_none(self):
+        self.with_chart(docker={"pruneHours": None})
+        prune = self.client.get("/api/profiles/team-a").json["prune"]
+        self.assertEqual((prune["hours"], prune["default"]), (0, 0))
+
+        self.prune_hours(12)
+        prune = self.client.get("/api/profiles/team-a").json["prune"]
+        self.assertEqual((prune["hours"], prune["default"]), (12, 0))
+        self.assertEqual(prune["words"], "Clean up unused Docker images and build cache after 12 hours")
+
+    def test_docker_clean_up_hours_are_checked(self):
+        self.with_chart()
+        self.prune_hours(48)
+
+        for hours in (-1, 8761, 1.5, "24", "off", True, [24], {}):
+            response = self.prune_hours(hours)
+            self.assertEqual(response.status_code, 400, hours)
+            self.assertEqual(response.json["error"], web.PRUNE_HOURS_RULE)
+            self.assertIn("a whole number from 1 to 8760, 0 for never", response.json["error"])
+
+        self.assertEqual(self.stored_spec("team-a")["docker"], {"pruneHours": 48}, "nothing refused was kept")
+
+    def test_one_docker_setting_keeps_the_others(self):
+        self.with_chart()
+        self.prune_hours(48)
+
+        # As the Settings tab sends the sidecar's box alone.
+        self.client.patch("/api/profiles/team-a", json={"docker": {"enabled": False}})
+        self.assertEqual(self.stored_spec("team-a")["docker"], {"pruneHours": 48, "enabled": False})
+
+        self.prune_hours(12)
+        self.assertEqual(self.stored_spec("team-a")["docker"], {"pruneHours": 12, "enabled": False})
+
+        self.client.patch("/api/profiles/team-a", json={"docker": {"enabled": True, "pruneHours": 0}})
+        self.assertEqual(self.stored_spec("team-a")["docker"], {"pruneHours": 0, "enabled": True})
+
+        self.prune_hours(None)
+        self.assertEqual(self.stored_spec("team-a")["docker"], {"enabled": True})
+
     def test_extensions_are_checked(self):
         self.sign_in()
         self.client.post("/api/profiles", json={"name": "team-a"})

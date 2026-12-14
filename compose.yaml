@@ -243,6 +243,47 @@ services:
       # with JAVA_TOOL_OPTIONS (Java ignores HTTPS_PROXY), and prints a
       # "Picked up JAVA_TOOL_OPTIONS" line on stderr for it.
       HARDCODE_JAVA_PROXY: ${DOCKER_JAVA_PROXY:-false}
+      # The image runs dockerd under its tini (docker-init) inside
+      # rootlesskit, where tini isn't the first process. As a subreaper, it
+      # is given the containerd shim each container leaves behind as it
+      # exits, and reaps it: otherwise the shim stays a zombie under
+      # rootlesskit, which reaps only its own child.
+      TINI_SUBREAPER: "1"
+    # The image's own entrypoint, after a loop that cleans up the daemon's
+    # unused images and build cache every hour: those unused for longer
+    # than DOCKER_PRUNE_HOURS, 0 for never. The entrypoint takes the
+    # loop's shell's place, so the daemon runs and is watched as without
+    # it. The same script as the Kubernetes sidecar's
+    # (cli/hardcode_cli/prune.py), each $ written $$ for Compose.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        hours="$$1"
+        case "$$hours" in
+          ''|*[!0-9]*)
+            echo "[prune] off: '$$hours' isn't a whole number of hours" >&2
+            hours=0
+            ;;
+        esac
+        prune() {
+          if output="$$(DOCKER_HOST=unix:///run/user/1000/docker.sock docker "$$1" prune --all --force --filter "until=$${hours}h" 2>&1)"; then
+            echo "[prune] $$2 unused for $$hours hours removed: $$(printf '%s\n' "$$output" | tail -n 1 | tr -s '\t ' ' ')"
+          else
+            echo "[prune] $$2: failed: $$output" >&2
+          fi
+        }
+        if [ "$$hours" -gt 0 ]; then
+          (
+            while sleep 3600; do
+              prune image images
+              prune builder "build cache"
+            done
+          ) &
+        fi
+        exec dockerd-entrypoint.sh
+      - docker-prune
+      - ${DOCKER_PRUNE_HOURS:-24}
     # Rootless dockerd needs to create user namespaces. These options are
     # enough; --privileged is not used. On Ubuntu 23.10+ hosts unprivileged
     # user namespaces are AppArmor-restricted, and Ubuntu's stock "rootlesskit"

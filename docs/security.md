@@ -154,7 +154,13 @@ and CoreDNS the DNS server that answers name lookups.
   which `tests/docker.py` checks. The added layer holds the image's own
   Python and a `runc` wrapper. The container keeps the security options,
   devices, volumes and limits it had before. On Kubernetes, the sidecar
-  still runs Docker's image without the wrapper.
+  still runs Docker's image without the wrapper. On both, the container
+  starts Docker's entrypoint through a few lines of shell that first
+  start an hourly clean-up of the images no container uses and the build
+  cache (`docker image prune` and `docker builder prune`, through the
+  daemon's own socket; never containers, volumes or networks), and it
+  sets `TINI_SUBREAPER`, so Docker's `tini` reaps what exited containers
+  leave behind. Neither changes what the daemon may do.
 - **Containers and builds trust the proxy's certificate, and nothing else
   changes.** The wrapper runs before the real `runc`:
   - For a container, it mounts a copy of each certificate bundle in the

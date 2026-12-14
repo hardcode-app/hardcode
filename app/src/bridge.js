@@ -128,7 +128,9 @@
    * `limits` the VS Code container's and the Docker daemon's memory and
    * process limits ({containers: [{key, name, memory, memoryBytes,
    * unlimited, processes, memoryDefault, processesDefault}], memory: how
-   * much this computer's Docker has, or null; minimum, warning}).
+   * much this computer's Docker has, or null; minimum, warning}); `prune`
+   * after how many hours the Docker daemon cleans up unused images and
+   * build cache ({hours, 0 for never; default; max; words}).
    */
   async function refresh() {
     state = await cli(['show']);
@@ -151,6 +153,7 @@
       rebuildNeeded: state.rebuildNeeded,
       rebuildReasons: state.rebuildReasons,
       docker: state.docker,
+      prune: state.prune,
       devices: state.devices,
       limits: state.limits,
       busy: null,
@@ -414,6 +417,15 @@
 
     async 'docker:set'(enabled, scope) {
       return withResults(await cli(['docker', enabled ? 'on' : 'off'], scoped(scope)));
+    },
+
+    // After how many hours the Docker daemon cleans up the images no
+    // container uses and the build cache: a number of hours as typed, or
+    // "off". A running daemon restarts with it a few seconds after the
+    // profile's last such change, and the containers it runs stop. One
+    // profile at a time, always.
+    async 'prune:set'(hours) {
+      return withResults(await cli(['docker', 'prune', '--', String(hours)]));
     },
 
     // A device of this computer for the profile's VS Code container: kvm,

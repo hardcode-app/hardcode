@@ -71,6 +71,7 @@ const state = {
   logsTimer: null,
   deviceDialog: null, // the key of the device the dialog would turn on, while it is open
   limitsDialog: null, // the container (vscode, docker) whose limits the dialog changes, while it is open
+  pruneDialog: false, // whether the dialog for the Docker daemon's clean-up is open
 };
 
 const TITLES = {
@@ -104,8 +105,8 @@ const ALLOWLIST_OUTCOME = { applied: '', waiting: 'applies when the sandbox star
 const EXTENSION_ADDED = { applied: 'installing in the background', waiting: 'applies when the sandbox starts' };
 const EXTENSION_REMOVED = { applied: 'removing in the background', waiting: 'applies when the sandbox starts' };
 // What recreates containers: VS Code's port, a forward, a mount, the Docker
-// daemon, a device, a container's limits, a new token. They restart a few
-// seconds after the profile's last such change.
+// daemon, its clean-up, a device, a container's limits, a new token. They
+// restart a few seconds after the profile's last such change.
 const CHANGE_OUTCOME = { applied: '', waiting: 'applies when the sandbox starts' };
 // The profile's own packages change nothing that runs: the image has them after its next rebuild.
 const PACKAGE_OUTCOME = { applied: '', waiting: '' };
@@ -1217,6 +1218,83 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// The Docker daemon's clean-up: its switch, and the dialog for its hours
+// ---------------------------------------------------------------------------
+
+/**
+ * Switch the Docker daemon's clean-up on or off. On is the default number
+ * of hours, which the dialog changes; off keeps every unused image and the
+ * build cache. A running Docker daemon restarts with it a few seconds later.
+ */
+async function setPrune(on) {
+  const prune = state.data.prune;
+
+  state.data = await change('prune:set', on ? String(prune.default) : 'off');
+  render();
+  reportOutcome(CHANGE_OUTCOME);
+  refreshStatus();
+}
+
+/** Open the dialog for the clean-up's hours, with the profile's in it. */
+function openPruneDialog() {
+  const prune = state.data.prune;
+  state.pruneDialog = true;
+
+  $('#pr-hours').value = String(prune.hours || prune.default);
+  $('#pr-hint').textContent = `A whole number of hours from 1 to ${prune.max}; ${prune.default} unless you change it.`;
+  $('#pr-error').textContent = '';
+  $('#pr-save').disabled = false;
+
+  $('#prune-modal').classList.remove('hidden');
+  $('#pr-hours').focus();
+}
+
+/** Close the clean-up dialog, with nothing changed. */
+function closePruneDialog() {
+  state.pruneDialog = false;
+  $('#prune-modal').classList.add('hidden');
+}
+
+/**
+ * Save the dialog's hours; what the CLI says is shown in the dialog when it
+ * refuses them (not a whole number, more than it takes).
+ */
+async function savePrune() {
+  if (!state.pruneDialog || $('#pr-save').disabled) {
+    return;
+  }
+
+  const hours = $('#pr-hours').value.trim();
+
+  $('#pr-save').disabled = true;
+  try {
+    state.data = await api.invoke('prune:set', hours);
+  } catch (error) {
+    $('#pr-error').textContent = errorText(error);
+    $('#pr-save').disabled = false;
+    return;
+  }
+
+  closePruneDialog();
+  render();
+  reportOutcome(CHANGE_OUTCOME);
+  refreshStatus();
+}
+
+$('#pr-save').onclick = savePrune;
+$('#pr-cancel').onclick = closePruneDialog;
+$('#pr-hours').onkeydown = (event) => {
+  if (event.key === 'Enter') {
+    savePrune();
+  }
+};
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.pruneDialog) {
+    closePruneDialog();
+  }
+});
+
 /** Open VS Code in the browser, at the URL the VS Code container gave. */
 function openVscode() {
   if (state.vscodeUrl) {
@@ -1596,8 +1674,9 @@ function deviceRow(device, busy) {
 /**
  * The Overview's Limits card: how much memory, and how many processes, the
  * VS Code container and the Docker daemon may use, each with Change… for
- * the limits dialog; and how much memory this computer's Docker has, when
- * it can say. No memory limit is marked: it weakens the sandbox.
+ * the limits dialog; how long the Docker daemon keeps unused images and
+ * build cache, with its switch; and how much memory this computer's Docker
+ * has, when it can say. No memory limit is marked: it weakens the sandbox.
  */
 function limitsCard() {
   const limits = state.data.limits;
@@ -1608,8 +1687,35 @@ function limitsCard() {
   return `
       <div class="card" id="limits-card">
         <div class="card-head"><h2>Limits</h2><span class="muted small">${esc(total)}</span></div>
-        <div class="device-list">${rows}</div>
+        <div class="device-list">${rows}${pruneRow(busy)}</div>
       </div>`;
+}
+
+/**
+ * The Limits card's row for the Docker daemon's clean-up: the setting in
+ * the CLI's words, change beside its name for the hours while it is on,
+ * and its switch. Switched on, it cleans up after the default hours.
+ */
+function pruneRow(busy) {
+  const prune = state.data.prune;
+  const on = prune.hours > 0;
+  const daemonOff = state.data.docker ? '' : ' · the Docker daemon is off';
+
+  const restarts = 'A running Docker daemon restarts with it a few seconds later, and the containers it runs stop.';
+  const help = on
+    ? `Keep unused Docker images and build cache. ${restarts}`
+    : `Clean up unused Docker images and build cache after ${counted(prune.default, 'hour', 'hours')}, the default. ${restarts}`;
+
+  const changeHelp = 'Change after how many hours unused Docker images and build cache are cleaned up';
+  const changeLink = on
+    ? ` <span class="muted small">(<button class="link" id="change-prune" title="${esc(changeHelp)}" ${busy}>change</button>)</span>`
+    : '';
+
+  return (
+    '<div class="device-row" data-prune-row>' +
+    `<div class="device-text"><b>Docker clean-up</b>${changeLink}<div class="muted small">${esc(prune.words)}${esc(daemonOff)}</div></div>` +
+    `<label class="switch" title="${esc(help)}"><input type="checkbox" data-prune ${on ? 'checked' : ''} ${busy}><span></span></label></div>`
+  );
 }
 
 /** One container's row on the Limits card: its name, its memory and processes, and Change…. */
@@ -2784,7 +2890,7 @@ function bindImage() {
   }
 }
 
-/** The Overview's Docker daemon and device switches, limits buttons, Copy button and container rows. */
+/** The Overview's Docker daemon, clean-up and device switches, limits buttons, Copy button and container rows. */
 function bindOverview() {
   each('[data-docker]', (toggle) => {
     // The switch sits on the daemon's row, which opens its logs: a click on
@@ -2847,6 +2953,15 @@ function bindOverview() {
   each('[data-limits]', (button) => {
     button.onclick = () => openLimitsDialog(limitsOf(button.dataset.limits));
   });
+
+  each('[data-prune]', (toggle) => {
+    toggle.onchange = () => setPrune(toggle.checked);
+  });
+
+  const changePrune = $('#change-prune');
+  if (changePrune) {
+    changePrune.onclick = openPruneDialog;
+  }
 
   each('[data-logs]', (row) => {
     row.onclick = () => openLogs(row.dataset.logs);
@@ -3326,8 +3441,9 @@ $('#btn-home').onclick = () => call('home:open');
 
 // ---------------------------------------------------------------------------
 // Smoke mode (`--smoke`, for CI and tests/app.py): render every view once,
-// check what each must show, try the language, extension, package, image
-// and device channels against the real CLI, report what went wrong, and exit
+// check what each must show, try the language, extension, package, image,
+// device, limits and clean-up channels against the real CLI, report what
+// went wrong, and exit
 // ---------------------------------------------------------------------------
 
 /** Wait until *condition* holds, for at most *milliseconds*; whether it did. */
@@ -3346,10 +3462,10 @@ async function waitUntil(condition, milliseconds) {
 
 /**
  * What a view must show once it is open: the Overview the Limits card with
- * a row and a Change… for each container, the Languages / Tools view its
- * name and a card for every language and tool, the Image view the Ubuntu
- * packages card with its form first, the Extensions view its groups and
- * its form.
+ * a row and a Change… for each container, and the Docker daemon's clean-up
+ * with its switch, the Languages / Tools view its name and a card for every
+ * language and tool, the Image view the Ubuntu packages card with its form
+ * first, the Extensions view its groups and its form.
  */
 function checkView(view, errors) {
   if (view === 'overview') {
@@ -3357,6 +3473,9 @@ function checkView(view, errors) {
     const buttons = document.querySelectorAll('#limits-card [data-limits]').length;
     if (rows.join(',') !== 'vscode,docker' || buttons !== 2) {
       errors.push(`the Overview's Limits card has rows for ${rows.join(', ') || 'nothing'} and ${buttons} Change… buttons`);
+    }
+    if (!$('#limits-card [data-prune-row] [data-prune]')) {
+      errors.push("the Overview's Limits card has no switch for the Docker daemon's clean-up");
     }
   }
 
@@ -3737,6 +3856,82 @@ async function checkLimits(errors) {
   }
 }
 
+/**
+ * The Docker daemon's clean-up on the Limits card, and its dialog, through
+ * the bridge and the CLI for real: the row in the CLI's words, its switch
+ * on as a new profile has it; the dialog with the hours in, and hours the
+ * CLI refuses (not a number, more than it takes), said in the dialog, and
+ * its Cancel; then real changes, there and back: other hours from the
+ * dialog, off with the switch, which takes change away, and on again,
+ * which is the default and leaves the profile's .env as it was.
+ */
+async function checkPrune(errors) {
+  const prune = state.data.prune;
+  if (!prune || !prune.default || prune.hours !== prune.default) {
+    errors.push(`the profile's clean-up is ${JSON.stringify(prune)}`);
+    return;
+  }
+
+  const row = () => $('#limits-card [data-prune-row]');
+  const toggle = () => $('#limits-card [data-prune]');
+  if (!row() || !row().textContent.includes(prune.words) || !toggle() || !toggle().checked || !$('#change-prune')) {
+    errors.push(`the Limits card does not say the Docker clean-up: ${row() ? row().textContent : 'no row'}`);
+    return;
+  }
+
+  $('#change-prune').click();
+  if ($('#prune-modal').classList.contains('hidden') || $('#pr-hours').value !== String(prune.hours)) {
+    errors.push(`the clean-up dialog opens with "${$('#pr-hours').value}", not ${prune.hours} hours`);
+  }
+
+  for (const refused of ['lots', String(prune.max + 1)]) {
+    $('#pr-hours').value = refused;
+    await savePrune();
+    if ($('#prune-modal').classList.contains('hidden') || !$('#pr-error').textContent.includes("isn't a whole number of hours")) {
+      errors.push(`${refused} hours in the clean-up dialog: "${$('#pr-error').textContent}"`);
+    }
+  }
+
+  $('#pr-cancel').click();
+  if (!$('#prune-modal').classList.contains('hidden') || state.pruneDialog) {
+    errors.push('Cancel does not close the clean-up dialog');
+  }
+
+  $('#change-prune').click();
+  if ($('#pr-error').textContent) {
+    errors.push(`the clean-up dialog opens again saying "${$('#pr-error').textContent}"`);
+  }
+
+  $('#pr-hours').value = '12';
+  await savePrune();
+  if (!$('#prune-modal').classList.contains('hidden')) {
+    errors.push(`12 hours in the clean-up dialog: "${$('#pr-error').textContent}"`);
+    closePruneDialog();
+    return;
+  }
+  if (state.data.prune.hours !== 12 || !state.data.lastResults[0].changed || !row().textContent.includes('after 12 hours')) {
+    errors.push(`after 12 hours were saved, the clean-up is ${JSON.stringify(state.data.prune)}, and the card says "${row().textContent}"`);
+  }
+
+  toggle().click();
+  if (!(await waitUntil(() => state.data.prune.hours === 0, 15000))) {
+    errors.push(`the clean-up's switch did not turn it off: ${JSON.stringify(state.data.prune)}`);
+    return;
+  }
+  if (toggle().checked || $('#change-prune') || !row().textContent.includes(state.data.prune.words)) {
+    errors.push(`the Limits card says "${row().textContent}" with the clean-up off`);
+  }
+
+  toggle().click();
+  if (!(await waitUntil(() => state.data.prune.hours !== 0, 15000))) {
+    errors.push("the clean-up's switch did not turn it on again");
+    return;
+  }
+  if (state.data.prune.hours !== prune.default || !toggle().checked || 'DOCKER_PRUNE_HOURS' in state.data.env) {
+    errors.push(`on again, the clean-up is ${JSON.stringify(state.data.prune)}, the .env ${JSON.stringify(state.data.env)}`);
+  }
+}
+
 /** Whether *element* is on the screen: shown, not merely in the page. */
 function displayed(element) {
   return element.getClientRects().length > 0;
@@ -3881,10 +4076,11 @@ async function smoke() {
     errors.push('the Docker daemon switch does not show the profile state');
   }
 
-  // So must the devices of this computer it may use, beside it, and the
-  // containers' limits.
+  // So must the devices of this computer it may use, beside it, the
+  // containers' limits and the Docker daemon's clean-up.
   await checkDevices(errors);
   await checkLimits(errors);
+  await checkPrune(errors);
 
   // The logs dialog, through the bridge and the CLI for real (the smoke
   // run's profile has no containers, so the log is empty, not an error).

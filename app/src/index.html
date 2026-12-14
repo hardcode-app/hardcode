@@ -122,6 +122,16 @@
       <div class="modal-actions"><button class="btn" id="lm-cancel">Cancel</button><button class="btn primary" id="lm-save">Save</button></div>
     </div>
   </div>
+  <div id="prune-modal" class="modal hidden">
+    <div class="modal-card prune-card">
+      <h2>Docker clean-up</h2>
+      <p class="muted small">Every hour, the Docker daemon removes the images no container uses (running or stopped) that were built or pulled longer ago than this, and the build cache unused that long. Never containers, volumes or networks. An image you built goes too, and is built again the next time you need it. A running Docker daemon restarts with the change five seconds after your last one, and the containers it runs stop.</p>
+      <div class="field"><label for="pr-hours">Hours</label><input type="text" id="pr-hours" class="mono" inputmode="numeric" autocomplete="off"></div>
+      <div class="muted small" id="pr-hint"></div>
+      <div class="form-error" id="pr-error"></div>
+      <div class="modal-actions"><button class="btn" id="pr-cancel">Cancel</button><button class="btn primary" id="pr-save">Save</button></div>
+    </div>
+  </div>
   <div id="logs-modal" class="modal hidden">
     <div class="modal-card logs-card">
       <div class="logs-head">

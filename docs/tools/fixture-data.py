@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
 
 from hardcode_admin import auth, manifests, shared, totp  # noqa: E402
-from hardcode_cli import allowlist, blocked, devices, dockerfile, langs, limits, stack  # noqa: E402
+from hardcode_cli import allowlist, blocked, devices, dockerfile, langs, limits, prune, stack  # noqa: E402
 
 # A few refusals of each kind: repeated URLs, an upload, refused tunnels.
 SQUID_LOG = """\
@@ -49,6 +49,8 @@ DEFAULTS = {
     # It serves forwards, and every profile has the chart's app.
     "forwardHostTemplate": "{forward}-{name}.dev.example.com",
     "forwards": [{"name": "app", "port": 3000}],
+    # The chart's own default for the Docker sidecar's clean-up.
+    "docker": {"pruneHours": 24},
 }
 
 # The cluster's shared list, which every profile has too, and what every
@@ -301,10 +303,15 @@ def main(stage: Path) -> None:
         "warning": limits.WARNING,
     }
 
+    # Its Docker daemon cleans up unused images and build cache after
+    # compose.yaml's default number of hours.
+    app_prune = prune.state({}, stack.defaults())
+
     app_data = {
         "allowlist": allowlist.as_dicts(allowlist.effective(text, chosen)),
         "devices": app_devices,
         "limits": app_limits,
+        "prune": app_prune,
         "langs": app_langs,
         "extensions": langs.extension_sources(chosen, ["eamodio.gitlens", "somedev.handy-snippets"]),
         "image": image,
@@ -407,6 +414,11 @@ def main(stage: Path) -> None:
         ],
         "requests": [item for item in REQUESTS if item["state"] == "pending"],
         "builtInResources": manifests.built_in_resources(DEFAULTS),
+        "prune": {
+            "hours": effective["docker"]["pruneHours"],
+            "default": manifests.prune_hours({}, DEFAULTS),
+            "words": prune.words(effective["docker"]["pruneHours"]),
+        },
     }
     catalogue = [
         {key: value for key, value in langs.describe(lang, False).items() if key != "enabled"}

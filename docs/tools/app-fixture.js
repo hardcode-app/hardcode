@@ -30,7 +30,7 @@
   };
 
   // The profile the page shows; the allowlist, languages, extensions, image,
-  // devices and limits come from the fixture.
+  // devices, limits and the Docker daemon's clean-up come from the fixture.
   const state = {
     home: '/home/you/.config/hardcode',
     profile: 'default',
@@ -55,6 +55,7 @@
     image: { built: null, languages: null },
     rebuildNeeded: null,
     docker: true,
+    prune: null,
     devices: [],
     limits: null,
     busy: null,
@@ -133,6 +134,7 @@
     state.lan = data.lan;
     state.devices = data.devices;
     state.limits = data.limits;
+    state.prune = data.prune;
     return state;
   }
 

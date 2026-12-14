@@ -46,7 +46,7 @@ from urllib.parse import urlsplit
 from flask import Flask, g, has_request_context, jsonify, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from hardcode_cli import allowlist, blocked, lan, langs, limits, packages
+from hardcode_cli import allowlist, blocked, lan, langs, limits, packages, prune
 
 from . import manifests, operator, shared, totp
 from .approvals import APPROVED, DENIED, PENDING, ApprovalError, Approvals, NoSuchRequest
@@ -152,6 +152,14 @@ EXTENSION_REASON_LENGTH = 1000
 # The volumes whose size an edit may set: the operator compares their sizes,
 # so each must be a Kubernetes quantity.
 SIZED_VOLUMES = ("home", "shared", "docker")
+
+# What docker.pruneHours takes, in the words of a refusal: the hours after
+# which the Docker sidecar cleans up unused images and build cache
+# (hardcode_cli.prune).
+PRUNE_HOURS_RULE = (
+    "docker.pruneHours: the hours after which unused Docker images and build cache are cleaned up, "
+    f"a whole number from 1 to {prune.MAX_HOURS}, {prune.OFF} for never, or null for the cluster's default"
+)
 
 # Wrong second-factor codes before the challenge is thrown away.
 MAX_CODE_ATTEMPTS = 5
@@ -1064,6 +1072,43 @@ class AdminApi:
         return size
 
     @staticmethod
+    def prune_hours(value: object) -> Optional[int]:
+        """
+        After how many hours the Docker sidecar cleans up its daemon's
+        unused images and build cache, from a request's
+        ``docker.pruneHours``: a whole number from 0 (never) to
+        ``prune.MAX_HOURS``, or ``None`` for the chart's default.
+
+        The CRD takes a number: text, "24" too, is refused, and so is a
+        bool. JSON has one kind of number, so 24.0 is 24.
+        """
+        if value is None:
+            return None
+
+        hours = None if isinstance(value, str) else prune.hours_value(value)
+        if hours is None:
+            raise HttpError(400, PRUNE_HOURS_RULE)
+
+        return hours
+
+    def prune_view(self, effective: dict) -> dict:
+        """
+        The Docker sidecar's clean-up of unused images and build cache, in
+        the terms of the CLI's ``hardcode --json docker prune``: the
+        ``hours`` in effect (0: never), the ``default`` a profile without
+        hours of its own takes (the chart's
+        ``profileDefaults.docker.pruneHours``), and the setting in
+        ``words``, the same in the command, the app and here.
+        """
+        hours = effective["docker"]["pruneHours"]
+
+        return {
+            "hours": hours,
+            "default": manifests.prune_hours({}, self.defaults),
+            "words": prune.words(hours),
+        }
+
+    @staticmethod
     def versioned(profile: dict, patch: dict) -> dict:
         """
         *patch*, made conditional: the API server refuses it (409) if the
@@ -1125,6 +1170,13 @@ class AdminApi:
             settings = spec.get(volume)
             if isinstance(settings, dict) and settings.get("size"):
                 settings["size"] = self.volume_size(volume, settings["size"])
+
+        # The Docker sidecar's clean-up, merged into its block as the other
+        # fields are: None removes the profile's own hours, and the chart's
+        # apply again.
+        docker = spec.get("docker")
+        if isinstance(docker, dict) and "pruneHours" in docker:
+            docker["pruneHours"] = self.prune_hours(docker["pruneHours"])
 
         if "allowlist" in spec:
             spec["allowlist"] = _with_newline(str(spec["allowlist"] or ""))
@@ -1996,7 +2048,9 @@ class AdminApi:
         one to an admin, a member's own to them. ``builtInResources`` says
         whether the chart gives every container a memory limit
         (``profileDefaults.builtInResources``): only without, a container
-        may have none. Its ``forwards`` are ``forwards_view``'s.
+        may have none. Its ``forwards`` are ``forwards_view``'s. ``prune``
+        is the Docker sidecar's clean-up of unused images and build cache,
+        with the chart's default (``prune_view``).
         """
         user = self.require("full")
         profile = self.own_profile(user, name)
@@ -2028,6 +2082,7 @@ class AdminApi:
                 "forwards": self.forwards_view(profile),
                 "requests": requests,
                 "builtInResources": manifests.built_in_resources(self.defaults),
+                "prune": self.prune_view(spec),
                 "version": profile["metadata"].get("generation"),
             }
         )

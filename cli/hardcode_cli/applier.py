@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, ContextManager, Optional
 
-from . import devices, envfile, limits, profiles
+from . import devices, envfile, limits, profiles, prune
 
 # How long a profile must go without a change before the containers its
 # changes recreate are recreated, and how often the time is looked at
@@ -59,7 +59,7 @@ COMMAND = "_applier"
 
 # The settings in the profile's .env that changes made here write, and the
 # files: what goes back when they can't be made.
-ENV_KEYS = ("VSCODE_PORT", "ENABLE_DOCKER", devices.ENV_KEY, *limits.ENV_KEYS)
+ENV_KEYS = ("VSCODE_PORT", "ENABLE_DOCKER", devices.ENV_KEY, *limits.ENV_KEYS, prune.ENV_KEY)
 FILES = ("compose.override.yaml", devices.FRAGMENT)
 
 # How long the applier's log may grow before its older half goes.

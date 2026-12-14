@@ -285,9 +285,6 @@ def install_chart(suite: Suite, kubectl: Kubectl) -> None:
         f"profileDefaults.squidImage={SQUID_IMAGE}",
         "profileDefaults.imagePullPolicy=IfNotPresent",
         "profileDefaults.docker.enabled=false",
-        # The Docker sidecar that runs (check_docker_sidecar) runs under
-        # the hourly prune's loop.
-        "profileDefaults.docker.pruneHours=24",
         "profiles[0].name=e2e",
     ]
     command = ["upgrade", "--install", "hc", ROOT / "helm" / "hardcode", "-n", NAMESPACE]
@@ -745,8 +742,8 @@ def check_docker_sidecar(suite: Suite, kubectl: Kubectl) -> None:
     them so, as most provisioners do): the chown-volumes init container
     gives them to uid 1000 first, which rootless dockerd needs to chmod its
     data root. Its VS Code container is the probe image, which waits. The
-    chart has every sidecar prune (pruneHours), so this one starts under
-    the prune's loop.
+    chart has every sidecar clean up unused images and build cache by
+    default (pruneHours: 24), so this one starts under the clean-up's loop.
     """
     suite.section("the Docker sidecar on freshly provisioned volumes")
 
@@ -816,7 +813,7 @@ def check_docker_sidecar(suite: Suite, kubectl: Kubectl) -> None:
     processes = kubectl("exec", DOCKER_POD, "-c", "docker", "--", "ps", "-o", "pid,args")
     lines = [line.strip() for line in processes.text.splitlines()]
     suite.check(
-        "the hourly prune waits beside the daemon, whose rootlesskit is still the first process",
+        "the hourly clean-up waits beside the daemon, whose rootlesskit is still the first process",
         any(line.startswith("1 rootlesskit") for line in lines) and any("sleep 3600" in line for line in lines),
         processes.text,
     )
