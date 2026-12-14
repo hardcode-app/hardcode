@@ -113,7 +113,7 @@ workstation; a runner needs nothing but Docker:
 | Maintenance scripts | `tests/maintenance.py` |
 | Pin ages | pull requests only: `maintenance/pins.py ages` against the base branch, so every pin the pull request changes must be a week old where it was published ([development.md](development.md#dependencies)) |
 | Images build | squid, gateway, the Docker sidecar, admin, and a minimal VS Code image (every language off) with a BuildKit cache |
-| Operator end-to-end (kind) | `tests/e2e_kind.py`: the cluster is created in the job, its node capped at 6g |
+| Operator end-to-end (kind) | `tests/e2e_kind.py`: the cluster is created in the job, its node capped at 6g; the runner first allows unprivileged user namespaces, which Ubuntu 24.04's AppArmor forbids by default and the Docker sidecar's rootless daemon needs |
 
 Dependencies move by themselves, a week old at the earliest, and the
 updates that need no one merge themselves: [development.md](development.md#dependencies)

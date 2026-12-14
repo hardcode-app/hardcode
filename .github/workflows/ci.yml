@@ -264,6 +264,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/build-image
+      # The Docker sidecar's rootless dockerd makes user namespaces, on this
+      # runner's kernel (the kind node is a container on it). Ubuntu 24.04's
+      # AppArmor forbids unprivileged ones by default, and rootlesskit then
+      # can't start its child ("fork/exec /proc/self/exe: operation not
+      # permitted"); a cluster's nodes allow them, and so does this
+      # throwaway runner.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # kind, kubectl and helm are in the image; the cluster is created and
       # deleted by the script, its node container capped.
       - run: KIND_NODE_MEMORY=6g tests/e2e_kind.py
