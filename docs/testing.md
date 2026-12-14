@@ -88,7 +88,8 @@ with a fixture in place of the Tauri bridge / the API
 built by the real parsers (`docs/tools/fixture-data.py`), and captures each
 view with headless Chrome at 1280×860, or at the size the script's `SIZES`
 gives it (`admin-new-profile-short`, at 1280×600: a dialog taller than the
-window keeps its title and buttons in view). Regenerate after changing
+window keeps its title and buttons in view; `app-overview`, the README's
+first picture, at 1280×910, with its counts whole). Regenerate after changing
 either page and check that the docs still describe what the pictures show.
 
 ## Continuous integration

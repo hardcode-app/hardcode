@@ -148,9 +148,11 @@ declare -A SHOTS=(
 )
 
 # The pictures of another window than WIDTH x HEIGHT: a dialog taller than
-# a short window keeps its title and buttons in view, and scrolls between.
+# a short window keeps its title and buttons in view, and scrolls between;
+# the app's overview, the README's first picture, shows its counts whole.
 declare -A SIZES=(
   [admin-new-profile-short]="1280,600"
+  [app-overview]="1280,910"
 )
 
 names=("$@")
