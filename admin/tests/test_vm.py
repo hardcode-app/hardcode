@@ -12,7 +12,13 @@ import json
 import unittest
 
 from hardcode_admin import manifests
-from hardcode_admin.operator import Operator, profiles_path, unschedulable_for_kvm, vm_state
+from hardcode_admin.operator import (
+    Operator,
+    profiles_path,
+    unschedulable_for_kvm,
+    vm_disk_from_log,
+    vm_state,
+)
 from hardcode_admin.web import create_app
 
 from .helpers import FakeK8s, chart_defaults, profile, ready_pod
@@ -25,6 +31,9 @@ PVCS = "/api/v1/namespaces/test/persistentvolumeclaims"
 DISK = f"{PVCS}/vmp-vm-disk"
 KEY = "/api/v1/namespaces/test/secrets/vmp-vm-key"
 VM_CONFIG = "/api/v1/namespaces/test/configmaps/vmp-vm"
+
+# The line the VM's sidecar logs about its disk (hardcode_vm.DISK_LINE).
+DISK_LOG = "[vm] the guest's disk: {size} bytes (x GiB), SIZE asks for {asked} bytes (y GiB)\n"
 
 # The cluster's KVM, as the operator is given it: the device plugin on, and
 # the nodes' kvm group.
@@ -227,6 +236,7 @@ class FallbackTests(unittest.TestCase):
         vm = container(objects, "vm")
         self.assertTrue(vm["securityContext"]["privileged"])
         self.assertNotIn("allowPrivilegeEscalation", vm["securityContext"])
+        self.assertNotIn("seccompProfile", vm["securityContext"], "a privileged container gets none")
         self.assertEqual(vm["securityContext"]["runAsUser"], 1000)
         self.assertNotIn(manifests.KVM_RESOURCE, vm["resources"].get("limits", {}))
         self.assertIn({"name": "kvm", "mountPath": "/dev/kvm"}, vm["volumeMounts"])
@@ -332,7 +342,7 @@ class ResourcesTests(unittest.TestCase):
         self.assertEqual(resources, {"limits": {manifests.KVM_RESOURCE: "1"}})
 
     def test_the_disks_volume_has_room_for_the_disk(self):
-        self.assertEqual(manifests.vm_disk_size("50Gi"), "51520Mi")
+        self.assertEqual(manifests.vm_disk_size("50Gi"), "55955Mi")
         self.assertGreater(
             manifests.quantity_bytes(manifests.vm_disk_size("1Gi")),
             manifests.quantity_bytes("1Gi") * 1.005 + 64 * 1024 * 1024 - 1,
@@ -394,6 +404,28 @@ class StateTests(unittest.TestCase):
         self.assertEqual(stopped, {"state": "stopped", "message": "there is no /dev/kvm in this container"})
         self.assertEqual(vm_state(None)["state"], "pending")
 
+        # Stopped this time, with no last state yet.
+        exited = vm_state(self.pod({"state": {"terminated": {"exitCode": 74, "message": "the volume is full\n"}}}))
+        self.assertEqual(exited, {"state": "stopped", "message": "the volume is full"})
+
+    def test_waiting_for_its_first_start_is_pending(self):
+        # Every start goes through these, and a fallback pod on a node
+        # without /dev/kvm stays in ContainerCreating.
+        for reason in ("PodInitializing", "ContainerCreating", "ImagePullBackOff"):
+            with self.subTest(reason=reason):
+                waiting = vm_state(self.pod({"ready": False, "state": {"waiting": {"reason": reason}}}))
+                self.assertEqual(waiting["state"], "pending")
+                self.assertIn(reason, waiting["message"])
+
+        no_reason = vm_state(self.pod({"ready": False, "state": {"waiting": {}}}))
+        self.assertEqual(no_reason["state"], "pending")
+
+    def test_the_disk_line_the_sidecar_logs(self):
+        # As hardcode_vm.DISK_LINE writes it (tests/vm.py reads the real one).
+        head = "[vm] first start\n" + DISK_LOG.format(size=1024, asked=2048) + "SeaBIOS (version 1.17)\n"
+        self.assertEqual(vm_disk_from_log(head), (1024, 2048))
+        self.assertIsNone(vm_disk_from_log("[vm] first start\nthe guest's disk: 1 bytes\n"))
+
     def test_no_node_offers_kvm(self):
         pending = {
             "status": {
@@ -439,7 +471,7 @@ class OperatorTests(unittest.TestCase):
 
         self.reconcile(VM_ON)
         disk = self.k8s.get(DISK)
-        self.assertEqual(disk["spec"]["resources"]["requests"]["storage"], "51520Mi")
+        self.assertEqual(disk["spec"]["resources"]["requests"]["storage"], "55955Mi")
         self.assertEqual(disk["metadata"]["ownerReferences"][0]["kind"], "Profile")
         self.assertEqual(self.k8s.get(STS)["spec"]["volumeClaimTemplates"], templates)
 
@@ -481,7 +513,7 @@ class OperatorTests(unittest.TestCase):
         self.k8s.merge_patch = refuse
         status = self.reconcile({"vm": {"enabled": True, "size": "80Gi"}})
         self.assertIn(
-            "the VM's disk volume stays at 51520Mi (its StorageClass may not allow growing it)", status["message"]
+            "the VM's disk volume stays at 55955Mi (its StorageClass may not allow growing it)", status["message"]
         )
 
     def test_off_keeps_the_disk_and_the_key_and_takes_its_configmap(self):
@@ -519,6 +551,75 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(status["weakened"], ["kvm"])
         self.assertEqual(status["vm"]["state"], "booting")
         self.assertIn("VM booting", status["message"])
+
+    def vm_pod(self, container: str, ready: bool, log: str) -> None:
+        """
+        The profile's pods, its VS Code pod's VM sidecar running as
+        *container*, *ready* or booting, with *log* the head of its log.
+        """
+        vscode = ready_pod("vmp", "vscode")
+        vscode["status"]["containerStatuses"] = [
+            {"name": "vscode", "ready": True, "state": {"running": {}}},
+            {"name": "vm", "ready": ready, "state": {"running": {}}, "containerID": container},
+        ]
+        vscode["metadata"]["annotations"] = {manifests.ANNOTATION_TOKEN_HASH: ""}
+        self.k8s.pods = [ready_pod("vmp", "squid"), ready_pod("vmp", "coredns"), vscode]
+        self.k8s.logs_by_pod[f"{vscode['metadata']['name']}/vm"] = log
+
+    def vm_log_reads(self) -> int:
+        return len([read for read in self.k8s.log_reads if read["container"] == "vm"])
+
+    def test_a_disk_smaller_than_asked_is_said(self):
+        self.reconcile(VM_ON)
+        self.vm_pod("containerd://one", True, DISK_LOG.format(size=49816529920, asked=53687091200))
+
+        status = self.reconcile(VM_ON)
+        self.assertEqual(status["vm"]["disk"], {"size": "46.4Gi", "asked": "50.0Gi"})
+        self.assertIn("the VM's disk is 46.4Gi, not the 50.0Gi asked: its volume has no more room", status["message"])
+
+        # The head of the log alone, once for the container.
+        self.assertEqual(self.k8s.log_reads[-1]["limit"], 64 * 1024)
+        self.reconcile(VM_ON)
+        self.assertEqual(self.vm_log_reads(), 1)
+
+        # A new container is read again: here with all of its disk.
+        self.vm_pod("containerd://two", True, DISK_LOG.format(size=53687091200, asked=53687091200))
+        status = self.reconcile(VM_ON)
+        self.assertNotIn("disk", status["vm"])
+        self.assertEqual(self.vm_log_reads(), 2)
+
+    def test_a_disk_not_said_yet_is_read_for_until_the_guest_is_ready(self):
+        self.reconcile(VM_ON)
+        self.vm_pod("containerd://one", False, "[vm] first start: copying the cloud image\n")
+        self.reconcile(VM_ON)
+        self.reconcile(VM_ON)
+        self.assertEqual(self.vm_log_reads(), 2, "booting: the line may come")
+
+        # Ready without it (a log the kubelet rotated): not read again.
+        self.vm_pod("containerd://one", True, "the guest's console\n")
+        self.reconcile(VM_ON)
+        status = self.reconcile(VM_ON)
+        self.assertEqual(self.vm_log_reads(), 3)
+        self.assertNotIn("disk", status["vm"])
+
+    def test_what_a_status_leaves_out_is_removed(self):
+        self.reconcile(VM_ON)
+        self.vm_pod("containerd://one", True, DISK_LOG.format(size=1073741824, asked=2147483648))
+        self.reconcile(VM_ON)
+        stored = self.k8s.get(f"{PROFILES}/vmp")["status"]
+        self.assertEqual((stored["weakened"], stored["vm"]["disk"]["size"]), (["kvm"], "1.0Gi"))
+
+        # All of its disk: the disk's report goes, the VM's state stays.
+        self.vm_pod("containerd://two", True, DISK_LOG.format(size=2147483648, asked=2147483648))
+        self.reconcile(VM_ON)
+        stored = self.k8s.get(f"{PROFILES}/vmp")["status"]
+        self.assertEqual(stored["vm"], {"state": "ready", "message": "the guest's SSH server answers (ssh vm)"})
+
+        # The VM off: neither its state nor the weakening stays behind.
+        self.reconcile({})
+        stored = self.k8s.get(f"{PROFILES}/vmp")["status"]
+        self.assertNotIn("vm", stored)
+        self.assertNotIn("weakened", stored)
 
     def test_no_node_offering_kvm_is_said_in_words(self):
         self.reconcile(VM_ON)
@@ -623,6 +724,21 @@ class ApiTests(MemberTestCase):
         self.assertNotIn("vm", copied)
         self.assertNotIn("devices", copied)
         self.assertEqual(member.get("/api/profiles/copy").json["weakened"], [])
+
+    def test_an_admins_copy_has_neither_until_switched_on(self):
+        self.admin.patch("/api/profiles/team-a", json={"vm": {"enabled": True, "cpus": 4}, "devices": ["kvm"]})
+
+        copy = self.admin.post("/api/profiles", json={"name": "team-b", "from": "team-a"})
+        self.assertEqual(copy.status_code, 201, copy.json)
+
+        copied = self.stored_spec("team-b")
+        self.assertNotIn("vm", copied)
+        self.assertNotIn("devices", copied)
+        self.assertEqual(copy.json["weakened"], [])
+
+        # Switched on afterwards, as any profile is.
+        switched = self.admin.patch("/api/profiles/team-b", json={"vm": {"enabled": True}})
+        self.assertEqual((switched.status_code, switched.json["weakened"]), (200, ["kvm"]))
 
     def test_what_is_refused(self):
         refused = {

@@ -12,6 +12,8 @@ qemu-img and cloud-localds and a fake qemu (tests/fixtures/fake_qemu.py).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import socket
@@ -179,6 +181,29 @@ class Disk(unittest.TestCase):
         self.assertLess(made, 10 * vm.GiB)
         self.assertGreater(made, 9 * vm.GiB)
         self.assertEqual(made % vm.MiB, 0)
+
+    def test_the_log_says_how_big_the_disk_is_and_how_big_size_asks(self):
+        # The line the operator reads (operator.vm_disk_from_log).
+        cases = {
+            "kept to the volume": ("50Gi", 10 * vm.GiB, 0, 50 * vm.GiB),
+            "as asked": ("50Gi", 1024 * vm.GiB, 50 * vm.GiB, 50 * vm.GiB),
+            "SIZE in decimal units, to the MiB": ("50G", 1024 * vm.GiB, 0, 50 * 10**9 // vm.MiB * vm.MiB),
+        }
+        for case, (size, free, existing, asked) in cases.items():
+            with self.subTest(case=case):
+                # Each case on a volume of its own: no disk the last one made.
+                self.paths.disk.unlink(missing_ok=True)
+
+                said = io.StringIO()
+                with contextlib.redirect_stdout(said):
+                    made, _ = self.prepare(size, existing=existing, free=free)
+
+                line = said.getvalue().splitlines()[-1]
+                self.assertEqual(
+                    line,
+                    f"[vm] the guest's disk: {made} bytes ({vm.gib(made)}), "
+                    f"SIZE asks for {asked} bytes ({vm.gib(asked)})",
+                )
 
     def test_a_half_made_disk_is_made_again(self):
         self.paths.partial_disk.write_bytes(b"half")

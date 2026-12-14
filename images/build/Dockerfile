@@ -23,8 +23,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       # the suites' tools; Python, venv (and its pip) to install uv, and the
       # shared library PyInstaller bundles; the libraries are in uv.lock;
-      # iproute2's ip for tests/proxy.py, which routes squid to its origins
-      ca-certificates curl git file jq openssl openssh-client xvfb iproute2 \
+      # iproute2's ip for tests/proxy.py, which routes squid to its origins;
+      # e2fsprogs' mkfs.ext4 and dumpe2fs for tests/vm.py, which makes ext4
+      # filesystems of the VM disk's volume sizes (the base image has it;
+      # named so that it stays)
+      ca-certificates curl git file jq openssl openssh-client xvfb iproute2 e2fsprogs \
       python3 python3-venv libpython3.14 \
       # the app: Rust (and rustfmt) and Tauri's libraries; patchelf and squashfs for the AppImage.
       # Rust is the archive's versioned 1.97 (resolute-updates), as Tauri's plugins

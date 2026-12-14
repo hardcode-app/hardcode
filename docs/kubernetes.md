@@ -621,8 +621,10 @@ can make the VM's sidecar privileged instead, with the node's `/dev/kvm`
 finds it, which the sidecar's user needs to open it): only that sidecar,
 never the VS Code container, and the
 [security model](security.md#a-virtual-machine-on-kubernetes) says what
-that gives away. With neither, a VM doesn't start, and the admin's
-switch is greyed out and says why.
+that gives away. With the fallback, every node the profiles' pods may run
+on needs `/dev/kvm`: the chart has no node selector for them, and a pod
+on a node without one waits in *ContainerCreating*. With neither, a VM
+doesn't start, and the admin's switch is greyed out and says why.
 
 Only an admin switches it on, for one profile, on the profile's
 **Settings** tab ([admin](admin.md#settings)), or in its spec; its member
@@ -640,13 +642,20 @@ spec:
 ```
 
 - **Its disk** is a volume of its own, the PVC `<profile>-vm-disk`, which
-  the operator makes the first time the VM is on: a little larger than
-  `size` (0.5% and 64Mi more, for the disk image's own tables), in
-  `vm.storageClass` or the default StorageClass. A larger `size` grows
-  the volume, where its StorageClass allows that, and the guest's disk at
-  its next start; it never shrinks, and the status says when it can't
-  grow. It stays while the VM is off or the profile suspended, and goes
-  when the profile is deleted.
+  the operator makes the first time the VM is on, in `vm.storageClass` or
+  the default StorageClass. The volume is larger than `size`, by about
+  8.5% and 400Mi (55955Mi for 50Gi): room for what an ext4 filesystem
+  keeps for itself as it is made by default (5% for root, its inode
+  tables and journal), and for the disk image's own tables. On such a
+  volume, or one whose filesystem keeps less (XFS; ext4 made with no
+  room for root, as the many CSI drivers that format through Kubernetes'
+  mount library make it), the guest gets all of `size`. Where the volume's filesystem keeps more, the guest gets
+  what fits, and `status.vm.disk`, the profile's message and the admin
+  say how big the disk is. A larger `size` grows the volume, where its
+  StorageClass allows that, and the guest's disk at its next start; it
+  never shrinks, and the status says when it can't grow. It stays while
+  the VM is off or the profile suspended, and goes when the profile is
+  deleted.
 - **Every restart of the VS Code pod restarts the VM**: switching it on or
   off, a change of its CPUs, memory or image, the profile's packages, a
   new image, a chart upgrade. The guest is shut down cleanly first (the
@@ -655,10 +664,14 @@ spec:
   nothing.
 - **VS Code doesn't wait for the guest.** The profile is `Ready` when VS
   Code is, and its Services keep sending to VS Code while the guest
-  boots. The status's `vm` says how the guest is: `booting` until its SSH
-  server answers, `ready`, or `stopped` with why (KVM it can't use, a
-  setting it can't run with, a full volume), `pending` while the pod
-  isn't running; the profile's message says it too, until it is ready.
+  boots. The status's `vm` says how the guest is: `pending` while the pod
+  isn't running or the sidecar is on its way to starting, `booting` until
+  its SSH server answers, `ready`, or `stopped` with why (KVM it can't
+  use, a setting it can't run with, a full volume); the profile's
+  message says it too, until it is ready. The Services send to the pod
+  whether VS Code itself is ready or not (`publishNotReadyAddresses`), so
+  as the pod starts, a browser may briefly get a refused connection
+  rather than *no endpoints*; nothing more is reachable than before.
 - **No node with KVM to spare**: the pod waits (*Pending*), and the
   status says `no node offers KVM`.
 - **Memory**: the guest has `memory`, and its sidecar counts on top of VS
@@ -847,7 +860,9 @@ its access option ryan isn't one of the chart's …`), `observedGeneration`,
 for), `lastReconciled`, `weakened` (what weakens the sandbox: `kvm`, or
 `kvm (privileged)` while a VM's sidecar is privileged for it; absent
 when nothing does) and `vm` (while the profile has a VM: `{state,
-message}`, `state` one of `pending`, `booting`, `ready` and `stopped`). `kubectl get profiles` (short name `hcp`) shows the
+message, disk}`, `state` one of `pending`, `booting`, `ready` and
+`stopped`; `disk`, `{size, asked}`, only while the guest's disk is
+smaller than `vm.size` asks, its volume having no more room). `kubectl get profiles` (short name `hcp`) shows the
 phase, the owner, the image, whether it is suspended, the DNS ClusterIP
 and its age.
 
@@ -1080,8 +1095,9 @@ pod then has:
 
 - the `vm` sidecar: uid 1000, every capability dropped, a read-only root,
   no privilege escalation, and `hardcode-app.github.io/kvm: 1` from the
-  device plugin; with the chart's fallback instead, privileged, with the
-  node's `/dev/kvm` (a hostPath of type `CharDevice`). Its settings are
+  device plugin, under the runtime's default seccomp profile; with the
+  chart's fallback instead, privileged, with the node's `/dev/kvm` (a
+  hostPath of type `CharDevice`). Its settings are
   in its environment, the disk's size in the ConfigMap `<profile>-vm`
   (which the sidecar reads as it starts, so that a larger disk restarts
   nothing). Its readiness probe waits for the guest's SSH server, and
@@ -1097,7 +1113,14 @@ pod then has:
   and resources stay as they are;
 - VS Code's Service and the forwards' with `publishNotReadyAddresses`, so
   that a booting guest, which keeps the pod from being ready, never takes
-  VS Code offline.
+  VS Code offline. That passes over VS Code's own readiness too: while
+  it starts, a connection is refused rather than finding no endpoint,
+  and nothing is reachable that wasn't.
+
+The sidecar logs how big the guest's disk is, and how big `size` asks,
+before the guest's console; the operator reads that line from the head of
+the sidecar's log, once for each start of it, and says in the status when
+the disk is smaller.
 
 `spec.devices: [kvm]` gives the `vscode` container the device plugin's
 resource and the pod `kvm.group`, and nothing else. A profile with

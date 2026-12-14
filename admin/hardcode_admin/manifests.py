@@ -94,9 +94,36 @@ VM_MAX_CPUS = 255
 
 # The room the disk's volume has above the guest's disk: qcow2's own tables
 # and some to spare, as the sidecar keeps the disk within what the volume
-# holds (hardcode_vm.HEADROOM_FRACTION and HEADROOM_BYTES).
+# has free for its user, less these (hardcode_vm.HEADROOM_FRACTION and
+# HEADROOM_BYTES).
 VM_DISK_HEADROOM_FRACTION = 0.005
 VM_DISK_HEADROOM_BYTES = 64 * 1024 * 1024
+
+# What a filesystem made on the volume keeps from its user, so that the
+# volume is made large enough for the guest to get all of its size
+# (vm_disk_size). ext4 as mke2fs makes it by default, which keeps the most
+# of the filesystems a provisioner makes (XFS keeps less):
+#
+# - 5% of its blocks for root (-m 5), which the sidecar's uid 1000 can't use.
+#   Provisioners that format through Kubernetes' mount-utils pass -m 0, and
+#   then that 5% is the volume's to spare.
+# - Its inode tables: a 256-byte inode for every 16 KiB (inode_size and
+#   inode_ratio), 1/64 of the volume; and a block bitmap and an inode bitmap
+#   for every 32768 blocks, 1/16384.
+# - Its journal: at most 64 MiB below 16 GiB, and above it at most 1/128 of
+#   the volume (128 MiB from 16 GiB, doubling with the volume to 1 GiB from
+#   128 GiB): within 64 MiB and 1/128 of the volume either way.
+# - Some fixed room: the superblock's backups, each with the group
+#   descriptors and the blocks reserved to grow them (about 4 MiB a backup,
+#   a dozen to two dozen of them), the orphan file, the root and lost+found
+#   folders, and the kernel's own reserve against running out (the smaller
+#   of 2% and 16 MiB).
+#
+# tests/vm.py makes ext4 filesystems of the sizes this gives and checks the
+# sidecar finds room for the whole disk on each.
+VM_VOLUME_RESERVED_FRACTION = 0.05
+VM_VOLUME_METADATA_FRACTION = 1 / 64 + 1 / 16384 + 1 / 128
+VM_VOLUME_FIXED_BYTES = (64 + 256) * 1024 * 1024
 
 # How long the pod gives its containers to stop while the VM is on, and how
 # long of that the sidecar gives the guest to shut down (SHUTDOWN_SECONDS),
@@ -1307,11 +1334,24 @@ def mebibytes(size: float) -> str:
 
 def vm_disk_size(size: str) -> str:
     """
-    The size of the PVC for a guest disk of *size*: that, and the headroom
-    the sidecar keeps on the volume (qcow2's tables, and some to spare), so
-    that the guest gets all of *size*.
+    The size of the PVC for a guest disk of *size*, so that the guest gets
+    all of it on an ext4 volume as mke2fs makes it by default: the disk,
+    the headroom the sidecar keeps on the volume (qcow2's tables, and some
+    to spare), and what the filesystem keeps from the sidecar's user (its
+    root reserve, metadata and journal, and some fixed room:
+    VM_VOLUME_*). About 8.5% more than *size*, and some 400 MiB.
+
+    A filesystem that keeps more than that leaves the guest less, which the
+    sidecar says, and the profile's status with it.
     """
-    return mebibytes(quantity_bytes(size) * (1 + VM_DISK_HEADROOM_FRACTION) + VM_DISK_HEADROOM_BYTES)
+    # What the sidecar needs free for its user: room = free * (1 -
+    # fraction) - bytes, at least the disk.
+    free = (quantity_bytes(size) + VM_DISK_HEADROOM_BYTES) / (1 - VM_DISK_HEADROOM_FRACTION)
+
+    # The volume that leaves that much free, with the filesystem's fixed
+    # room taken first and its fractions of the whole volume after.
+    kept = VM_VOLUME_RESERVED_FRACTION + VM_VOLUME_METADATA_FRACTION
+    return mebibytes((free + VM_VOLUME_FIXED_BYTES) / (1 - kept))
 
 
 def vm_resources(own_resources: bool, configured: Any, memory: str) -> dict:
@@ -2219,9 +2259,13 @@ def _vm_container(build: _Build) -> dict:
         resources.setdefault("limits", {})[KVM_RESOURCE] = "1"
     else:
         # The fallback: privileged, which rules out allowPrivilegeEscalation
-        # false (the API server refuses the two together); the guest still
-        # runs as uid 1000.
+        # false (the API server refuses the two together), and gets no
+        # seccomp profile from the runtime whatever it asks (containerd and
+        # CRI-O give a privileged container none), so none is asked for:
+        # qemu's -sandbox is all that is left. The guest still runs as uid
+        # 1000, in an image with no setuid program (images/vm/Dockerfile).
         del security["allowPrivilegeEscalation"]
+        del security["seccompProfile"]
         security["privileged"] = True
         mounts.append({"name": "kvm", "mountPath": "/dev/kvm"})
 
@@ -2410,8 +2454,12 @@ def _vscode_statefulset(build: _Build) -> dict:
     }
 
     # The group that may open /dev/kvm, while a container has it. It is the
-    # whole pod's (Kubernetes has supplementary groups per pod only): a
-    # container without /dev/kvm gains nothing by it.
+    # whole pod's (Kubernetes has supplementary groups per pod only). A
+    # container without /dev/kvm can't open it all the same, but the Docker
+    # sidecar is privileged by default, and a privileged container has
+    # every device of the node: its uid-1000 daemon can then open /dev/kvm.
+    # The containers it starts probably can't (rootless Docker sets their
+    # groups in its user namespace); untested. docs/security.md says so.
     if build.kvm_group:
         pod["securityContext"] = {"supplementalGroups": build.kvm_group}
 

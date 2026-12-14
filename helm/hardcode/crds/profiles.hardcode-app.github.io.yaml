@@ -313,3 +313,10 @@ spec:
                   properties:
                     state: { type: string }
                     message: { type: string }
+                    # The guest's disk, while its volume had no room for all
+                    # of vm.size: how big it is, and how big it was asked.
+                    disk:
+                      type: object
+                      properties:
+                        size: { type: string }
+                        asked: { type: string }

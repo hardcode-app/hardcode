@@ -2220,7 +2220,8 @@ class AdminApi:
         An admin may give it an ``owner``, an account's email, and an
         ``access`` option (``access_option_name``); a copy never takes its
         source's, so that an empty choice is the chart's default, as the
-        dialog says. A member's is their own,
+        dialog says, nor its VM or devices, which an admin switches on
+        afterwards, as for any profile. A member's is their own,
         and only as many as their rights allow; they copy only their own
         profiles, and only what they may set themselves (``MEMBER_COPIED``),
         and can't give it an image, a host, an owner or an access option.
@@ -2297,6 +2298,13 @@ class AdminApi:
                 spec.pop("vscodeToken", None)
                 spec.pop("owner", None)
                 spec.pop("access", None)
+
+                # Nor a VM or KVM in VS Code: each weakens the sandbox, so
+                # an admin switches it on for the copy through Settings,
+                # after the question that says what it gives, and the
+                # checks a change gets.
+                spec.pop("vm", None)
+                spec.pop("devices", None)
 
             if source and not admin:
                 source_spec = source.get("spec") or {}

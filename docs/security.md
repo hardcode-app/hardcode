@@ -317,17 +317,37 @@ the sandbox: code in the guest is as trusted as code in VS Code.
   a profile can't set it) makes the VM's sidecar privileged, with the
   node's `/dev/kvm` mounted. A privileged container sees every device of
   the node, and the container runtime hardly holds it in, so a way out of
-  qemu is then a way onto the node as root. Only that sidecar is privileged:
-  the VS Code container keeps its own settings, and a profile's
-  `devices` never takes this route (without the plugin, it isn't given).
-  The profile is marked `weakened: kvm (privileged)`, and the admin's
-  question before switching a VM on says what that adds.
+  qemu is then a way onto the node as root. In particular:
+  - `allowPrivilegeEscalation: false` is gone (Kubernetes refuses it
+    beside `privileged`). The image has no setuid or setgid program left
+    for a way up from uid 1000 (`tests/vm.py` checks), but whatever runs
+    there could gain privileges by any other route.
+  - The runtime's seccomp profile doesn't apply: containerd and CRI-O
+    give a privileged container none, whatever it asks for, so the
+    operator doesn't ask. qemu's own `-sandbox` is the only system-call
+    filter left.
+  - The VM's image (`vm.image`, the chart's or a profile's) then runs
+    privileged on the node. Only an admin sets a profile's, through the
+    API or `kubectl` (the admin's page has no box for it), as with
+    `extraVolumes`; choose it as you would any privileged image.
+
+  Only that sidecar is privileged: the VS Code container keeps its own
+  settings, and a profile's `devices` never takes this route (without
+  the plugin, it isn't given). The profile is marked `weakened: kvm
+  (privileged)`, and the admin's question before switching a VM on says
+  what that adds.
 - **`kvm.group` is the whole pod's.** Kubernetes gives supplementary
   groups to a pod, not a container, so while the VM or `devices: kvm` is
   on, every container of the VS Code pod (VS Code, the Docker sidecar,
-  the init containers) has the group. Only those given `/dev/kvm` can
-  open it; for the others, the group reaches only files that it owns, in
-  their images and volumes.
+  the init containers) has the group. A container without `/dev/kvm`
+  can't open it all the same, but the Docker sidecar is privileged by
+  default (`docker.privileged`), and a privileged container has every
+  device of the node: its rootless daemon, uid 1000 with the group, can
+  then open the node's `/dev/kvm`. The containers that daemon starts
+  probably can't, as rootless Docker sets their groups inside its user
+  namespace, where the node's KVM group isn't mapped; that is untested.
+  For the rest, the group reaches only files it owns, in the containers'
+  images and volumes.
 - **The key is the profile's, and the guest's root.** The operator makes
   an Ed25519 key pair for each profile once, with `ssh-keygen`, into the
   Secret `<profile>-vm-key`. The VS Code container has the private half

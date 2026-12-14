@@ -390,6 +390,26 @@ node that offers some may have all of them in use
 (`kvm.devicePlugin.count`), or be kept from the plugin by
 `kvm.devicePlugin.nodeSelector`.
 
+### The VS Code pod stays in `ContainerCreating`, and the VM *pending*
+
+With the chart's privileged fallback (`profileDefaults.vm.privileged`),
+the VM's sidecar mounts the node's `/dev/kvm`, and on a node without one
+the pod can't start: `kubectl describe pod` says the hostPath type check
+failed for `/dev/kvm`, and the status says the VM is pending. The chart
+has no node selector for profiles' pods, so with the fallback every node
+they may run on needs KVM. The device plugin doesn't have that problem:
+its resource places the pod only on a node that offers KVM
+([KVM on the nodes](kubernetes.md#kvm-on-the-nodes)).
+
+### The VM's disk is smaller than asked
+
+The status says `the VM's disk is …, not the … asked: its volume has no
+more room for it`. The operator makes the disk's volume large enough for
+ext4 as it is made by default; this volume's filesystem keeps more for
+itself, so the guest got what fits. A larger `vm.size` grows the volume,
+where its StorageClass allows, and the guest's disk with it at the VM's
+next start.
+
 ### The VM is *stopped*
 
 The status's `vm` (and the admin's Settings tab) says why, in the VM

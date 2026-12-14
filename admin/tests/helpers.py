@@ -221,11 +221,15 @@ class FakeK8s:
                 "please apply your changes to the latest version and try again",
             )
 
+        # As RFC 7386 has it: an object merged into what isn't one is
+        # merged into an empty one, so that its nulls are dropped there too.
         def merge(target: dict, changes: dict) -> None:
             for name, value in changes.items():
                 if value is None:
                     target.pop(name, None)
-                elif isinstance(value, dict) and isinstance(target.get(name), dict):
+                elif isinstance(value, dict):
+                    if not isinstance(target.get(name), dict):
+                        target[name] = {}
                     merge(target[name], value)
                 else:
                     target[name] = copy.deepcopy(value)
@@ -274,19 +278,23 @@ class FakeK8s:
         container: str,
         since_seconds: int | None = None,
         tail_lines: int | None = None,
+        limit_bytes: int | None = None,
     ) -> str:
         """
         A container's log from ``logs_by_pod`` (``"<pod>/<container>"``),
-        only its last *tail_lines* lines when asked, as the kubelet does.
-        Every read is recorded in ``log_reads``.
+        only its last *tail_lines* lines when asked, and no more than
+        *limit_bytes* of that, as the kubelet does. Every read is recorded
+        in ``log_reads``.
         """
-        self.log_reads.append({"pod": pod, "container": container, "since": since_seconds, "tail": tail_lines})
+        self.log_reads.append(
+            {"pod": pod, "container": container, "since": since_seconds, "tail": tail_lines, "limit": limit_bytes}
+        )
         text = self.logs_by_pod.get(f"{pod}/{container}", "")
 
-        if tail_lines is None:
-            return text
+        if tail_lines is not None:
+            text = "".join(text.splitlines(keepends=True)[-tail_lines:])
 
-        return "".join(text.splitlines(keepends=True)[-tail_lines:])
+        return text if limit_bytes is None else text[:limit_bytes]
 
     def watch(self, *args, **kwargs) -> None:
         return None

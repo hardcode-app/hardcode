@@ -61,12 +61,18 @@ FROM ubuntu:resolute-20261006@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a31
 # qemu for x86 guests (with SeaBIOS and libslirp, user-mode networking),
 # qemu-img, and cloud-localds for the seed; python3 for the entrypoint, the
 # standard library only. The user the VM runs as, uid 1000.
+#
+# No setuid or setgid bit is left on anything (su, mount, passwd, …): in the
+# chart's privileged fallback the container can't have
+# allowPrivilegeEscalation false, and such a program would be a way from
+# uid 1000 to root in a privileged container. tests/vm.py checks.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils python3 \
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove ubuntu \
  && groupadd --gid 1000 hardcode \
- && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hardcode
+ && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hardcode \
+ && find / -xdev -perm /6000 -exec chmod a-s {} +
 
 COPY --chmod=0755 hardcode_vm.py /usr/local/bin/hardcode-vm
 

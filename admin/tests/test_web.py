@@ -1746,7 +1746,13 @@ class WebTests(unittest.TestCase):
         )
         self.assertEqual(
             self.k8s.log_reads[-1],
-            {"pod": "team-a-vscode-0", "container": "vscode", "since": None, "tail": web.EXTENSION_LOG_LINES},
+            {
+                "pod": "team-a-vscode-0",
+                "container": "vscode",
+                "since": None,
+                "tail": web.EXTENSION_LOG_LINES,
+                "limit": None,
+            },
             "the StatefulSet's pod, by name, and only the end of its log",
         )
 

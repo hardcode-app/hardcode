@@ -1588,6 +1588,17 @@ def check_vm(suite: Suite) -> None:
         json.dumps({key: spec.get(key) for key in ("vm", "devices")}, indent=2),
     )
 
+    # The API server keeps only the status fields the CRD names.
+    status = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]
+    vm_status = status.get("vm", {}).get("properties", {})
+    suite.check(
+        "the CRD keeps the status's weakened, and its vm: state, message and a short disk's size and asked",
+        status.get("weakened", {}).get("type") == "array"
+        and set(vm_status) == {"state", "message", "disk"}
+        and set(vm_status["disk"].get("properties", {})) == {"size", "asked"},
+        json.dumps({key: status.get(key) for key in ("weakened", "vm")}, indent=2),
+    )
+
     rendered, profiles = profiles_rendered(
         options=("--set-json", 'profiles=[{"name": "vmp", "vm": {"enabled": true}, "devices": ["kvm"]}]'),
     )

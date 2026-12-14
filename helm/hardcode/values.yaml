@@ -167,7 +167,10 @@ profileDefaults:
     image: hardcode-vm:latest
     cpus: 2
     memory: 4Gi
-    # The guest's disk; its volume is a little larger, for qcow2's tables.
+    # The guest's disk. Its volume is about 8.5% and 400Mi larger, for what
+    # ext4 keeps for itself as it is made by default (5% for root, inode
+    # tables, journal) and qcow2's tables; where a volume's filesystem keeps
+    # more, the guest gets less, and its status says how much.
     size: 50Gi
     storageClass: ""
     # Without the device plugin (kvm.devicePlugin.enabled false), give the

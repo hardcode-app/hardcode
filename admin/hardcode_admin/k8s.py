@@ -279,19 +279,21 @@ class K8s:
         container: str,
         since_seconds: Optional[int] = None,
         tail_lines: Optional[int] = None,
+        limit_bytes: int = LOG_BYTES,
     ) -> str:
         """
         A container's log, or ``""`` when there is none to read (no such pod,
         or a container that hasn't started): all of it, or only what it
         wrote in the last *since_seconds*, or only its last *tail_lines*
         lines, which the kubelet reads from the end of the file; never more
-        than ``LOG_BYTES``.
+        than *limit_bytes*, read from where it starts (``LOG_BYTES``; less,
+        with neither of the others, is the head of the log).
         """
         query = {
             "container": container,
             "sinceSeconds": since_seconds,
             "tailLines": tail_lines,
-            "limitBytes": LOG_BYTES,
+            "limitBytes": limit_bytes,
         }
         status, text = self.request("GET", f"/api/v1/namespaces/{self.namespace}/pods/{pod}/log", query=query, raw=True)
         return text if status == 200 else ""

@@ -52,8 +52,9 @@ On each start:
    to the volume and resizes it to SIZE; a later one grows it when SIZE is
    larger, and never shrinks it. Either way it is kept to what the volume
    can hold, so that a full guest disk can't fill the volume and stop the
-   guest. cloud-init's growpart takes the guest's partition the rest of
-   the way as it boots.
+   guest; the log says how big it is, and how big SIZE asks for
+   (DISK_LINE), which the operator reads. cloud-init's growpart takes the
+   guest's partition the rest of the way as it boots.
 2. The seed: a NoCloud seed (cloud-localds) with the user dev, the public
    key, apt and the environment set to the proxy, and the proxy CA trusted
    (squid inspects TLS). At every boot the guest's
@@ -182,9 +183,16 @@ rm -f "$keys"
 """
 
 # Room the disk leaves on its volume: qcow2's own tables (about 0.02% of the
-# disk), and some to spare.
+# disk), and some to spare. The operator sizes the volume for this, and for
+# what ext4 keeps from the container's user (manifests.vm_disk_size).
 HEADROOM_BYTES = 64 * MiB
 HEADROOM_FRACTION = Decimal("0.005")
+
+# The line every start logs about the disk, before the guest's console: the
+# operator reads it from the head of the container's log, and says in the
+# profile's status when the disk is smaller than SIZE asks
+# (operator.vm_disk_from_log reads it; keep the two alike).
+DISK_LINE = "the guest's disk: {size} bytes ({size_words}), SIZE asks for {asked} bytes ({asked_words})"
 
 # A Kubernetes quantity: a number, and a binary or decimal suffix.
 QUANTITY = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|k|M|G|T)?$")
@@ -525,7 +533,11 @@ def prepare_disk(
     except OSError as error:
         raise Fatal(f"the disk, {disk}, can't be made durable: {error.strerror or error}", EXIT_IO) from error
 
-    return max(current, target)
+    size = max(current, target)
+    asked = (settings.size // MiB) * MiB
+    log(DISK_LINE.format(size=size, size_words=gib(size), asked=asked, asked_words=gib(asked)))
+
+    return size
 
 
 # ---------------------------------------------------------------------------

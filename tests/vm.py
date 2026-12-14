@@ -26,14 +26,21 @@ The VM sidecar's two images: HardCode's KVM device plugin
    the list, Allocate, /dev/kvm going and coming back, the kubelet no
    longer watching the list, a kubelet restart; then SIGTERM.
 5. The VM's unit tests (images/vm/test_hardcode_vm.py), on the build
-   image's Python and on the VM image's.
+   image's Python and on the VM image's; its image without a setuid or
+   setgid file (the chart's privileged fallback can't forbid gaining
+   privileges). The volume the operator makes for the disk, made an ext4
+   filesystem by mke2fs as it formats by default, at sizes from 1Gi to
+   1Ti: the sidecar finds room on it for the whole disk (read from the
+   superblock as the kernel's statfs works it out, without mounting it).
 6. The VM's entrypoint in the image's runtime stage (everything but the
    cloud image), with the real qemu-img and cloud-localds and a fake qemu
    (tests/fixtures/fake_qemu.py), as the operator would run it (a read-only
    root, no capabilities, uid 1000), a small qcow2 standing in for the
    cloud image and /dev/null for /dev/kvm: the first start, a restart, a
-   larger and a smaller size, a volume too small, one that fills up, a
-   file at the disk's path that isn't the VM's disk; the seed (read back as
+   larger and a smaller size, a volume too small (and the line about the
+   disk the operator reads, read by the operator's own code), one that
+   fills up, a file at the disk's path that isn't the VM's disk; the seed
+   (read back as
    cloud-init's YAML reads it, a key with a character beyond the BMP in
    it) and its authorized_keys command run for real as root
    (tests/fixtures/authorized_keys_cases.py); qemu's command line; the
@@ -65,7 +72,9 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 from typing import Optional
@@ -704,6 +713,31 @@ class VmWorld:
         return json.loads(read.text)["virtual-size"] if read.ok else 0
 
 
+def setuid_files(image: str) -> tuple[list[str], str]:
+    """
+    Every file and folder in *image* with a setuid or setgid bit, read from
+    its whole filesystem as `docker export` gives it (as root sees it, which
+    a find in the container, as its uid 1000, wouldn't); and what went
+    wrong, if anything did.
+    """
+    created = harness.run(["docker", "create", "--memory", "64m", "--memory-swap", "64m", image])
+    if not created.ok:
+        return [], created.tail(10)
+
+    container = created.text.strip().splitlines()[-1]
+    try:
+        exported = subprocess.Popen(["docker", "export", container], stdout=subprocess.PIPE)
+        found = []
+        with tarfile.open(fileobj=exported.stdout, mode="r|") as archive:
+            for member in archive:
+                if member.mode & 0o6000:
+                    found.append(f"/{member.name} ({member.mode:o})")
+        exported.wait()
+        return found, "" if exported.returncode == 0 else f"docker export ended with {exported.returncode}"
+    finally:
+        harness.run(["docker", "rm", "--force", container])
+
+
 def check_vm_image(suite: Suite, containers: Containers) -> None:
     """
     The VM's unit tests, on both Pythons; and its image, put together.
@@ -746,6 +780,112 @@ def check_vm_image(suite: Suite, containers: Containers) -> None:
         "it has qemu for x86, qemu-img, cloud-localds and python3, from the archive",
         tools.ok and len(tools.text.split()) == 5 and "/usr/local" not in tools.text,
         tools.text,
+    )
+
+    # In the chart's privileged fallback nothing stops a setuid program
+    # raising uid 1000 to root (allowPrivilegeEscalation can't be false).
+    found, problem = setuid_files(VM_RUNTIME_IMAGE)
+    suite.check(
+        "no file or folder in it is setuid or setgid",
+        not found and not problem,
+        problem or "\n".join(found[:20]),
+    )
+
+
+# The guest disks whose volumes are made as ext4 filesystems: the smallest
+# the sidecar takes, the edges of mke2fs's journal sizes (16 GiB, 128 GiB),
+# the chart's default and a large one.
+EXT4_SIZES = ("1Gi", "2Gi", "15Gi", "16Gi", "50Gi", "127Gi", "128Gi", "1Ti")
+
+
+def ext4_free(volume: int, folder: Path) -> tuple[int, str]:
+    """
+    What an unprivileged user may use of an ext4 filesystem that mke2fs
+    makes with its defaults on a volume of *volume* bytes (a sparse file
+    in *folder*), as the kernel's statfs reports it (f_bavail); or 0 and
+    what went wrong.
+
+    Read from the new filesystem's superblock, as ext4_statfs works it
+    out: its free blocks, less those reserved for root, less the kernel's
+    own reserve against running out (the smaller of 2% of the blocks and
+    4096). Nothing is mounted: that needs privileges the suite hasn't got.
+    """
+    image = folder / "volume.img"
+    with image.open("wb") as handle:
+        handle.truncate(volume)
+
+    try:
+        # Lazy initialisation and no discard: what mke2fs writes, not what
+        # it counts.
+        made = harness.run(
+            ["mkfs.ext4", "-q", "-F", "-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard", image],
+        )
+        if not made.ok:
+            return 0, made.tail(10)
+
+        header = harness.run(["dumpe2fs", "-h", image])
+        if not header.ok:
+            return 0, header.tail(10)
+    finally:
+        image.unlink()
+
+    def field(name: str) -> int:
+        found = re.search(rf"^{name}:\s+(\d+)$", header.text, re.MULTILINE)
+        return int(found.group(1)) if found else 0
+
+    blocks = field("Block count")
+    kernel_reserve = min(blocks // 50, 4096)
+    free_blocks = field("Free blocks") - field("Reserved block count") - kernel_reserve
+
+    return free_blocks * field("Block size"), ""
+
+
+def check_disk_volume(suite: Suite, scratch: Path) -> None:
+    """
+    The volume the operator makes for the disk (manifests.vm_disk_size),
+    made an ext4 filesystem as mke2fs makes it by default, has room for the
+    whole disk by the sidecar's own reckoning (hardcode_vm.room), at every
+    size in EXT4_SIZES; and the volume without the filesystem's share
+    would not have.
+    """
+    suite.section("the VM's disk: an ext4 volume as the operator sizes it")
+
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin"), str(VM_CONTEXT)]
+    import hardcode_vm
+    from hardcode_admin import manifests
+
+    folder = scratch_folder(scratch, "ext4")
+    paths = hardcode_vm.Paths(baked=folder / "baked.img", volume=folder, runtime=folder)
+
+    def room(volume: int) -> tuple[int, str]:
+        """
+        The disk the sidecar would make on that volume, and what went wrong.
+        """
+        free, problem = ext4_free(volume, folder)
+        if problem:
+            return 0, problem
+
+        statvfs = os.statvfs_result((4096, 4096, 0, 0, free // 4096, 0, 0, 0, 0, 255))
+        return hardcode_vm.room(paths, folder / "disk.qcow2", statvfs=lambda _: statvfs), ""
+
+    for size in EXT4_SIZES:
+        volume = manifests.vm_disk_size(size)
+        wanted = int(manifests.quantity_bytes(size))
+        disk, problem = room(int(manifests.quantity_bytes(volume)))
+        suite.check(
+            f"a {size} disk on its volume ({volume}, ext4): room for {disk / GiB:.2f} GiB",
+            not problem and disk >= wanted,
+            problem or f"{disk} bytes for a {wanted}-byte disk",
+        )
+
+    # The volume as it was sized before: the disk and the sidecar's
+    # headroom alone, which ext4 leaves too little of.
+    wanted = 50 * GiB
+    disk, problem = room(int(wanted * 1.005) + 64 * MiB)
+    suite.check(
+        f"without the filesystem's share, a 50Gi disk would get {disk / GiB:.2f} GiB",
+        not problem and disk < wanted,
+        problem,
     )
 
 
@@ -830,6 +970,17 @@ def check_disk(suite: Suite, world: VmWorld) -> Path:
         and "the volume has room for a disk of 0.4 GiB, not the 10.0 GiB SIZE asks for" in ran.text
         and "the disk grew from 0.1 GiB to 0.4 GiB" in ran.text,
         ran.text,
+    )
+
+    # The operator reads that from the head of the log, as it is written.
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin.operator import vm_disk_from_log
+
+    said = vm_disk_from_log(ran.text)
+    suite.check(
+        "the operator reads the disk's size and SIZE from the log: a 0.4 GiB disk of the 10 GiB asked",
+        said is not None and said[1] == 10 * GiB and 0.3 * GiB < said[0] < 0.5 * GiB,
+        f"{said}\n{ran.tail(10)}",
     )
 
     return first
@@ -1465,6 +1616,7 @@ def body(suite: Suite) -> None:
             check_kubelet(suite, containers, scratch)
 
             check_vm_image(suite, containers)
+            check_disk_volume(suite, scratch)
             world = VmWorld(suite, containers, scratch)
             first = check_disk(suite, world)
             check_seed(suite, world, first)

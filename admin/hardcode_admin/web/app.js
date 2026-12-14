@@ -1523,7 +1523,11 @@ function vmSetting(profile) {
   return `${tick}${fields}${vmStateLine(profile)}${unavailable}`;
 }
 
-/** The VM's state, as the operator last saw it: booting, ready, stopped and why; or why it doesn't start. */
+/**
+ * The VM's state, as the operator last saw it: booting, ready, stopped and
+ * why; or why it doesn't start. And its disk, when its volume had no room
+ * for all the disk asked for.
+ */
 function vmStateLine(profile) {
   const vm = profile.vm;
   if (!vm.effective.enabled) {
@@ -1539,7 +1543,12 @@ function vmStateLine(profile) {
     return '<div class="muted small">starting</div>';
   }
 
-  return `<div class="small">${esc(state.state)}: ${esc(state.message || '')}</div>`;
+  let disk = '';
+  if (state.disk) {
+    disk = `<div class="small" style="color:var(--danger)">its disk is ${esc(state.disk.size)}, not the ${esc(state.disk.asked)} asked: its volume has no more room for it</div>`;
+  }
+
+  return `<div class="small">${esc(state.state)}: ${esc(state.message || '')}</div>${disk}`;
 }
 
 /**
@@ -2002,12 +2011,25 @@ function peopleView() {
 // Dialogs
 // ---------------------------------------------------------------------------
 
-/** Show a dialog; *onOpen* wires up its controls. Anything marked data-close closes it. */
-function modal(html, onOpen) {
+// What to call when the open dialog closes, if anything (modal's onClose).
+let onModalClosed = null;
+
+/**
+ * Show a dialog; *onOpen* wires up its controls. Anything marked data-close
+ * closes it. *onClose*, when given, is called once when it closes, by any
+ * route: a button, a click beside it, or another dialog taking its place.
+ */
+function modal(html, onOpen, onClose) {
+  // A dialog still open is closed by this one.
+  if (onModalClosed) {
+    closeModal();
+  }
+
   const card = $('#modal-card');
   card.innerHTML = html;
   frameDialog(card);
   $('#modal').classList.remove('hidden');
+  onModalClosed = onClose || null;
 
   card.querySelectorAll('[data-close]').forEach((button) => {
     button.onclick = closeModal;
@@ -2016,8 +2038,15 @@ function modal(html, onOpen) {
   if (onOpen) onOpen(card);
 }
 
+/** Close the dialog, and tell whoever asked to be told (modal's onClose). */
 function closeModal() {
   $('#modal').classList.add('hidden');
+
+  const closed = onModalClosed;
+  onModalClosed = null;
+  if (closed) {
+    closed();
+  }
 }
 
 /**
@@ -2621,7 +2650,8 @@ function changedVm() {
  * device): what it gives code in the sandbox, as hardcode device on kvm
  * says; for the VM, what the privileged fallback adds where the cluster
  * has no device plugin, and that every restart of the VS Code pod shuts
- * the guest down and boots it again. True to go on.
+ * the guest down and boots it again. Resolves true to go on, false when the
+ * dialog closes any other way.
  */
 function confirmKvm(profile, what) {
   const vm = profile.vm;
@@ -2639,17 +2669,20 @@ function confirmKvm(profile, what) {
 
   const html = `<h2>${esc(title)}</h2>${paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}<div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="kvm-yes">Switch it on</button></div>`;
 
+  // Answered when the dialog closes, whichever way: yes only by its button,
+  // so that a save waiting on it never hangs.
   return new Promise((resolve) => {
-    modal(html, (card) => {
-      card.querySelector('[data-close]').onclick = () => {
-        closeModal();
-        resolve(false);
-      };
-      card.querySelector('#kvm-yes').onclick = () => {
-        closeModal();
-        resolve(true);
-      };
-    });
+    let answer = false;
+    modal(
+      html,
+      (card) => {
+        card.querySelector('#kvm-yes').onclick = () => {
+          answer = true;
+          closeModal();
+        };
+      },
+      () => resolve(answer),
+    );
   });
 }
 

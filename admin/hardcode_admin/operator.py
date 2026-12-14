@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import http.client
 import logging
+import re
 import secrets
 import subprocess
 import tempfile
@@ -166,7 +167,9 @@ def vm_state(pod: Optional[dict]) -> dict:
     booting (running, its guest's SSH not answering yet), ready, stopped
     (with ``message``: why, from its termination message, which the
     entrypoint writes, or Kubernetes' reason) or pending (the pod not
-    running yet); and ``message`` the words for it.
+    running yet, or the sidecar waiting to start for the first time, as
+    every start does: PodInitializing, ContainerCreating); and ``message``
+    the words for it.
     """
     statuses = ((pod or {}).get("status") or {}).get("containerStatuses") or []
     status = next((item for item in statuses if item.get("name") == "vm"), None)
@@ -183,9 +186,40 @@ def vm_state(pod: Optional[dict]) -> dict:
     # this time or, while it waits to start again, the last.
     stopped = state.get("terminated") or (status.get("lastState") or {}).get("terminated") or {}
     waiting = (state.get("waiting") or {}).get("reason", "")
-    why = (stopped.get("message") or "").strip() or stopped.get("reason") or waiting or "not running"
 
+    # Waiting, and never stopped: on its way to its first start.
+    if not stopped:
+        return {"state": "pending", "message": f"the VM's sidecar is waiting to start ({waiting or 'not running yet'})"}
+
+    why = (stopped.get("message") or "").strip() or stopped.get("reason") or waiting or "not running"
     return {"state": "stopped", "message": why}
+
+
+# The line the VM's sidecar logs about its disk at every start, before the
+# guest's console (hardcode_vm.DISK_LINE; keep the two alike), and how much
+# of the head of its log is read to find it.
+VM_DISK_LINE = re.compile(r"^\[vm\] the guest's disk: (\d+) bytes .*, SIZE asks for (\d+) bytes ", re.MULTILINE)
+VM_LOG_HEAD_BYTES = 64 * 1024
+
+
+def vm_disk_from_log(text: str) -> Optional[tuple[int, int]]:
+    """
+    The guest's disk and what SIZE asked for, in bytes, from the head of
+    the VM sidecar's log; None when the line isn't there (yet).
+    """
+    found = VM_DISK_LINE.findall(text)
+    if not found:
+        return None
+
+    size, asked = found[-1]
+    return int(size), int(asked)
+
+
+def gibibytes(size: int) -> str:
+    """
+    *size* bytes as a quantity in GiB, to a tenth, for the status.
+    """
+    return f"{size / (1024**3):.1f}Gi"
 
 
 def unschedulable_for_kvm(pod: Optional[dict]) -> bool:
@@ -240,6 +274,31 @@ def _without_timestamp(status: dict) -> dict:
     return {key: value for key, value in status.items() if key != "lastReconciled"}
 
 
+# The status's keys that a profile has only some of the time (weakened, its
+# VM, and the VM's disk while it is smaller than asked): a merge patch keeps
+# what it doesn't name, so a key left out is written as null, which removes
+# it.
+OPTIONAL_STATUS = ("weakened", "vm")
+OPTIONAL_VM_STATUS = ("disk",)
+
+
+def _removing_left_out(status: dict) -> dict:
+    """
+    *status* as a merge patch that also removes the optional keys it leaves
+    out (OPTIONAL_STATUS, OPTIONAL_VM_STATUS).
+    """
+    patch = dict(status)
+    for key in OPTIONAL_STATUS:
+        patch.setdefault(key, None)
+
+    if isinstance(patch["vm"], dict):
+        patch["vm"] = dict(patch["vm"])
+        for key in OPTIONAL_VM_STATUS:
+            patch["vm"].setdefault(key, None)
+
+    return patch
+
+
 @dataclass
 class _Waiting:
     """
@@ -280,6 +339,13 @@ class Operator:
         self.declarative = declarative
         self.release = release
         self.stop = threading.Event()
+
+        # What each profile's VM sidecar said of its disk as it started, by
+        # profile: the container it was (its containerID) and the disk and
+        # SIZE, or None for a container whose log didn't say. Read once a
+        # container, from the head of its log, which the kubelet may rotate
+        # away later.
+        self._vm_disks: dict[str, tuple[str, Optional[tuple[int, int]]]] = {}
 
         # What keeps every profile from having an access option, as
         # check_crd last found: a CRD that can't keep spec.access. Nothing
@@ -1238,12 +1304,23 @@ class Operator:
                 message += f"; {', '.join(stale)} still on the previous policy"
 
         # The VM's own state, while it has a sidecar: booting, ready or
-        # stopped (and why), apart from the profile's phase.
+        # stopped (and why), apart from the profile's phase; and its disk,
+        # when the volume had no room for all of it.
         vm = None
         if spec["vm"]["kvm"] and not spec["suspended"]:
-            vm = vm_state(next(iter(pods_of("vscode")), None))
+            pod = next(iter(pods_of("vscode")), None)
+            vm = vm_state(pod)
             if vm["state"] != "ready":
                 message = "; ".join(part for part in (message, f"VM {vm['state']}: {vm['message']}") if part)
+
+            disk = self.vm_disk_said(profile["metadata"]["name"], pod, vm["state"])
+            if disk is not None and disk[0] < disk[1]:
+                vm["disk"] = {"size": gibibytes(disk[0]), "asked": gibibytes(disk[1])}
+                short = (
+                    f"the VM's disk is {vm['disk']['size']}, not the {vm['disk']['asked']} asked: "
+                    "its volume has no more room for it"
+                )
+                message = "; ".join(part for part in (message, short) if part)
 
         said = (notes or []) + (errors or [])
         if said:
@@ -1271,6 +1348,32 @@ class Operator:
             **extra,
         }
 
+    def vm_disk_said(self, name: str, pod: Optional[dict], state: str) -> Optional[tuple[int, int]]:
+        """
+        What the profile *name*'s running VM sidecar said of its disk as it
+        started (``vm_disk_from_log``): the disk and SIZE, in bytes, or None
+        when it hasn't said, or isn't running. Read from the head of its log
+        once a container: again on each pass until the line is there, and,
+        once the guest is ready, not again for that container whether it is
+        or not.
+        """
+        statuses = ((pod or {}).get("status") or {}).get("containerStatuses") or []
+        status = next((item for item in statuses if item.get("name") == "vm"), {})
+        container = status.get("containerID") or ""
+        if state not in ("booting", "ready") or not container:
+            return None
+
+        known = self._vm_disks.get(name)
+        if known is not None and known[0] == container:
+            return known[1]
+
+        head = self.k8s.logs(pod["metadata"]["name"], "vm", limit_bytes=VM_LOG_HEAD_BYTES)
+        said = vm_disk_from_log(head)
+        if said is not None or state == "ready":
+            self._vm_disks[name] = (container, said)
+
+        return said
+
     def set_status(self, name: str, status: dict, previous: Optional[dict] = None) -> None:
         """
         Write the profile's status, unless nothing but the timestamp would
@@ -1280,5 +1383,5 @@ class Operator:
         if previous is not None and _without_timestamp(previous) == status:
             return
 
-        stamped = {**status, "lastReconciled": datetime.now(timezone.utc).isoformat()}
+        stamped = {**_removing_left_out(status), "lastReconciled": datetime.now(timezone.utc).isoformat()}
         self.k8s.merge_patch(f"{profiles_path(self.k8s.namespace)}/{name}/status", {"status": stamped})
