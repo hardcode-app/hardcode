@@ -10,16 +10,22 @@
 # With --with-dependencies, the extensions' dependencies and pack members, as
 # the Marketplace lists them for their latest release, are checked too, and
 # theirs in turn, until nothing new comes up; a chain deeper than 16 levels
-# is refused, not checked part of the way.
+# is refused, not checked part of the way. What they pull in that ships
+# inside the image's VS Code itself (vscode.git, vscode.yaml: never on the
+# Marketplace) is left out: only the exact ids in VS Code's own folder of
+# built-in extensions ($HARDCODE_VSCODE_BUILTIN_EXTENSIONS), not any
+# vscode.* name.
 #
 # Exits 0 when every one is verified, or is a reviewed exception: a line of
 # the profile's extension list ($HARDCODE_EXTENSIONS_WANTED) marked
 # "unverified-ok", which comes from the catalogue's APPROVED_UNVERIFIED.
-# Exits 1, naming them, when any isn't ("without a verified domain"), and
+# Exits 1, naming them, when any isn't ("without a verified domain") or
+# isn't on the Marketplace at all ("not found on the Marketplace"), and
 # with curl's or jq's code when the Marketplace couldn't be asked.
 set -euo pipefail
 
 wanted_file="${HARDCODE_EXTENSIONS_WANTED:-/etc/hardcode/extensions/wanted}"
+builtin_dir="${HARDCODE_VSCODE_BUILTIN_EXTENSIONS:-/usr/share/code/resources/app/extensions}"
 gallery=https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery
 
 with_dependencies=false
@@ -45,6 +51,22 @@ if [ -f "$wanted_file" ]; then
   done < "$wanted_file"
 fi
 
+# The extensions built into the image's VS Code, by id, one per line: each
+# folder's manifest whose publisher is "vscode", the name VS Code keeps for
+# its own. The others there (ms-vscode.js-debug) are on the Marketplace,
+# and are checked like any other. Should a manifest not parse, jq stops
+# there, and the built-ins it hasn't read yet count as missing: the safe
+# way to be wrong.
+builtin=""
+shopt -s nullglob
+builtin_manifests=("$builtin_dir"/*/package.json)
+shopt -u nullglob
+if [ "${#builtin_manifests[@]}" -gt 0 ]; then
+  builtin="$(jq -r 'objects
+    | select(.publisher == "vscode" and (.name | type) == "string")
+    | "vscode.\(.name)" | ascii_downcase' "${builtin_manifests[@]}" 2>/dev/null || true)"
+fi
+
 # Ask the Marketplace about every extension at once: one criterion per id.
 # Flags 529 are the versions (1) with their properties (16), the latest
 # release only (512): where it lists what each one pulls in. Within time
@@ -63,11 +85,12 @@ ask() {
 }
 
 # What the extensions in an answer pull in: every id their releases (one
-# per platform) list as a dependency or a pack member, lowercased.
+# per platform) list as a dependency or a pack member, comma-separated,
+# each without the spaces around it and lowercased.
 pulled_in='[.results[0].extensions[].versions[]?.properties[]?
   | select(.key == "Microsoft.VisualStudio.Code.ExtensionDependencies"
       or .key == "Microsoft.VisualStudio.Code.ExtensionPack")
-  | .value | split(",")[] | ascii_downcase | select(length > 0)]
+  | .value | split(",")[] | gsub("^\\s+|\\s+$"; "") | ascii_downcase | select(length > 0)]
   | unique | .[]'
 
 result="$(ask "${checked[@]}")"
@@ -76,12 +99,17 @@ result="$(ask "${checked[@]}")"
 # most max_depth times. Extensions that pull in more, more levels deep than
 # that, are refused rather than checked part of the way: whatever the
 # checks didn't reach would be installed unchecked, and VS Code, which is
-# running, would load it.
+# running, would load it. What is built into VS Code is neither asked about
+# nor followed: it isn't on the Marketplace, and pulls nothing in from it.
 max_depth=16
 if [ "$with_dependencies" = true ]; then
   depth=0
   while true; do
-    mapfile -t new < <(comm -23 <(jq -r "$pulled_in" <<<"$result" | sort -u) <(printf '%s\n' "${checked[@]}" | sort -u))
+    mapfile -t new < <(
+      comm -23 \
+        <(jq -r "$pulled_in" <<<"$result" | sort -u) \
+        <(printf '%s\n' "${checked[@]}" "$builtin" | sort -u)
+    )
     if [ "${#new[@]}" -eq 0 ]; then
       break
     fi
@@ -97,9 +125,13 @@ if [ "$with_dependencies" = true ]; then
   done
 fi
 
-found="$(jq '.results[0].extensions | length' <<<"$result")"
-if [ "$found" -ne "${#checked[@]}" ]; then
-  echo "Only $found of ${#checked[@]} extensions were found on the Marketplace" >&2
+# Every one asked about must be in the answer: one that isn't can't be
+# checked, whether it was never published, was taken down or is built into
+# some other VS Code than this one.
+found="$(jq -r '(.results[0].extensions // [])[] | "\(.publisher.publisherName).\(.extensionName)" | ascii_downcase' <<<"$result")"
+missing="$(comm -23 <(printf '%s\n' "${checked[@]}" | sort -u) <(printf '%s\n' "$found" | sort -u))"
+if [ -n "$missing" ]; then
+  echo "not found on the Marketplace: $(paste -sd ',' <<<"$missing" | sed 's/,/, /g')" >&2
   exit 1
 fi
 
@@ -115,4 +147,5 @@ if [ -n "$unverified" ]; then
   exit 1
 fi
 
-echo "Verified ${#checked[@]} extensions; unverified publishers only where approved: ${approved[*]:-none}"
+count="$(printf '%s\n' "${checked[@]}" | sort -u | grep -c .)"
+echo "Verified $count extensions; unverified publishers only where approved: ${approved[*]:-none}"

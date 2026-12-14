@@ -371,6 +371,11 @@ table.own-extensions {
     background: rgba(52, 211, 153, .07);
 }
 
+/* Why one of them couldn't be installed, a line each under the status. */
+.callout .ext-reason {
+    margin-top: 6px;
+}
+
 table.own-extensions td {
     padding: 7px 0;
 }

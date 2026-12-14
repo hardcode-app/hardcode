@@ -14,7 +14,10 @@
 # held with what it pulls in to the rule that publishers must have a domain
 # the Marketplace has verified (hardcode-verify-extensions). One that fails
 # the rule is removed again and remembered as refused, so it isn't fetched
-# again; one that couldn't be installed or checked is tried again shortly.
+# again. One that couldn't be installed or checked is logged with why, once
+# for each reason it fails with, and, watching, tried again a minute later,
+# then after 2, 4, 8 minutes and so on, never more than an hour apart; a
+# change of the list tries it again at once, and starts the waits over.
 # What this script installed before (its record, with dependencies and pack
 # members) and nobody wants now is removed. Extensions installed by hand in
 # VS Code are never touched.
@@ -27,6 +30,7 @@ set -uo pipefail
 wanted_file="${HARDCODE_EXTENSIONS_WANTED:-/etc/hardcode/extensions/wanted}"
 poll_seconds="${HARDCODE_EXTENSIONS_POLL:-3}"
 retry_seconds="${HARDCODE_EXTENSIONS_RETRY:-60}"
+retry_max_seconds="${HARDCODE_EXTENSIONS_RETRY_MAX:-3600}"
 
 state_dir="$HOME/.vscode-server"
 extensions_dir="$state_dir/extensions"
@@ -37,6 +41,20 @@ code_cli=(code --user-data-dir /tmp/vscode-cli --extensions-dir "$extensions_dir
 
 # A Marketplace extension id, lower case: publisher.name.
 id_pattern='^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$'
+
+# The extensions that couldn't be installed or checked, kept from one pass
+# to the next while watching: why each one failed last (what was logged),
+# when it is tried again (seconds since the epoch), and how long it waits
+# after its next failure.
+declare -A failed_reason=()
+declare -A retry_at=()
+declare -A retry_wait=()
+
+# What install_one says of the extension it was given: "ok", "refused"
+# (the publisher rule turned it away) or "failed", and, when it failed,
+# why, on one line.
+outcome=""
+reason=""
 
 # log <message>: on stderr, which the container's log shows.
 log() {
@@ -98,9 +116,17 @@ closure() {
 }
 
 # write_status <state> <total> <installed> <pending> <refused> <failed>: the
-# status file, the last four as newline-separated sets.
+# status file, the last four as newline-separated sets, with why each failed
+# one failed (failed_reason) by its id.
 write_status() {
   local temporary="$status_file.tmp"
+  local reasons="" id
+
+  # One "id<tab>reason" line each: a reason has no tabs or line breaks.
+  while read -r id; do
+    [ -n "$id" ] || continue
+    reasons+="$id"$'\t'"${failed_reason[$id]:-}"$'\n'
+  done <<<"$6"
 
   mkdir -p "$state_dir"
   jq -n \
@@ -110,6 +136,7 @@ write_status() {
     --arg pending "$4" \
     --arg refused "$5" \
     --arg failed "$6" \
+    --arg reasons "$reasons" \
     --arg updated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{
       state: $state,
@@ -118,13 +145,46 @@ write_status() {
       pending: ($pending | split("\n") | map(select(. != ""))),
       refused: ($refused | split("\n") | map(select(. != ""))),
       failed: ($failed | split("\n") | map(select(. != ""))),
+      reasons: ($reasons | split("\n") | map(select(. != "") | split("\t") | {(.[0]): .[1]}) | add // {}),
       updated: $updated
     }' > "$temporary" && mv "$temporary" "$status_file"
 }
 
+# reason_from <output> <who>: why something failed, on one line, from what
+# it printed: its last meaningful line, or two when the last doesn't merely
+# repeat the one before ("Error while installing extensions: connect
+# ECONNREFUSED", then "connect ECONNREFUSED"). Left out: blank lines, VS
+# Code's own framing ("Installing extensions...", "Failed Installing
+# Extensions: x"), Node's warnings ("(node:12) [DEP0169] ...", "(Use `code
+# --trace-deprecation ...`") and stack frames ("at f (file.js:1:2)"),
+# colours, and every other control character, which would reach the
+# terminals and pages that show it. At most 300 characters. When nothing
+# is left, that <who> failed without saying why.
+reason_from() {
+  local text
+
+  text="$(printf '%s' "$1" | jq -Rrs '
+    split("\n")
+    | map(gsub("\u001b\\[[0-9;?]*[A-Za-z]"; "") | gsub("\\p{Cc}"; " ") | gsub("^\\s+|\\s+$"; ""))
+    | map(select(length > 0))
+    | map(select(test("^(Installing extension|Failed Installing Extensions:|\\(node:[0-9]+\\) |\\(Use `|at )") | not))
+    | .[-2:]
+    | . as $tail
+    | if length == 2 and ($tail[0] | contains($tail[1])) then $tail[:1] else $tail end
+    | join(" ")
+    | .[0:300]
+  ' 2>/dev/null)"
+
+  if [ -z "$text" ]; then
+    text="$2 failed without saying why"
+  fi
+  printf '%s\n' "$text"
+}
+
 # install_one <id>: check its publisher, install it, then check what
-# arrived with it. Prints "ok", "refused" (the publisher rule turned it
-# away) or "failed".
+# arrived with it. Sets outcome to "ok", "refused" (the publisher rule
+# turned it away) or "failed", and reason to why it failed: what the check
+# said, or VS Code's installer.
 #
 # VS Code is running and picks up what lands in its extensions folder, so
 # the extension is checked before it is installed, with everything the
@@ -134,21 +194,24 @@ write_status() {
 # than the Marketplace listed; then the whole set goes if any of it fails,
 # and so does whatever an install that failed part of the way left behind.
 install_one() {
-  local id="$1" before report extension installed
-  local arrived
+  local id="$1" before report extension installed output checked
+  local -a arrived
+
+  outcome=failed
+  reason=""
 
   if ! report="$(hardcode-verify-extensions --with-dependencies "$id" 2>&1)"; then
     if grep -q "without a verified domain" <<<"$report"; then
-      echo refused
+      outcome=refused
     else
-      echo failed
+      reason="$(reason_from "$report" "the publisher check")"
     fi
     return 0
   fi
 
   before="$(list_installed)"
   installed=true
-  "${code_cli[@]}" --install-extension "$id" >/dev/null 2>&1 || installed=false
+  output="$("${code_cli[@]}" --install-extension "$id" 2>&1)" || installed=false
 
   # What arrived, whether the install finished or not: VS Code puts an
   # extension's dependencies in place first, and can fail after some of
@@ -156,13 +219,13 @@ install_one() {
   mapfile -t arrived < <(comm -13 <(printf '%s\n' "$before") <(list_installed))
 
   report=""
+  checked=true
   if [ "${#arrived[@]}" -gt 0 ]; then
-    if report="$(hardcode-verify-extensions "${arrived[@]}" 2>&1)" && [ "$installed" = true ]; then
-      echo ok
-      return 0
-    fi
-  elif [ "$installed" = true ]; then
-    echo ok
+    report="$(hardcode-verify-extensions "${arrived[@]}" 2>&1)" || checked=false
+  fi
+
+  if [ "$checked" = true ] && [ "$installed" = true ]; then
+    outcome=ok
     return 0
   fi
 
@@ -172,17 +235,64 @@ install_one() {
     "${code_cli[@]}" --uninstall-extension "$extension" >/dev/null 2>&1 || true
   done
 
-  if grep -q "without a verified domain" <<<"$report"; then
-    echo refused
+  # Why: the publisher rule first, as that is never tried again; then the
+  # install, when it failed; else what the check of what arrived said.
+  if [ "$checked" = false ] && grep -q "without a verified domain" <<<"$report"; then
+    outcome=refused
+  elif [ "$installed" = false ]; then
+    reason="$(reason_from "$output" "VS Code's installer")"
   else
-    echo failed
+    reason="$(reason_from "$report" "the publisher check")"
   fi
+}
+
+# note_failure <id> <reason>: remember that <id> couldn't be installed or
+# checked, and why. The reason is logged the first time, and again only
+# when it changes. It is tried again after retry_seconds, then after twice
+# as long each time it fails again, up to retry_max_seconds.
+note_failure() {
+  local id="$1" why="$2" wait
+
+  if [ "${failed_reason[$id]:-}" != "$why" ]; then
+    log "WARNING: VS Code extension $id couldn't be installed or checked: $why"
+    failed_reason[$id]="$why"
+  fi
+
+  wait="${retry_wait[$id]:-$retry_seconds}"
+  retry_at[$id]=$(($(date +%s) + wait))
+
+  wait=$((wait * 2))
+  if [ "$wait" -gt "$retry_max_seconds" ]; then
+    wait="$retry_max_seconds"
+  fi
+  retry_wait[$id]="$wait"
+}
+
+# retry_due: whether an extension that failed is due to be tried again.
+retry_due() {
+  local now id
+
+  if [ "${#retry_at[@]}" -eq 0 ]; then
+    return 1
+  fi
+
+  now="$(date +%s)"
+  for id in "${!retry_at[@]}"; do
+    if [ "${retry_at[$id]}" -le "$now" ]; then
+      return 0
+    fi
+  done
+
+  return 1
 }
 
 # sync_once: one pass. Returns 2 when something failed and should be tried
 # again, 1 when there is no complete list to go by, 0 otherwise.
+#
+# What failed before and still waits for its next try (retry_at) isn't
+# tried this pass: it stays failed, with the reason it failed with.
 sync_once() {
-  local want refused failed installed missing total in_place pending keep id outcome
+  local want refused failed waiting installed missing due total in_place pending keep id now summary
   local -a keep_ids
 
   want="$(read_wanted)" || return 1
@@ -197,18 +307,29 @@ sync_once() {
   installed="$(list_installed)"
   missing="$(comm -23 <(lines "$want") <(lines "$installed"))"
   total="$(count "$want")"
-  failed=""
 
-  if [ -n "$missing" ]; then
-    pending="$missing"
+  now="$(date +%s)"
+  waiting=""
+  while read -r id; do
+    [ -n "$id" ] || continue
+    if [ "${retry_at[$id]:-0}" -gt "$now" ]; then
+      waiting+="$id"$'\n'
+    fi
+  done <<<"$missing"
+  waiting="$(lines "$waiting")"
+  due="$(comm -23 <(lines "$missing") <(lines "$waiting"))"
+  failed="$waiting"
+
+  if [ -n "$due" ]; then
+    pending="$due"
     in_place=$((total - $(count "$missing")))
-    log "extensions: $in_place of $total installed, installing $(count "$missing")"
+    log "extensions: $in_place of $total installed, installing $(count "$due")"
     write_status installing "$total" "$in_place" "$pending" "$refused" "$failed"
 
     while read -r id; do
       [ -n "$id" ] || continue
 
-      outcome="$(install_one "$id")"
+      install_one "$id"
       case "$outcome" in
         ok)
           log "installed VS Code extension $id"
@@ -219,17 +340,26 @@ sync_once() {
           refused="$(lines "$refused"$'\n'"$id")"
           ;;
         *)
-          log "WARNING: VS Code extension $id couldn't be installed or checked; will try again"
+          note_failure "$id" "$reason"
           failed="$(lines "$failed"$'\n'"$id")"
           ;;
       esac
 
       pending="$(comm -23 <(lines "$pending") <(printf '%s\n' "$id"))"
       write_status installing "$total" "$in_place" "$pending" "$refused" "$failed"
-    done <<<"$missing"
+    done <<<"$due"
   fi
 
   printf '%s\n' "$refused" | grep . > "$refused_file" || : > "$refused_file"
+
+  # What doesn't fail any more (installed, refused, or not wanted now) is
+  # forgotten: should it fail again, that is logged again, and it waits
+  # from the start.
+  for id in "${!failed_reason[@]}"; do
+    if ! grep -qxF "$id" <<<"$failed"; then
+      unset "failed_reason[$id]" "retry_at[$id]" "retry_wait[$id]"
+    fi
+  done
 
   # The installing is over: say so now, not after the tidying up below.
   installed="$(list_installed)"
@@ -253,7 +383,16 @@ sync_once() {
   fi
   lines "$keep" > "$record"
 
-  log "extensions: $in_place of $total installed$([ -n "$refused" ] && echo ", $(count "$refused") refused")$([ -n "$failed" ] && echo ", $(count "$failed") to try again")"
+  # "extensions: 10 of 12 installed", then ", 1 refused" and ", 2 to try
+  # again (a.b, c.d)" when there are any: the admin reads this line.
+  summary="extensions: $in_place of $total installed"
+  if [ -n "$refused" ]; then
+    summary+=", $(count "$refused") refused"
+  fi
+  if [ -n "$failed" ]; then
+    summary+=", $(count "$failed") to try again ($(lines "$failed" | paste -sd ',' | sed 's/,/, /g'))"
+  fi
+  log "$summary"
 
   rm -rf /tmp/vscode-cli
   [ -z "$failed" ] || return 2
@@ -271,21 +410,25 @@ if [ "${1:-}" != "--watch" ]; then
   exit 0
 fi
 
-# Watch: a pass now, then one whenever the list changes, and one after a
-# while when something failed. A failed pass never stops the watching.
+# Watch: a pass now, then one whenever the list changes, and one whenever
+# an extension that failed is due to be tried again. A failed pass never
+# stops the watching.
 seen=""
-retry_at=0
 while true; do
   current="$(fingerprint)"
-  now="$(date +%s)"
 
-  if [ "$current" != "$seen" ] || { [ "$retry_at" -gt 0 ] && [ "$now" -ge "$retry_at" ]; }; then
+  if [ "$current" != "$seen" ]; then
+    # A changed list: what failed is tried again now, and should it fail
+    # again, waits from the start.
+    retry_at=()
+    retry_wait=()
+
     sync_once
-    case $? in
-      0) seen="$current"; retry_at=0 ;;
-      2) seen="$current"; retry_at=$((now + retry_seconds)) ;;
-      *) ;; # no complete list yet: look again at the next poll
-    esac
+    if [ "$?" -ne 1 ]; then
+      seen="$current"
+    fi
+  elif retry_due; then
+    sync_once
   fi
 
   sleep "$poll_seconds"

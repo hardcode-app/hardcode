@@ -404,9 +404,10 @@
 
     // How far the running VS Code container has got with the profile's
     // extensions: {state: "installing" | "done", total, installed, pending,
-    // refused, failed, updated}, the ids in lists; null while it isn't
-    // running. It asks the container itself, so the page calls it when
-    // Extensions opens, and while extensions are installing.
+    // refused, failed, reasons, updated}, the ids in lists, and in reasons
+    // why each failed one failed, by its id; null while it isn't running.
+    // It asks the container itself, so the page calls it when Extensions
+    // opens, and while extensions are installing.
     async 'extensions:status'() {
       return (await cli(['extensions'])).status;
     },

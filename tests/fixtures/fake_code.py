@@ -8,7 +8,12 @@ ID``. This does the same against a fake Marketplace: a directory
 ($FAKE_MARKETPLACE) of ``<id>.json`` manifests, each with ``publisher``,
 ``name`` and, optionally, ``extensionDependencies`` and ``extensionPack``.
 Installing copies the manifest to ``E/<id>-1.0.0/package.json``, and installs
-what it depends on and the members of a pack first, as VS Code does.
+what it depends on and the members of a pack first, as VS Code does. It
+prints what VS Code 1.150's CLI prints around that, Node's deprecation
+warning included; one that isn't in the fake Marketplace fails as VS Code
+says an unknown extension does. What VS Code has built in (the manifests in
+$HARDCODE_VSCODE_BUILTIN_EXTENSIONS, as hardcode-verify-extensions reads
+them) is there already, and never installed.
 
 Every install and uninstall is appended to $FAKE_CODE_LOG, one per line.
 """
@@ -33,6 +38,22 @@ def installed(extensions: Path) -> dict[str, Path]:
     return found
 
 
+def built_in() -> set[str]:
+    """
+    The ids of the extensions VS Code has built in, from their manifests.
+    """
+    folder = os.environ.get("HARDCODE_VSCODE_BUILTIN_EXTENSIONS")
+    if not folder:
+        return set()
+
+    found = set()
+    for manifest in Path(folder).glob("*/package.json"):
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        found.add(f"{data['publisher']}.{data['name']}".lower())
+
+    return found
+
+
 def log(line: str) -> None:
     """
     Note an install or an uninstall for the test to read.
@@ -45,12 +66,16 @@ def install(extensions: Path, market: Path, extension_id: str) -> bool:
     """
     Install *extension_id* and what it needs; whether it exists.
     """
-    if extension_id in installed(extensions):
+    if extension_id in installed(extensions) or extension_id in built_in():
         return True
 
     manifest = market / f"{extension_id}.json"
     if not manifest.exists():
         print(f"Extension '{extension_id}' not found.", file=sys.stderr)
+        print(
+            "Make sure you use the full extension ID, including the publisher, e.g.: ms-dotnettools.csharp",
+            file=sys.stderr,
+        )
         return False
 
     data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -80,7 +105,18 @@ def main(argv: list[str]) -> int:
 
     if "--install-extension" in argv:
         extension_id = argv[argv.index("--install-extension") + 1].lower()
-        return 0 if install(extensions, market, extension_id) else 1
+        print("Installing extensions...", flush=True)
+        print(
+            f"(node:{os.getpid()}) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized",
+            file=sys.stderr,
+        )
+        print("(Use `code --trace-deprecation ...` to show where the warning was created)", file=sys.stderr)
+
+        if install(extensions, market, extension_id):
+            return 0
+
+        print(f"Failed Installing Extensions: {extension_id}", file=sys.stderr)
+        return 1
 
     if "--uninstall-extension" in argv:
         extension_id = argv[argv.index("--uninstall-extension") + 1].lower()

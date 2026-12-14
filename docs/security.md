@@ -224,6 +224,21 @@ languages while the chart's `profileDefaults.languages` is empty.
   are explicit, reviewed exceptions. The rule keeps a mistaken or
   look-alike choice off a profile's list; it doesn't stop code inside the
   sandbox from installing extensions itself.
+- **What VS Code has built in isn't looked for on the Marketplace.** A
+  dependency or pack member that ships inside the image's VS Code (the
+  Docker and Ruby extensions need `vscode.docker`, `vscode.yaml` and
+  `vscode.git`) is never on the Marketplace, and is left out of the check
+  and of the walk down what extensions pull in. Only the exact ids the
+  image's own VS Code has count: read, at every check, from the manifests
+  in its folder of built-in extensions
+  (`/usr/share/code/resources/app/extensions`, from Microsoft's `.deb`),
+  and only those whose publisher is `vscode`, the name the Marketplace
+  keeps for VS Code itself. Not any `vscode.*` name: one this VS Code
+  doesn't have counts as missing, and fails the check. The other
+  publishers' extensions VS Code bundles there (`ms-vscode.js-debug`) are
+  checked on the Marketplace like any other, and so is an extension asked
+  about by name (on the list, or arriving in the home's extensions
+  folder), whatever its id.
 
 ### The image
 
@@ -277,8 +292,10 @@ languages while the chart's `profileDefaults.languages` is empty.
   sandbox, where it can't change them: `hardcode` stops any command it
   runs once it has printed more than 64 MiB (the extension status the VS
   Code container writes: 64 KiB, and taken only when it has the fields and
-  sizes the extension sync writes), and the app stops the command at
-  128 MiB and cuts a streamed line at 64 KiB. A command `hardcode` reads
+  sizes the extension sync writes, with no control characters in the
+  reasons it gives, which `hardcode extensions` prints; the sync takes
+  them out of what VS Code and the check say), and the app stops the
+  command at 128 MiB and cuts a streamed line at 64 KiB. A command `hardcode` reads
   runs in a session of its own (on Windows, a job), so that what it starts
   is stopped with it, whether it ends, runs out of time or prints too
   much. That is best effort: a process that leaves the session, or on

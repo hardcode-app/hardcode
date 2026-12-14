@@ -15,12 +15,32 @@ its package pulls in. With $FAKE_MARKETPLACE_DOWN
 set, it fails as curl does when the server can't be reached. With
 $FAKE_CURL_LOG set, each call's arguments are added to that file, a line
 per call.
+
+With $FAKE_MARKETPLACE_RECORDED naming a file, the answer is the real
+Marketplace's, recorded in that file, instead: those of its extensions that
+were asked about, as they were.
 """
 
 import json
 import os
 import sys
 from pathlib import Path
+
+
+def recorded_answer(path: Path, wanted: list[str]) -> dict:
+    """
+    The extensions of the real Marketplace's answer in *path* whose ids are
+    in *wanted*, in an answer of the same shape.
+    """
+    answer = json.loads(path.read_text(encoding="utf-8"))
+    extensions = []
+
+    for extension in answer["results"][0]["extensions"]:
+        extension_id = f"{extension['publisher']['publisherName']}.{extension['extensionName']}".lower()
+        if extension_id in wanted:
+            extensions.append(extension)
+
+    return {"results": [{"extensions": extensions}]}
 
 
 def main() -> int:
@@ -39,6 +59,11 @@ def main() -> int:
     query = json.loads(sys.stdin.read())
     wanted = [criterion["value"].lower() for criterion in query["filters"][0]["criteria"]]
     with_properties = bool(query.get("flags", 0) & 16)
+
+    recorded = os.environ.get("FAKE_MARKETPLACE_RECORDED")
+    if recorded:
+        print(json.dumps(recorded_answer(Path(recorded), wanted)))
+        return 0
 
     market = Path(os.environ["FAKE_MARKETPLACE"])
     unverified = {item.strip().lower() for item in os.environ.get("FAKE_UNVERIFIED", "").split(",") if item.strip()}

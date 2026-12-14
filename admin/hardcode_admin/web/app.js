@@ -532,9 +532,10 @@ function packagesCard(profile) {
 /**
  * How far the running VS Code container has got with the profile's
  * extensions (the profile's extensionStatus, read from the container's log):
- * installing, or done, with what it refused and what it will try again. The
- * element carries an id so that the refresh can replace it on its own while
- * a form on the tab holds input.
+ * installing, or done, with what it refused and what it will try again,
+ * and why each of those couldn't be installed, a line each. The element
+ * carries an id so that the refresh can replace it on its own while a form
+ * on the tab holds input.
  */
 function extensionStatus(status) {
   if (!status) {
@@ -565,7 +566,19 @@ function extensionStatus(status) {
     kind = status.installed === status.total ? 'ok' : '';
   }
 
-  return `<div class="callout ${kind}" id="ext-status">${parts.join(' · ')}</div>`;
+  const reasons = Object.entries(status.reasons).map(([id, reason]) => extensionReason(id, reason));
+
+  return `<div class="callout ${kind}" id="ext-status">${parts.join(' · ')}${reasons.join('')}</div>`;
+}
+
+/**
+ * Why the VS Code container couldn't install or check extension *id*, as
+ * its log said: *reason*, or null when the log said so further back than
+ * the admin reads it.
+ */
+function extensionReason(id, reason) {
+  const why = reason === null ? "why is further back in the VS Code container's log" : reason;
+  return `<div class="ext-reason"><span class="mono">${esc(id)}</span>: ${esc(why)}</div>`;
 }
 
 /**

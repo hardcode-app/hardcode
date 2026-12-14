@@ -38,8 +38,9 @@ const state = {
   allowlistQuery: '',
   scope: 'profile', // 'profile' or 'all': what allowlist, language, extension and mount edits apply to
   // How far the running VS Code container has got with the profile's extensions,
-  // from extensions:status: {state, total, installed, pending, refused, failed}.
-  // Null while it isn't running, or hasn't said yet.
+  // from extensions:status: {state, total, installed, pending, refused, failed,
+  // reasons}, reasons saying why each failed one failed, by its id. Null while
+  // it isn't running, or hasn't said yet.
   extensionStatus: null,
   extensionStatusAsked: false, // whether extensions:status has answered for the profile shown
   extensionStatusError: '', // why the VS Code container couldn't be asked, when it couldn't
@@ -811,10 +812,10 @@ function setButtons() {
 /**
  * Ask the running VS Code container how far it has got with each of the
  * profile's extensions: which are still installing, which it refused (their
- * publisher has no verified domain), which failed. It means a call into the
- * container, so it is asked when the Extensions view opens, and again with
- * each status refresh while extensions are installing. Not being able to
- * ask is said on the view, not in a toast.
+ * publisher has no verified domain), which failed and why. It means a call
+ * into the container, so it is asked when the Extensions view opens, and
+ * again with each status refresh while extensions are installing. Not being
+ * able to ask is said on the view, not in a toast.
  */
 async function fetchExtensionStatus() {
   const epoch = state.epoch;
@@ -2035,10 +2036,11 @@ function extensionsDone() {
 /** A card listing the extensions that come from the same place; *why* is each one's tooltip. */
 function extensionGroup(title, rows, why) {
   const list = rows
-    .map(
-      (row) =>
-        `<div class="ext-row" title="${esc(why)}"><span class="mono">${esc(row.id)}</span>${extensionState(row.id)}</div>`,
-    )
+    .map((row) => {
+      const reason = extensionReason(row.id);
+      const rowClass = reason ? 'ext-row has-reason' : 'ext-row';
+      return `<div class="${rowClass}" title="${esc(why)}"><span class="mono">${esc(row.id)}</span>${extensionState(row.id)}${reason}</div>`;
+    })
     .join('');
 
   return `
@@ -2052,10 +2054,12 @@ function extensionGroup(title, rows, why) {
 function customExtensionRow(row) {
   const everywhere = state.scope === 'all' ? ' from every profile' : '';
   const removeTitle = `Remove${everywhere}; a running VS Code container uninstalls it in the background`;
+  const reason = extensionReason(row.id);
+  const rowClass = reason ? 'ext-row has-reason' : 'ext-row';
 
   return (
-    `<div class="ext-row"><span class="mono">${esc(row.id)}</span>${duplicateBadge(row)}${extensionState(row.id)}` +
-    `<button class="btn ghost small icon" data-remove-extension="${esc(row.id)}" title="${esc(removeTitle)}">✕</button></div>`
+    `<div class="${rowClass}"><span class="mono">${esc(row.id)}</span>${duplicateBadge(row)}${extensionState(row.id)}` +
+    `<button class="btn ghost small icon" data-remove-extension="${esc(row.id)}" title="${esc(removeTitle)}">✕</button>${reason}</div>`
   );
 }
 
@@ -2088,12 +2092,26 @@ function extensionState(id) {
     return '<span class="badge bad ext-state">refused: publisher has no verified domain</span>';
   }
   if (status.failed.includes(id)) {
-    return `<span class="badge warn ext-state">couldn't install; tried again shortly</span>`;
+    return `<span class="badge warn ext-state">couldn't install; tried again later</span>`;
   }
   if (status.pending.includes(id)) {
     return '<span class="badge info ext-state">installing…</span>';
   }
   return '';
+}
+
+/**
+ * Why the running VS Code container couldn't install or check extension
+ * *id*, as it said, on a line of its own under the extension; nothing for
+ * one that didn't fail, or when the container gave no reason.
+ */
+function extensionReason(id) {
+  const status = state.extensionStatus;
+  if (!status || !status.failed.includes(id) || !status.reasons[id]) {
+    return '';
+  }
+
+  return `<div class="ext-reason">${esc(status.reasons[id])}</div>`;
 }
 
 // -- the allowlist ----------------------------------------------------------------

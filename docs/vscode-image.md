@@ -145,12 +145,17 @@ them, in the background, from the profile's list:
 A change reaches a running sandbox within seconds, with no restart; VS
 Code picks a new extension up as it arrives (reload the browser window if
 one doesn't appear). `hardcode extensions` and the app's **Extensions**
-page show how far the installing has got.
+page show how far the installing has got, and why an extension couldn't
+be installed when one couldn't. Such an extension is tried again after a
+minute, then after 2, 4, 8 minutes and so on, never more than an hour
+apart; a change to the list tries it again at once.
 
 **Only extensions from publishers whose domain the Marketplace has
 verified are installed**, and only when everything they pull in (their
 dependencies, a pack's members) passes the same check. An extension that
-doesn't is refused and shown as such. The one reviewed exception is
+doesn't is refused and shown as such. What comes with VS Code itself, such
+as its Git and YAML support, isn't on the Marketplace and needs no check:
+an extension may pull it in. The one reviewed exception is
 CodeLLDB (`vadimcn.vscode-lldb`), the Rust debugger that VS Code's own
 Rust documentation recommends. Add extensions through HardCode rather than
 VS Code's own Extensions view: only HardCode's list is checked. (HardCode
@@ -388,10 +393,15 @@ the app compare with the profile's to say when a rebuild is due.
 
 The sandbox writes how far it has got with the extensions to
 `~/.vscode-server/.hardcode-extensions-status.json` (`installing` or
-`done`, how many of how many are in place, and which are pending, refused
-or to be tried again), which `hardcode extensions` and the app read, and
-to the container's log, one line per step, which the Kubernetes admin UI
-reads. An extension that couldn't be installed or checked (the
-Marketplace didn't answer within 30 seconds) is removed and tried again a
-minute later. One that is refused is remembered, and not asked about
-again.
+`done`, how many of how many are in place, which are pending, refused
+or to be tried again, and why each of those last couldn't be installed),
+which `hardcode extensions` and the app read, and to the container's log,
+one line per step, which the Kubernetes admin UI reads. An extension that
+couldn't be installed or checked (the Marketplace didn't answer within 30
+seconds, didn't have something it needs, or VS Code's installer failed)
+is removed, and its reason logged: once, and again only when it changes,
+as `[vscode] WARNING: VS Code extension a.b couldn't be installed or
+checked: not found on the Marketplace: c.d`. It is tried again a minute
+later, then after twice as long each time, up to an hour; a change to the
+list tries it again at once, and starts the waits over. One that is
+refused is remembered, and not asked about again.

@@ -185,7 +185,9 @@ brings isn't added twice.
 Only extensions whose publisher has a verified domain are installed. While
 the sandbox runs, each extension shows its state: *installing…*,
 *refused: publisher has no verified domain*, or *couldn't install; tried
-again shortly*; nothing once it is in place. A line at the top says how
+again later*, with why under it; nothing once it is in place. One that
+couldn't be installed is tried again after a minute, then less and less
+often, up to once an hour, and at once when you change the list. A line at the top says how
 many are in place while they install, and the top of the page says *all 12
 installed* once they are.
 

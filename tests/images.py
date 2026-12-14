@@ -18,10 +18,12 @@ The VS Code image's start-up scripts, run for real without the 12 GB image.
   provisioned PVC is.
 - The VS Code extensions: how the VS Code container keeps the home's
   extensions in step with the profile's list (hardcode-sync-extensions,
-  once and watching) and checks their publishers
-  (hardcode-verify-extensions). Both run for real against a fake VS Code
-  CLI and a fake Marketplace (tests/fixtures/fake_code.py and
-  fake_marketplace_curl.py).
+  once and watching), checks their publishers (hardcode-verify-extensions)
+  and says why one couldn't be installed. Both run for real against a fake
+  VS Code CLI and a fake Marketplace (tests/fixtures/fake_code.py and
+  fake_marketplace_curl.py), the latter also answering as the real one
+  did (tests/fixtures/marketplace_catalogue_answer.json), and the waits
+  between tries on a clock the test sets (tests/fixtures/fake_date.py).
 - The build image's runner, images/build/run.sh: the caps it starts the
   container with, against a fake ``docker`` (tests/fixtures/fake_docker.py).
 - The profile's own Ubuntu packages, which the entrypoint installs on
@@ -37,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +57,11 @@ GITHUB = VSCODE / "github.sh"
 GH_WRAPPER = VSCODE / "gh.sh"
 INSTALL_PACKAGES = VSCODE / "install-packages.sh"
 FIXTURES = ROOT / "tests" / "fixtures"
+
+# The real Marketplace's answer about the Docker and Ruby tools' extensions
+# (the query hardcode-verify-extensions makes, flags 529), trimmed to what
+# the check reads. Each needs extensions VS Code has built in.
+RECORDED_ANSWER = FIXTURES / "marketplace_catalogue_answer.json"
 
 # The fake Marketplace: what each extension needs. One pulls in a
 # dependency, one is a pack, and two publishers have no verified domain, one
@@ -87,6 +95,20 @@ MARKETPLACE = {
         "listed": {"extensionDependencies": []},
     },
     "lone.dep": {},
+    # One needing what VS Code has built in, as the Docker and Ruby tools'
+    # extensions do; one needing a built-in this VS Code doesn't have; one
+    # needing what this VS Code ships but publishes on the Marketplace too,
+    # which is asked about there (and this one doesn't have it); and one
+    # needing an extension the Marketplace doesn't have at all.
+    "uses.builtin": {"extensionDependencies": ["vscode.git", "vscode.yaml"]},
+    "uses.retired": {"extensionDependencies": ["vscode.retired"]},
+    "uses.jsdebug": {"extensionDependencies": ["ms-vscode.js-debug"]},
+    "lost.parent": {"extensionDependencies": ["gone.dep"]},
+    # One the Marketplace lists with spaces around the commas.
+    "spaced.parent": {
+        "extensionDependencies": ["core.one", "py.dep"],
+        "listed": {"extensionDependencies": [" core.one", " py.dep "]},
+    },
 }
 
 # A chain of ten verified extensions, each needing the next, the last of
@@ -98,6 +120,22 @@ MARKETPLACE.update({f"deep.{level}": {"extensionDependencies": [f"deep.{level + 
 MARKETPLACE["deep.18"] = {}
 
 UNVERIFIED = "bad.one,lldb.reviewed"
+
+# What the fake VS Code has built in: its folder of them, each folder's
+# manifest's publisher and name. All but one are VS Code's own.
+BUILT_IN = {
+    "git": ("vscode", "git"),
+    "docker": ("vscode", "docker"),
+    "yaml": ("vscode", "yaml"),
+    "ms-vscode.js-debug": ("ms-vscode", "js-debug"),
+}
+
+# Why an extension needing one VS Code can't find fails, as the fake VS Code
+# CLI says it the way VS Code 1.150 does, around Node's warning.
+NOT_FOUND = (
+    "Extension 'nonexistent.extension' not found. "
+    "Make sure you use the full extension ID, including the publisher, e.g.: ms-dotnettools.csharp"
+)
 
 
 def check_ssh_proxy_stanza(suite: Suite, scratch: Path) -> None:
@@ -408,16 +446,20 @@ def check_home_seeding(suite: Suite, docker: Docker, scratch: Path) -> None:
 class ExtensionWorld:
     """
     A VS Code container's extension setup in a scratch directory: the fake
-    Marketplace, the profile's list, a home, and a PATH where ``code`` and
-    ``curl`` are the fakes and ``hardcode-verify-extensions`` the real script.
+    Marketplace, the profile's list, a home, VS Code's folder of built-in
+    extensions, and a PATH where ``code`` and ``curl`` are the fakes and
+    ``hardcode-verify-extensions`` the real script. With *clock*, ``date +%s``
+    tells the time the test sets (``set_clock``).
     """
 
-    def __init__(self, scratch: Path):
+    def __init__(self, scratch: Path, clock: bool = False):
         self.root = scratch / "extensions"
         self.market = self.root / "market"
         self.home = self.root / "home"
         self.log = self.root / "code.log"
         self.wanted = self.root / "wanted"
+        self.built_in = self.root / "built-in"
+        self.clock = self.root / "clock"
 
         self.market.mkdir(parents=True)
         self.home.mkdir()
@@ -426,18 +468,34 @@ class ExtensionWorld:
             manifest = {"publisher": publisher, "name": name, **needs}
             (self.market / f"{extension_id}.json").write_text(json.dumps(manifest), encoding="utf-8")
 
+        for folder, (publisher, name) in BUILT_IN.items():
+            (self.built_in / folder).mkdir(parents=True)
+            manifest = {"name": name, "publisher": publisher, "version": "10.0.0"}
+            (self.built_in / folder / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+
         # Copies, made executable as the image's COPY --chmod makes them: the
         # checkout keeps its scripts at 0644.
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        for name, source in (
+        programs = [
             ("code", FIXTURES / "fake_code.py"),
             ("curl", FIXTURES / "fake_marketplace_curl.py"),
             ("hardcode-verify-extensions", VSCODE / "verify-extensions.sh"),
-        ):
+        ]
+        if clock:
+            programs.append(("date", FIXTURES / "fake_date.py"))
+            self.set_clock(1_000_000)
+
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        for name, source in programs:
             shutil.copyfile(source, bin_dir / name)
             (bin_dir / name).chmod(0o755)
         self.path = f"{bin_dir}:{os.environ['PATH']}"
+
+    def set_clock(self, seconds: int) -> None:
+        """
+        Set the time ``date +%s`` tells, in seconds since the epoch.
+        """
+        self.clock.write_text(f"{seconds}\n", encoding="utf-8")
 
     def want(self, *lines: str, complete: bool = True) -> None:
         """
@@ -462,7 +520,9 @@ class ExtensionWorld:
             "FAKE_MARKETPLACE": str(self.market),
             "FAKE_CODE_LOG": str(self.log),
             "FAKE_UNVERIFIED": UNVERIFIED,
+            "FAKE_NOW_FILE": str(self.clock),
             "HARDCODE_EXTENSIONS_WANTED": str(self.wanted),
+            "HARDCODE_VSCODE_BUILTIN_EXTENSIONS": str(self.built_in),
             **variables,
         }
 
@@ -472,6 +532,12 @@ class ExtensionWorld:
         """
         self.log.write_text("", encoding="utf-8")
         return harness.run(["bash", VSCODE / "sync-extensions.sh"], env=self.environment(**variables))
+
+    def verify(self, *arguments: str, **variables: str) -> harness.Output:
+        """
+        hardcode-verify-extensions with these arguments.
+        """
+        return harness.run(["hardcode-verify-extensions", *arguments], env=self.environment(**variables))
 
     def installed(self) -> set[str]:
         """
@@ -514,6 +580,17 @@ class ExtensionWorld:
             ],
             env=self.environment(),
         )
+
+
+def admin_reading(log: str) -> Optional[dict]:
+    """
+    What the Kubernetes admin makes of a VS Code container's log: how far
+    its extensions have got, and why those that failed did.
+    """
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin.web import extension_status_from_log
+
+    return extension_status_from_log(log)
 
 
 def check_extension_sync(suite: Suite, world: ExtensionWorld) -> None:
@@ -598,17 +675,28 @@ def check_extension_sync(suite: Suite, world: ExtensionWorld) -> None:
 
     world.want("core.one", "py.one", "go.pack")
     down = world.sync(FAKE_MARKETPLACE_DOWN="1")
+    unreachable = "curl: (7) Failed to connect to marketplace.visualstudio.com"
     suite.check(
         "with the Marketplace unreachable, what can't be checked doesn't stay, and is to be tried again",
         down.ok and "go.pack" not in world.installed() and world.status().get("failed") == ["go.pack"],
         f"{down.text}\n{sorted(world.installed())}\n{world.status()}",
     )
+    suite.check(
+        "...saying why, in the log and the status",
+        f"[vscode] WARNING: VS Code extension go.pack couldn't be installed or checked: {unreachable}"
+        in down.text.splitlines()
+        and world.status().get("reasons") == {"go.pack": unreachable},
+        f"{down.text}\n{world.status()}",
+    )
 
     back = world.sync()
     suite.check(
         "and the next pass brings it",
-        back.ok and {"go.pack", "go.member"} <= world.installed() and world.status().get("failed") == [],
-        f"{back.text}\n{sorted(world.installed())}",
+        back.ok
+        and {"go.pack", "go.member"} <= world.installed()
+        and world.status().get("failed") == []
+        and world.status().get("reasons") == {},
+        f"{back.text}\n{sorted(world.installed())}\n{world.status()}",
     )
     suite.check(
         "extensions dropped from the list are removed; the one the user added stays",
@@ -747,6 +835,245 @@ def check_extension_watch(suite: Suite, world: ExtensionWorld) -> None:
         watcher.wait(timeout=10)
 
 
+def check_extension_verifier(suite: Suite, world: ExtensionWorld) -> None:
+    """
+    hardcode-verify-extensions on what extensions pull in. What VS Code has
+    built in is left out of the check, but only the exact ids in its own
+    folder of them, and only its own (publisher "vscode"); what the
+    Marketplace doesn't have is named; a list with spaces around its commas
+    reads as clean ids. And the catalogue's extensions that need built-ins
+    pass against what the real Marketplace answered.
+    """
+    built_in = world.verify("--with-dependencies", "uses.builtin")
+    suite.check(
+        "an extension needing what VS Code has built in passes, the built-ins not asked about",
+        built_in.ok and "Verified 1 extensions" in built_in.text,
+        f"exit {built_in.code}\n{built_in.text}",
+    )
+
+    lost = world.verify("--with-dependencies", "lost.parent")
+    suite.check(
+        "one needing an extension the Marketplace doesn't have fails, naming it",
+        lost.code == 1 and lost.text.strip() == "not found on the Marketplace: gone.dep",
+        f"exit {lost.code}\n{lost.text}",
+    )
+
+    others = world.verify("--with-dependencies", "uses.retired", "uses.jsdebug")
+    suite.check(
+        "...as does one needing a built-in this VS Code doesn't have, or one it has that isn't VS Code's own",
+        others.code == 1 and others.text.strip() == "not found on the Marketplace: ms-vscode.js-debug, vscode.retired",
+        f"exit {others.code}\n{others.text}",
+    )
+
+    asked = world.verify("vscode.git")
+    suite.check(
+        "a built-in asked about by name is asked about on the Marketplace, like any other",
+        asked.code == 1 and asked.text.strip() == "not found on the Marketplace: vscode.git",
+        f"exit {asked.code}\n{asked.text}",
+    )
+
+    spaced = world.verify("--with-dependencies", "spaced.parent")
+    suite.check(
+        "a dependency list with spaces around its commas reads as clean ids",
+        spaced.ok and "Verified 3 extensions" in spaced.text,
+        f"exit {spaced.code}\n{spaced.text}",
+    )
+
+    # The two the catalogue brings with the Docker and Ruby tools, which
+    # failed every pass while VS Code's own were looked for on the
+    # Marketplace.
+    sys.path[:0] = [str(ROOT / "cli")]
+    from hardcode_cli import langs
+
+    recorded = json.loads(RECORDED_ANSWER.read_text(encoding="utf-8"))["results"][0]["extensions"]
+    ids = sorted(f"{item['publisher']['publisherName']}.{item['extensionName']}".lower() for item in recorded)
+    catalogue = {extension for lang in langs.CATALOGUE for extension in lang.extensions}
+    suite.check(
+        "the recorded answer is about extensions the catalogue brings",
+        ids == ["ms-azuretools.vscode-containers", "shopify.ruby-lsp"] and set(ids) <= catalogue,
+        str(ids),
+    )
+
+    answered = world.verify("--with-dependencies", *ids, FAKE_MARKETPLACE_RECORDED=str(RECORDED_ANSWER))
+    suite.check(
+        "both verify against the Marketplace's recorded answer",
+        answered.ok and "Verified 2 extensions" in answered.text,
+        f"exit {answered.code}\n{answered.text}",
+    )
+
+    elsewhere = world.verify(
+        "--with-dependencies",
+        *ids,
+        FAKE_MARKETPLACE_RECORDED=str(RECORDED_ANSWER),
+        HARDCODE_VSCODE_BUILTIN_EXTENSIONS=str(world.root / "no-such-folder"),
+    )
+    suite.check(
+        "...and, with a VS Code that has none of those built in, fail naming them",
+        elsewhere.code == 1
+        and elsewhere.text.strip() == "not found on the Marketplace: vscode.docker, vscode.git, vscode.yaml",
+        f"exit {elsewhere.code}\n{elsewhere.text}",
+    )
+
+
+def check_extension_reasons(suite: Suite, world: ExtensionWorld) -> None:
+    """
+    An extension that couldn't be installed or checked is logged with why,
+    and the status file says why too, whether its check or its install
+    failed: what the check said, or VS Code's installer, in a line without
+    the installer's framing and Node's warnings.
+    """
+    world.want("core.one", "uses.builtin", "lost.parent", "half.good")
+    synced = world.sync()
+    lines = synced.text.splitlines()
+
+    missing = "not found on the Marketplace: gone.dep"
+    warnings = [line for line in lines if "WARNING" in line]
+    suite.check(
+        "a check that fails and an install that fails are each logged with why",
+        warnings
+        == [
+            f"[vscode] WARNING: VS Code extension half.good couldn't be installed or checked: {NOT_FOUND}",
+            f"[vscode] WARNING: VS Code extension lost.parent couldn't be installed or checked: {missing}",
+        ],
+        synced.text,
+    )
+    suite.check(
+        "...the status says why",
+        world.status().get("failed") == ["half.good", "lost.parent"]
+        and world.status().get("reasons") == {"half.good": NOT_FOUND, "lost.parent": missing},
+        str(world.status()),
+    )
+    suite.check(
+        "...and the end of the pass names them",
+        "[vscode] extensions: 2 of 4 installed, 2 to try again (half.good, lost.parent)" in lines,
+        synced.text,
+    )
+    suite.check(
+        "...which the Kubernetes admin reads from the log, with why",
+        admin_reading(synced.text)
+        == {
+            "state": "done",
+            "installed": 2,
+            "total": 4,
+            "refused": 0,
+            "failed": 2,
+            "reasons": {"half.good": NOT_FOUND, "lost.parent": missing},
+        },
+        str(admin_reading(synced.text)),
+    )
+    suite.check(
+        "an extension needing what VS Code has built in is installed, and the built-ins aren't",
+        {"core.one", "uses.builtin"} <= world.installed() and not [call for call in world.calls() if "vscode." in call],
+        f"{world.calls()}\n{sorted(world.installed())}",
+    )
+
+
+def check_extension_retries(suite: Suite, world: ExtensionWorld) -> None:
+    """
+    Watching, an extension that couldn't be installed is tried again after
+    the first wait, then after twice as long each time, up to the longest
+    wait; a change of the list tries it again at once, and starts the waits
+    over. Its reason is logged once, not at every try. On a clock the test
+    sets, with a first wait of a minute and a longest of four.
+    """
+    start = 1_000_000
+    world.set_clock(start)
+    world.want("core.one", "lost.parent")
+
+    watch_log = world.root / "watch.log"
+    with open(watch_log, "w", encoding="utf-8") as log_file:
+        watcher = subprocess.Popen(
+            ["bash", VSCODE / "sync-extensions.sh", "--watch"],
+            env=world.environment(
+                HARDCODE_EXTENSIONS_POLL="0.1",
+                HARDCODE_EXTENSIONS_RETRY="60",
+                HARDCODE_EXTENSIONS_RETRY_MAX="240",
+            ),
+            stdout=subprocess.DEVNULL,
+            stderr=log_file,
+        )
+
+    def logged() -> list[str]:
+        return watch_log.read_text(encoding="utf-8").splitlines()
+
+    def started() -> int:
+        # A pass that tries something starts with "extensions: 1 of 2
+        # installed, installing 1".
+        return sum(1 for line in logged() if re.search(r" installed, installing \d+$", line))
+
+    def finished() -> int:
+        # Every pass ends with "extensions: 1 of 2 installed, 1 to try again (lost.parent)".
+        summary = r"^\[vscode\] extensions: \d+ of \d+ installed(, \d+ refused)?(, \d+ to try again \([^)]*\))?$"
+        return sum(1 for line in logged() if re.search(summary, line))
+
+    def warnings() -> list[str]:
+        return [line for line in logged() if "couldn't be installed or checked" in line]
+
+    def tried_at(seconds: int) -> bool:
+        # Not a second before: nothing starts while the clock is short of it.
+        before = (started(), finished())
+        world.set_clock(seconds - 1)
+        time.sleep(1)
+        if (started(), finished()) != before:
+            return False
+
+        world.set_clock(seconds)
+        harness.wait_until(lambda: finished() > before[1], 30, 0.1)
+        return (started(), finished()) == (before[0] + 1, before[1] + 1)
+
+    try:
+        harness.wait_until(lambda: finished() >= 1, 30, 0.1)
+        reason = "not found on the Marketplace: gone.dep"
+        suite.check(
+            "watching, the first try logs why the extension couldn't be installed",
+            warnings()
+            == [f"[vscode] WARNING: VS Code extension lost.parent couldn't be installed or checked: {reason}"]
+            and world.status().get("reasons") == {"lost.parent": reason},
+            "\n".join(logged()),
+        )
+
+        # Tried again after 1, 2 and 4 minutes, then 4 again: the longest wait.
+        at = start
+        schedule = []
+        for wait in (60, 120, 240, 240):
+            at += wait
+            schedule.append((wait, tried_at(at)))
+        suite.check(
+            "it is tried again after a minute, then twice as long each time, up to the longest wait",
+            all(on_time for _, on_time in schedule),
+            f"{schedule}\n" + "\n".join(logged()),
+        )
+        suite.check(
+            "...its reason logged only the first time, and the end of every pass naming it",
+            len(warnings()) == 1
+            and [line for line in logged() if "to try again" in line]
+            == ["[vscode] extensions: 1 of 2 installed, 1 to try again (lost.parent)"] * 5,
+            "\n".join(logged()),
+        )
+        suite.check(
+            "...where the Kubernetes admin still finds why, passes back",
+            (admin_reading("\n".join(logged())) or {}).get("reasons") == {"lost.parent": reason},
+            str(admin_reading("\n".join(logged()))),
+        )
+
+        before = finished()
+        world.want("core.one", "lost.parent", "py.one")
+        harness.wait_until(lambda: finished() > before, 30, 0.1)
+        suite.check(
+            "a change of the list tries it again at once",
+            finished() == before + 1 and "py.one" in world.installed() and len(warnings()) == 1,
+            "\n".join(logged()),
+        )
+        suite.check(
+            "...and starts its waits over: a minute again",
+            tried_at(at + 60),
+            "\n".join(logged()),
+        )
+    finally:
+        watcher.terminate()
+        watcher.wait(timeout=10)
+
+
 def check_build_runner_cpus(suite: Suite, scratch: Path) -> None:
     """
     images/build/run.sh caps the container's CPUs at BUILD_CPUS (4), but
@@ -876,6 +1203,9 @@ def run_checks(suite: Suite) -> None:
         check_extension_watch(suite, ExtensionWorld(scratch / "watch"))
         check_extension_dependencies(suite, ExtensionWorld(scratch / "dependencies"))
         check_extension_closure(suite, ExtensionWorld(scratch / "closure"))
+        check_extension_verifier(suite, ExtensionWorld(scratch / "verifier"))
+        check_extension_reasons(suite, ExtensionWorld(scratch / "reasons"))
+        check_extension_retries(suite, ExtensionWorld(scratch / "retries", clock=True))
 
         suite.section("the build image's runner")
         check_build_runner_cpus(suite, scratch)

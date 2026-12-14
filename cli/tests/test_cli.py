@@ -409,6 +409,36 @@ class CliTests(CliTestCase):
         self.assertEqual(code, 1)
         self.assertIn("not an extension id", err)
 
+    def test_extensions_say_how_the_running_vscode_container_is_doing(self):
+        runner = FakeRunner(running=True)
+        runner.extension_status = {
+            "state": "done",
+            "total": 3,
+            "installed": 1,
+            "pending": [],
+            "refused": ["somedev.handy"],
+            "failed": ["shopify.ruby-lsp", "golang.go"],
+            "reasons": {"shopify.ruby-lsp": "not found on the Marketplace: vscode.git"},
+            "updated": "2026-12-14T10:00:00Z",
+        }
+        self.run_cli("extension", "add", "somedev.handy")
+
+        code, out, _ = self.run_cli("extensions", runner=runner)
+        rows = {line.split()[0]: line for line in out.splitlines() if line}
+
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            rows["shopify.ruby-lsp"].endswith(
+                "Ruby (couldn't install; tried again later: not found on the Marketplace: vscode.git)"
+            )
+        )
+        self.assertTrue(rows["golang.go"].endswith("Go (couldn't install; tried again later)"), "no reason given")
+        self.assertTrue(rows["somedev.handy"].endswith("custom (refused: unverified publisher)"))
+        self.assertTrue(rows["ms-python.python"].endswith("Python"), "in place: nothing after it")
+
+        listed = json.loads(self.run_cli("--json", "extensions", runner=runner)[1])
+        self.assertEqual(listed["status"]["reasons"], {"shopify.ruby-lsp": "not found on the Marketplace: vscode.git"})
+
     def test_docker_command(self):
         code, out, _ = self.run_cli("docker", "off")
         self.assertEqual((code, out), (0, f"docker off {NOT_RUNNING}"))

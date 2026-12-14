@@ -1212,7 +1212,10 @@ class WebTests(unittest.TestCase):
         )
         status = self.client.get("/api/profiles/team-a").json["extensionStatus"]
 
-        self.assertEqual(status, {"state": "installing", "installed": 5, "total": 12, "refused": 0, "failed": 0})
+        self.assertEqual(
+            status,
+            {"state": "installing", "installed": 5, "total": 12, "refused": 0, "failed": 0, "reasons": {}},
+        )
         self.assertEqual(
             self.k8s.log_reads[-1],
             {"pod": "team-a-vscode-0", "container": "vscode", "since": None, "tail": web.EXTENSION_LOG_LINES},
@@ -1530,43 +1533,96 @@ class ExtensionStatusTests(unittest.TestCase):
             "[vscode] installed VS Code extension golang.go",
             "[vscode] WARNING: VS Code extension some.one refused: its publisher, or one it pulls in, "
             "has no verified domain",
-            "[vscode] WARNING: VS Code extension other.one couldn't be installed or checked; will try again",
+            "[vscode] WARNING: VS Code extension other.one couldn't be installed or checked: "
+            "not found on the Marketplace: vscode.retired",
             "[vscode] installed VS Code extension eamodio.gitlens",
         )
 
-        self.assertEqual(status, {"state": "installing", "installed": 6, "total": 12, "refused": 1, "failed": 1})
+        self.assertEqual(
+            status,
+            {
+                "state": "installing",
+                "installed": 6,
+                "total": 12,
+                "refused": 1,
+                "failed": 1,
+                "reasons": {"other.one": "not found on the Marketplace: vscode.retired"},
+            },
+        )
 
     def test_a_finished_pass_says_what_it_left(self):
         self.assertEqual(
             self.status("[vscode] extensions: 12 of 12 installed"),
-            {"state": "done", "installed": 12, "total": 12, "refused": 0, "failed": 0},
-        )
-        self.assertEqual(
-            self.status("[vscode] extensions: 10 of 11 installed, 2 refused, 1 to try again"),
-            {"state": "done", "installed": 10, "total": 11, "refused": 2, "failed": 1},
+            {"state": "done", "installed": 12, "total": 12, "refused": 0, "failed": 0, "reasons": {}},
         )
         self.assertEqual(
             self.status("[vscode] extensions: 11 of 11 installed, 1 refused"),
-            {"state": "done", "installed": 11, "total": 11, "refused": 1, "failed": 0},
+            {"state": "done", "installed": 11, "total": 11, "refused": 1, "failed": 0, "reasons": {}},
         )
+
+    def test_a_finished_pass_names_what_it_tries_again_and_why(self):
+        # Each reason is logged once, and again only when it changes, so
+        # the one that counts may be passes back; one further back than the
+        # log read is unknown.
+        status = self.status(
+            "[vscode] extensions: 8 of 11 installed, installing 3",
+            "[vscode] WARNING: VS Code extension other.one couldn't be installed or checked: "
+            "curl: (7) Failed to connect to marketplace.visualstudio.com",
+            "[vscode] WARNING: VS Code extension third.one couldn't be installed or checked: "
+            "Extension 'gone.dep' not found.",
+            "[vscode] installed VS Code extension eamodio.gitlens",
+            "[vscode] extensions: 9 of 11 installed, 2 refused, 2 to try again (other.one, third.one)",
+            "[vscode] extensions: 9 of 11 installed, installing 1",
+            "[vscode] WARNING: VS Code extension other.one couldn't be installed or checked: "
+            "not found on the Marketplace: vscode.retired",
+            "[vscode] extensions: 9 of 11 installed, 2 refused, 2 to try again (lost.one, other.one)",
+        )
+
+        self.assertEqual(
+            status,
+            {
+                "state": "done",
+                "installed": 9,
+                "total": 11,
+                "refused": 2,
+                "failed": 2,
+                "reasons": {"lost.one": None, "other.one": "not found on the Marketplace: vscode.retired"},
+            },
+        )
+
+    def test_what_isnt_an_extension_or_too_long_isnt_taken(self):
+        # Anything in the VS Code container can write to its log.
+        status = self.status(
+            "[vscode] WARNING: VS Code extension Not/One couldn't be installed or checked: why",
+            "[vscode] WARNING: VS Code extension long.one couldn't be installed or checked: " + "x" * 5000,
+            "[vscode] extensions: 9 of 11 installed, 2 to try again (long.one, Not/One)",
+        )
+
+        self.assertEqual(status["reasons"], {"long.one": "x" * web.EXTENSION_REASON_LENGTH})
 
     def test_the_latest_pass_counts(self):
         status = self.status(
             "[vscode] extensions: 0 of 10 installed, installing 10",
             "[vscode] installed VS Code extension ms-python.python",
-            "[vscode] extensions: 9 of 10 installed, 1 to try again",
+            "[vscode] extensions: 9 of 10 installed, 1 to try again (other.one)",
             "[vscode] extensions: 9 of 11 installed, installing 2",
             "[vscode] removing VS Code extension golang.go (not wanted by the profile any more)",
             "[vscode] installed VS Code extension eamodio.gitlens",
         )
-        self.assertEqual(status, {"state": "installing", "installed": 10, "total": 11, "refused": 0, "failed": 0})
+        self.assertEqual(
+            status,
+            {"state": "installing", "installed": 10, "total": 11, "refused": 0, "failed": 0, "reasons": {}},
+        )
 
         status = self.status(
             "[vscode] extensions: 9 of 11 installed, installing 2",
             "[vscode] installed VS Code extension eamodio.gitlens",
-            "[vscode] extensions: 10 of 11 installed, 1 to try again",
+            "[vscode] extensions: 10 of 11 installed, 1 to try again (other.one)",
         )
-        self.assertEqual(status, {"state": "done", "installed": 10, "total": 11, "refused": 0, "failed": 1})
+        self.assertEqual(
+            status,
+            {"state": "done", "installed": 10, "total": 11, "refused": 0, "failed": 1, "reasons": {"other.one": None}},
+        )
 
 
 if __name__ == "__main__":

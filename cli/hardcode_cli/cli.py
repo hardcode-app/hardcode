@@ -752,6 +752,7 @@ def cmd_extensions(app: App, args: argparse.Namespace) -> int:
 
     pending = set((status or {}).get("pending") or [])
     failed = set((status or {}).get("failed") or [])
+    reasons = (status or {}).get("reasons") or {}
 
     for row in rows:
         if not row["enabled"]:
@@ -764,13 +765,25 @@ def cmd_extensions(app: App, args: argparse.Namespace) -> int:
         elif row["id"] in pending:
             note = " (installing)"
         elif row["id"] in failed:
-            note = " (failed; tried again shortly)"
+            note = _failed_note(reasons.get(row["id"], ""))
         app.out(f"{row['id']:<40} {source}{note}")
 
     if status and status.get("state") == "installing":
         app.out(f"\ninstalling: {status.get('installed')} of {status.get('total')} in place")
 
     return 0
+
+
+def _failed_note(reason: str) -> str:
+    """
+    What ``hardcode extensions`` adds after an extension the VS Code
+    container couldn't install or check: that it is tried again, and why it
+    failed, when the container said.
+    """
+    if not reason:
+        return " (couldn't install; tried again later)"
+
+    return f" (couldn't install; tried again later: {reason})"
 
 
 def cmd_token(app: App, args: argparse.Namespace) -> int:

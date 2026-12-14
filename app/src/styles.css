@@ -918,6 +918,19 @@ td.actions {
   margin-left: auto;
 }
 
+/* A row with why its extension couldn't be installed, under it. */
+.ext-row.has-reason {
+  flex-wrap: wrap;
+}
+
+/* Why an extension couldn't be installed, as the VS Code container said. */
+.ext-reason {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 /*
  * The new-profile dialog's language picker. The checkboxes are drawn here:
  * WebKitGTK would otherwise paint the GTK theme's native ones, which ignore

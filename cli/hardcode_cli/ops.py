@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -65,6 +66,15 @@ STATUS_BYTES = 65536
 STATUS_ITEMS = 1000
 STATUS_ITEM_LENGTH = 256
 
+# The longest reason a status may give for an extension that failed: the
+# sync cuts its own at 300 characters.
+STATUS_REASON_LENGTH = 1000
+
+# Control characters (C0, DEL and C1): the sync takes them out of the
+# reasons it writes, and one that has any wasn't written by it. On a
+# terminal, they would be its commands.
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
 # What deletes VS Code's connection token, in the home volume: the VS Code
 # container writes a new one as it starts when there is none.
 REMOVE_TOKEN = "rm -f ~/.vscode-server/connection-token"
@@ -99,7 +109,8 @@ def _checked_status(status: object) -> Optional[dict]:
     """
     *status* as the extension sync writes it, with only its own fields, or
     ``None`` when it isn't that: a state, two counts, three lists of
-    extension names of a sensible size, and when it was written.
+    extension names of a sensible size, why each failed one failed (a line
+    of text by its name), and when it was written.
     """
     if not isinstance(status, dict):
         return None
@@ -120,6 +131,18 @@ def _checked_status(status: object) -> Optional[dict]:
         if not all(isinstance(item, str) and len(item) <= STATUS_ITEM_LENGTH for item in items):
             return None
         checked[name] = items
+
+    # Why each failed one failed: a line of text by its name, which the
+    # command prints. One with control characters wasn't written by the sync.
+    reasons = status.get("reasons", {})
+    if not isinstance(reasons, dict) or len(reasons) > STATUS_ITEMS:
+        return None
+    for extension, reason in reasons.items():
+        if len(extension) > STATUS_ITEM_LENGTH or not isinstance(reason, str):
+            return None
+        if len(reason) > STATUS_REASON_LENGTH or CONTROL_CHARACTERS.search(reason):
+            return None
+    checked["reasons"] = reasons
 
     updated = status.get("updated")
     if isinstance(updated, str) and len(updated) <= 40:
@@ -1277,8 +1300,9 @@ class Ops:
         ``state`` (``installing`` or ``done``), how many of the wanted
         extensions are ``installed`` out of the ``total``, and which are
         ``pending``, ``refused`` (a publisher without a verified domain) or
-        ``failed`` (tried again later). ``None`` when the container isn't
-        running or hasn't said yet.
+        ``failed`` (tried again later), and the ``reasons`` the failed ones
+        failed, by name. ``None`` when the container isn't running or
+        hasn't said yet.
         """
         # Cut off in the container, and kept to the limit here too: the
         # sandbox's user can replace head.

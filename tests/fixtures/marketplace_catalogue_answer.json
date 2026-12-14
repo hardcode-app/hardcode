@@ -1,0 +1,64 @@
+{
+  "results": [
+    {
+      "extensions": [
+        {
+          "publisher": {
+            "publisherName": "ms-azuretools",
+            "displayName": "Microsoft",
+            "flags": "verified",
+            "domain": "https://microsoft.com",
+            "isDomainVerified": true
+          },
+          "extensionName": "vscode-containers",
+          "displayName": "Container Tools",
+          "lastUpdated": "2026-10-19T14:14:02.957Z",
+          "versions": [
+            {
+              "version": "2.5.3",
+              "lastUpdated": "2026-10-19T14:14:02.957Z",
+              "properties": [
+                {
+                  "key": "Microsoft.VisualStudio.Code.ExtensionDependencies",
+                  "value": "vscode.docker,vscode.yaml"
+                },
+                {
+                  "key": "Microsoft.VisualStudio.Code.ExtensionPack",
+                  "value": ""
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "publisher": {
+            "publisherName": "Shopify",
+            "displayName": "Shopify",
+            "flags": "verified",
+            "domain": "https://shopify.com",
+            "isDomainVerified": true
+          },
+          "extensionName": "ruby-lsp",
+          "displayName": "Ruby LSP",
+          "lastUpdated": "2026-10-21T18:42:03.55Z",
+          "versions": [
+            {
+              "version": "0.10.8",
+              "lastUpdated": "2026-10-21T18:42:03.55Z",
+              "properties": [
+                {
+                  "key": "Microsoft.VisualStudio.Code.ExtensionDependencies",
+                  "value": "vscode.git"
+                },
+                {
+                  "key": "Microsoft.VisualStudio.Code.ExtensionPack",
+                  "value": ""
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

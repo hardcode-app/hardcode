@@ -381,8 +381,13 @@ there decides:
   restarts**; the container picks a change up within about a minute. The
   sync logs its progress in the container's log (`[vscode] extensions: 9
   of 14 installed, installing 5` while it works, `[vscode] extensions: 14
-  of 14 installed`, with `, 1 refused` or `, 1 to try again` when there
-  are any, once it is done), which the admin's **Extensions** tab reads.
+  of 14 installed`, with `, 1 refused` or `, 1 to try again (a.b)` when
+  there are any, once it is done), and why an extension couldn't be
+  installed or checked, once for each reason (`[vscode] WARNING: VS Code
+  extension a.b couldn't be installed or checked: not found on the
+  Marketplace: c.d`); the admin's **Extensions** tab reads both. Such an
+  extension is tried again after a minute, then after twice as long each
+  time, up to an hour, and at once when the list changes.
 
 A profile without `spec.languages` has the chart's
 `profileDefaults.languages`, or all of them when that is empty; changing

@@ -255,8 +255,10 @@ A running sandbox installs extensions in the background: reload VS Code's
 browser window. The app's **Extensions** page (or `hardcode extensions`)
 says how each is doing. *refused* means its publisher (or one of what it
 pulls in) has no verified domain on the Marketplace, and it won't be
-installed; *couldn't install* means the Marketplace didn't answer, and it
-is tried again a minute later.
+installed; *couldn't install* comes with why (the Marketplace didn't
+answer, or doesn't have something the extension needs, or VS Code
+couldn't install it), and it is tried again after a minute, then less and
+less often, up to once an hour. Changing the list tries it again at once.
 
 ### The VS Code token is lost or wrong
 

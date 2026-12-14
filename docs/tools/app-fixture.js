@@ -80,10 +80,16 @@
   // How far the VS Code container has got with the extensions: installing
   // on the Overview and Extensions screenshots, done on the others. Go's and
   // Codex's extensions are still on their way, and one of the profile's own
-  // was refused (its publisher has no verified domain).
+  // was refused (its publisher has no verified domain). On the Extensions
+  // screenshot, the one every VS Code container has couldn't be installed,
+  // and is tried again later.
   const installing = view === 'overview' || view === 'extensions';
   const pending = ['golang.go', 'openai.chatgpt'];
   const refused = ['somedev.handy-snippets'];
+  const reasons = {};
+  if (view === 'extensions') {
+    reasons['redhat.vscode-yaml'] = 'curl: (28) Connection timed out after 10002 milliseconds';
+  }
 
   // What `hardcode up` prints, for the console screenshot.
   const startOutput = [
@@ -132,22 +138,24 @@
 
   /**
    * The VS Code container's extension status, as extensions:status answers:
-   * the refused one isn't counted in the total, the pending ones aren't
-   * installed yet.
+   * the refused one isn't counted in the total, the pending and failed ones
+   * aren't installed yet.
    */
   async function extensionStatus() {
     const data = await fixture;
     const wanted = new Set(data.extensions.filter((row) => row.enabled).map((row) => row.id));
     const total = wanted.size - refused.length;
     const waiting = installing ? pending : [];
+    const failed = Object.keys(reasons);
 
     return {
       state: installing ? 'installing' : 'done',
       total,
-      installed: total - waiting.length,
+      installed: total - waiting.length - failed.length,
       pending: waiting,
       refused,
-      failed: [],
+      failed,
+      reasons,
       updated: '2026-10-09T08:04:12Z',
     };
   }

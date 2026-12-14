@@ -678,7 +678,15 @@ class OpsTests(HomeTestCase):
         # up to a limit, in the container, so a huge one never reaches this
         # process; and taken only when it is what the extension sync writes.
         ops = self.ops(running=True)
-        good = {"state": "done", "total": 2, "installed": 1, "pending": [], "refused": ["x.y"], "failed": []}
+        good = {
+            "state": "done",
+            "total": 3,
+            "installed": 1,
+            "pending": [],
+            "refused": ["x.y"],
+            "failed": ["a.b"],
+            "reasons": {"a.b": "not found on the Marketplace: vscode.retired"},
+        }
         self.runner.extension_status = {**good, "updated": "2026-10-13T10:00:00Z", "extra": "dropped"}
 
         self.assertEqual(ops.extension_status(), {**good, "updated": "2026-10-13T10:00:00Z"})
@@ -688,6 +696,7 @@ class OpsTests(HomeTestCase):
         # The lists the page counts are there even when the file leaves them out.
         self.runner.extension_status = {"state": "installing", "total": 3, "installed": 0}
         self.assertEqual(ops.extension_status()["failed"], [])
+        self.assertEqual(ops.extension_status()["reasons"], {})
 
         refused = [
             {**good, "pending": ["x" * 1_048_576]},
@@ -697,6 +706,15 @@ class OpsTests(HomeTestCase):
             {**good, "state": "anything"},
             {**good, "refused": "x.y"},
             {**good, "failed": [7]},
+            {**good, "reasons": ["a.b"]},
+            {**good, "reasons": {"a.b": 7}},
+            {**good, "reasons": {"a.b": "x" * 1001}},
+            {**good, "reasons": {"a" * 257: "why"}},
+            {**good, "reasons": {f"a.b{index}": "why" for index in range(1001)}},
+            # A reason the sync didn't write: on a terminal, these are its commands.
+            {**good, "reasons": {"a.b": "not found\x1b]0;owned\x07"}},
+            {**good, "reasons": {"a.b": "not found\x9b2J"}},
+            {**good, "reasons": {"a.b": "two\nlines"}},
         ]
         for status in refused:
             self.runner.extension_status = status

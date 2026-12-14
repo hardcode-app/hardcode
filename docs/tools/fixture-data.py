@@ -348,14 +348,21 @@ def main(stage: Path) -> None:
 
     # The shapes GET /api/profiles/<name> and GET /api/languages answer with.
     # team-a's VS Code container is part of the way through installing its
-    # extensions.
+    # extensions, one of which it couldn't install.
     effective = manifests.effective_spec(team_a, DEFAULTS)
     wanted = langs.wanted_extensions(effective["languages"], effective["extensions"])
     detail = {
         **summarise(team_a),
         "languages": [langs.describe(lang, lang.key in effective["languages"]) for lang in langs.CATALOGUE],
         "extensions": langs.extension_sources(effective["languages"], effective["extensions"]),
-        "extensionStatus": {"state": "installing", "installed": 9, "total": len(wanted), "refused": 0, "failed": 0},
+        "extensionStatus": {
+            "state": "installing",
+            "installed": 9,
+            "total": len(wanted),
+            "refused": 0,
+            "failed": 1,
+            "reasons": {"eamodio.gitlens": "curl: (28) Connection timed out after 10002 milliseconds"},
+        },
         "spec": {**team_a["spec"], "effective": effective},
         "status": team_a["status"],
         "allowlist": allowlist.as_dicts(allowlist.effective(effective["allowlist"], effective["languages"])),

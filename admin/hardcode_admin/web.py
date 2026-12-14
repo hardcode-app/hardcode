@@ -111,14 +111,25 @@ EXTENSION_LOG_LINES = 1000
 # starts with "[vscode] extensions: 3 of 12 installed, installing 9", logs a
 # line for each extension it installs or can't, and every pass ends with
 # "[vscode] extensions: 11 of 12 installed", followed by ", 1 refused" and
-# ", 1 to try again" when there are any.
+# ", 1 to try again (a.b)" when there are any. Why one couldn't be
+# installed or checked is logged once, and again only when it changes:
+# "[vscode] WARNING: VS Code extension a.b couldn't be installed or
+# checked: not found on the Marketplace: c.d".
 EXTENSION_PROGRESS = re.compile(r"^\[vscode\] extensions: (\d+) of (\d+) installed(.*)$")
 EXTENSION_INSTALLING = re.compile(r"^, installing \d+$")
 EXTENSION_REFUSED_COUNT = re.compile(r", (\d+) refused")
 EXTENSION_FAILED_COUNT = re.compile(r", (\d+) to try again")
+EXTENSION_FAILED_NAMES = re.compile(r", \d+ to try again \(([^)]*)\)$")
 EXTENSION_INSTALLED_LINE = re.compile(r"^\[vscode\] installed VS Code extension \S+$")
 EXTENSION_REFUSED_LINE = re.compile(r"^\[vscode\] WARNING: VS Code extension \S+ refused:")
-EXTENSION_FAILED_LINE = re.compile(r"^\[vscode\] WARNING: VS Code extension \S+ couldn't be installed or checked")
+EXTENSION_FAILED_LINE = re.compile(
+    r"^\[vscode\] WARNING: VS Code extension (\S+) couldn't be installed or checked: (.+)$",
+)
+
+# The longest reason the page is given for an extension that failed: the
+# sync cuts its own at 300 characters, and anything in the container can
+# write to its log.
+EXTENSION_REASON_LENGTH = 1000
 
 # The volumes whose size an edit may set: the operator compares their sizes,
 # so each must be a Kubernetes quantity.
@@ -331,11 +342,13 @@ def extension_status_from_log(log: str) -> Optional[dict]:
     The latest pass of the sync counts. Its ``state`` is ``installing`` or
     ``done``; ``installed`` of ``total`` wanted extensions are in place;
     ``refused`` were turned away (a publisher without a verified domain) and
-    ``failed`` couldn't be installed or checked, and will be tried again.
+    ``failed`` couldn't be installed or checked, and will be tried again;
+    ``reasons`` says why each of those failed, by name: the reason the log
+    gave last, or ``None`` when that is further back than the log read.
 
     A pass that is still installing said how many were in place when it
     started; each extension it has installed since adds one, and those it
-    couldn't are counted as it goes.
+    couldn't are counted as it goes, with their reasons.
     """
     lines = [line.strip() for line in log.splitlines()]
     starts = [index for index, line in enumerate(lines) if EXTENSION_PROGRESS.match(line)]
@@ -353,23 +366,48 @@ def extension_status_from_log(log: str) -> Optional[dict]:
         refused = EXTENSION_REFUSED_COUNT.search(rest)
         failed = EXTENSION_FAILED_COUNT.search(rest)
 
+        # The pass names the ones to try again; why each failed was logged
+        # when it first failed so, maybe passes ago.
+        named = EXTENSION_FAILED_NAMES.search(rest)
+        names = named.group(1).split(", ") if named else []
+        known = _extension_failures(lines[:latest])
+
         return {
             "state": "done",
             "installed": installed,
             "total": total,
             "refused": int(refused.group(1)) if refused else 0,
             "failed": int(failed.group(1)) if failed else 0,
+            "reasons": {name: known.get(name) for name in names if langs.EXTENSION_ID.match(name)},
         }
 
     since = lines[latest + 1 :]
+    failures = _extension_failures(since)
 
     return {
         "state": "installing",
         "installed": installed + sum(1 for line in since if EXTENSION_INSTALLED_LINE.match(line)),
         "total": total,
         "refused": sum(1 for line in since if EXTENSION_REFUSED_LINE.match(line)),
-        "failed": sum(1 for line in since if EXTENSION_FAILED_LINE.match(line)),
+        "failed": len(failures),
+        "reasons": failures,
     }
+
+
+def _extension_failures(lines: list[str]) -> dict[str, str]:
+    """
+    Why each extension the extension sync couldn't install or check failed,
+    by name, from these lines of its log: the last reason each was logged
+    with, cut to ``EXTENSION_REASON_LENGTH``.
+    """
+    failures = {}
+
+    for line in lines:
+        failure = EXTENSION_FAILED_LINE.match(line)
+        if failure and langs.EXTENSION_ID.match(failure.group(1)):
+            failures[failure.group(1)] = failure.group(2)[:EXTENSION_REASON_LENGTH]
+
+    return failures
 
 
 def catalogue_entry(lang: langs.Lang) -> dict:
