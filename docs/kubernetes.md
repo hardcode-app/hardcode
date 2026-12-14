@@ -348,8 +348,10 @@ and the last answer stands, so a hiccup takes no Ingress away. As it
 starts, the operator asks in the background at once, then after 1, 2 and
 4 seconds and every 5 after them, each ask giving up after 5 seconds; it
 applies nothing until the first answer, for a minute at most, so a blip
-as it restarts takes nothing away. Still without an answer after that
-minute, every profile is without Ingresses, saying the CRD `couldn't be
+as it restarts takes nothing away. Every other change waits with it: an
+allowlist edit, a suspend or a resume made in that minute is applied
+when the answer comes, or when the minute is up. Still without an answer
+after that minute, every profile is without Ingresses, saying the CRD `couldn't be
 checked`, and the asks carry on; the first answer puts the Ingresses
 back at once. An admission webhook that refuses dry runs makes every
 check fail
