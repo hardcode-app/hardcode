@@ -21,6 +21,7 @@ the chart shapes a profile: the operator reads no cluster's shared list
 from __future__ import annotations
 
 import base64
+import http.client
 import logging
 import secrets
 import subprocess
@@ -63,6 +64,14 @@ POLICY_COMPONENTS = ("squid", "coredns")
 # server's making, so that it is nobody's, and an option's name.
 CRD_CHECK_NAME = "hardcode-crd-check-"
 CRD_CHECK_OPTION = "crd-check"
+
+# How the operator asks again while it has no answer about its CRD yet, as
+# when an upgrade of the control plane or of a node that moved it makes the
+# first ask fail: as it starts, a few more times, waiting longer each time
+# (15 seconds in all), and then, in the background, every few seconds
+# until an answer lands. Every profile is without Ingresses meanwhile.
+CRD_START_WAITS = (1.0, 2.0, 4.0, 8.0)
+CRD_RETRY_SECONDS = 5.0
 
 
 def profiles_path(namespace: str) -> str:
@@ -214,8 +223,14 @@ class Operator:
         log.info("watching profiles in %s", namespace)
 
         # Before the first reconcile: a profile's Ingresses must never be
-        # made with an access option the CRD has quietly dropped.
+        # made with an access option the CRD has quietly dropped. Asked
+        # again a few times while it gets no answer: until it has one, every
+        # profile goes without Ingresses.
         self.check_crd()
+        for wait in CRD_START_WAITS:
+            if not self.crd_unknown or self.stop.wait(wait):
+                break
+            self.check_crd()
 
         watch = threading.Thread(
             target=self.k8s.watch,
@@ -232,6 +247,28 @@ class Operator:
         watch.start()
         resync.start()
 
+        # Still no answer: asked every few seconds until one lands, rather
+        # than at the next resync, a minute on.
+        if self.crd_unknown:
+            threading.Thread(target=self._crd_retry_loop, daemon=True, name="crd-check").start()
+
+    def _crd_retry_loop(self) -> None:
+        """
+        Ask about the CRD every ``CRD_RETRY_SECONDS`` until an answer lands,
+        then queue every profile, so that the Ingresses an answer gives
+        back come back at once.
+        """
+        while self.crd_unknown and not self.stop.wait(CRD_RETRY_SECONDS):
+            self.check_crd()
+
+        if self.stop.is_set():
+            return
+
+        try:
+            self.enqueue_all()
+        except Exception as error:  # noqa: BLE001 - the resync queues them later, and this is logged
+            log.error("queueing the profiles after the CRD check: %s", error)
+
     def _resync_loop(self, interval: float) -> None:
         while not self.stop.wait(interval):
             try:
@@ -246,9 +283,23 @@ class Operator:
         reconcile.
         """
         self.check_crd()
+        self.enqueue_all()
 
+    def enqueue_all(self) -> None:
+        """
+        Queue every Profile for a reconcile.
+        """
         for profile in self.k8s.list(profiles_path(self.k8s.namespace)):
             self.enqueue(profile["metadata"]["name"])
+
+    @property
+    def crd_unknown(self) -> bool:
+        """
+        Whether the chart has access options and the operator has had no
+        definite answer about its CRD since it started (``check_crd``), so
+        that every profile is without Ingresses.
+        """
+        return bool(manifests.access_options(self.defaults)) and self._crd_answer is None
 
     def check_crd(self) -> str:
         """
@@ -271,8 +322,9 @@ class Operator:
         definite answer stands: a hiccup during a resync mustn't take every
         profile's Ingresses away, nor give them back. Only while there has
         been no definite answer since the operator started does a failed
-        check fail every profile closed, saying it couldn't be checked; the
-        next resync asks again.
+        check fail every profile closed, saying it couldn't be checked, and
+        it is asked again soon (``CRD_START_WAITS`` as the operator starts,
+        then every ``CRD_RETRY_SECONDS``) rather than at the next resync.
         """
         if not manifests.access_options(self.defaults):
             problem = ""
@@ -293,7 +345,7 @@ class Operator:
         """
         try:
             self._crd_answer = self._crd_answer_now()
-        except (ApiError, OSError) as error:
+        except (ApiError, OSError, http.client.HTTPException, ValueError) as error:
             log.warning("the Profile CRD couldn't be checked for spec.access: %s", error)
 
             if self._crd_answer is None:
@@ -308,8 +360,11 @@ class Operator:
         """
         The dry run ``check_crd`` makes, and what the API server's answer
         says: ``""`` when it kept the Profile's access option, and
-        ``manifests.CRD_WITHOUT_ACCESS`` when it dropped it. ``ApiError`` or
-        ``OSError`` when it couldn't be asked.
+        ``manifests.CRD_WITHOUT_ACCESS`` when it dropped it. ``ApiError``,
+        ``OSError`` or ``http.client.HTTPException`` when it couldn't be
+        asked, and ``ValueError`` when it answered with something that isn't
+        a Profile (a body that isn't JSON, or isn't an object): neither is an
+        answer.
         """
         namespace = self.k8s.namespace
         probe = {
@@ -320,7 +375,14 @@ class Operator:
         }
 
         made = self.k8s.create(profiles_path(namespace), probe, dry_run=True)
-        kept = ((made or {}).get("spec") or {}).get("access") == CRD_CHECK_OPTION
+        if not isinstance(made, dict):
+            raise ValueError(f"the API server's answer isn't a Profile: {str(made)[:120]}")
+
+        # Any object is an answer: one without spec.access (or without a
+        # spec left at all) is the CRD's pruning, never a reason to keep a
+        # better answer from before.
+        spec = made.get("spec")
+        kept = isinstance(spec, dict) and spec.get("access") == CRD_CHECK_OPTION
 
         return "" if kept else manifests.CRD_WITHOUT_ACCESS
 

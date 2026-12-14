@@ -5,12 +5,14 @@ operator that applies it (hardcode_admin.operator), against a fake API server.
 
 import base64
 import dataclasses
+import http.client
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2269,6 +2271,79 @@ class AccessOptionTests(unittest.TestCase):
         self.k8s.refuse_dry_run = 0
         self.assertEqual(self.operator.check_crd(), "")
         self.assertEqual(manifests.access_option({}, self.operator.inherited("test"))[0].name, "developers")
+
+    def ingress_deletions(self):
+        """
+        The Ingresses deleted so far, by path.
+        """
+        return [path for path in self.k8s.deleted if path.startswith(f"{INGRESSES}/")]
+
+    def test_a_first_failure_then_an_answer_as_it_starts_prunes_no_ingress(self):
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "access": "ryan"}))
+        self.operator.check_crd()
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-vscode"])
+
+        # The operator moves to another node; its first ask meets an API
+        # server that is restarting.
+        restarted = Operator(self.k8s, self.defaults)
+        self.k8s.refuse_next_dry_runs = 1
+
+        with mock.patch.object(operator, "CRD_START_WAITS", (0.0, 0.0)):
+            restarted.start(resync_seconds=3600)
+        restarted.stop.set()
+
+        self.assertEqual(restarted.crd_problem, "", "asked again, and answered, as it starts")
+        self.assertEqual(len(self.k8s.dry_runs), 3)
+
+        restarted.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-vscode"])
+        self.assertEqual(self.ingress_deletions(), [], "never pruned")
+
+    def test_still_unknown_once_started_it_asks_every_few_seconds_until_it_knows(self):
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com"}))
+        self.k8s.refuse_next_dry_runs = 4
+        enqueued = []
+        self.operator.enqueue = lambda name, delay=0.3: enqueued.append(name)
+
+        with mock.patch.object(operator, "CRD_START_WAITS", (0.0, 0.0)):
+            with mock.patch.object(operator, "CRD_RETRY_SECONDS", 0.05):
+                self.operator.start(resync_seconds=3600)
+                self.assertTrue(self.operator.crd_unknown, "three asks as it started, none answered")
+                self.assertIn("couldn't be checked", self.operator.crd_problem)
+
+                deadline = time.monotonic() + 10
+                while not enqueued and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+        self.operator.stop.set()
+
+        self.assertEqual(self.operator.crd_problem, "", "answered by the background asks")
+        self.assertEqual(enqueued, ["ryan"], "every profile queued at once, with its Ingresses back")
+
+    def test_an_answer_that_isnt_a_profile_or_is_cut_short_is_no_answer(self):
+        self.assertEqual(self.operator.check_crd(), "")
+
+        answers = {
+            "a body that isn't JSON": lambda path, obj, dry_run=False: "<html>Bad Gateway</html>",
+            "a list": lambda path, obj, dry_run=False: [],
+        }
+
+        def cut_short(path, obj, dry_run=False):
+            raise http.client.IncompleteRead(b"{")
+
+        answers["a read cut short"] = cut_short
+
+        for case, create in answers.items():
+            self.k8s.create = create
+            self.assertEqual(self.operator.check_crd(), "", f"{case}: the last answer stands")
+
+            fresh = Operator(self.k8s, self.defaults)
+            with mock.patch.object(operator, "CRD_START_WAITS", ()):
+                fresh.start(resync_seconds=3600)
+            fresh.stop.set()
+
+            self.assertIn("couldn't be checked", fresh.crd_problem, f"{case}: no answer yet, closed")
 
     def test_a_default_that_isnt_an_option_leaves_every_profile_without_ingresses(self):
         self.operator = Operator(self.k8s, self.chart(default="gone"))

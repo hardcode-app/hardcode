@@ -229,7 +229,9 @@ def in_release(profile: dict, release: str) -> bool:
     In declarative mode the chart's values are meant to be the only source
     of a profile's configuration, but a profile made in the admin UI or
     with kubectl before the switch carries on running: this tells it apart,
-    so that it can be said.
+    so that it can be said. It says the release rendered the profile once,
+    not that the values have it now: a profile taken out of profiles[] that
+    whatever applies the chart doesn't prune keeps the annotation.
     """
     annotations = (profile.get("metadata") or {}).get("annotations") or {}
 

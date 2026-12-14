@@ -336,12 +336,13 @@ spec.access (…)`, with the API server's reason. When that reason is
 webhook on Profiles (or on everything) declares side effects other than
 `None` or `NoneOnDryRun`, and Kubernetes refuses every dry run it would
 see: give the webhook `sideEffects: None` (or `NoneOnDryRun`), or leave
-Profiles out of its rules. Once a check gets an answer, the next pass (a
-minute at most) puts the Ingresses back. After a first answer, a check
-that fails changes nothing: the last answer stands, and the admin's log
-says `the Profile CRD couldn't be checked for spec.access: …`. A status that says the CRD *is
-older than this chart* is the other case: apply the chart's CRD with
-`kubectl apply -f crds/` ([Kubernetes](kubernetes.md#running-it-day-to-day)).
+Profiles out of its rules. The operator asks again every few seconds,
+and puts the Ingresses back as soon as a check gets an answer. After a
+first answer, a check that fails changes nothing: the last answer stands,
+and the admin's log says `the Profile CRD couldn't be checked for
+spec.access: …`. A status that says the CRD *is older than this chart* is
+the other case: apply the chart's CRD with `kubectl apply -f crds/`
+([Kubernetes](kubernetes.md#running-it-day-to-day)).
 
 ### The allowlist works, but the sandbox reaches anything
 

@@ -69,7 +69,8 @@ class FakeK8s:
     installed CRD doesn't have (an older one's): the fake drops them from a
     Profile created or patched, as the API server prunes them. A create
     can be a dry run (``dry_run``), which stores nothing and is recorded in
-    ``dry_runs``; ``refuse_dry_run`` makes those fail with that status.
+    ``dry_runs``; ``refuse_dry_run`` makes those fail with that status, and
+    ``refuse_next_dry_runs`` that many of the next ones with 503.
     """
 
     def __init__(self, namespace: str = "test"):
@@ -87,6 +88,7 @@ class FakeK8s:
         self.profile_crd_lacks: set[str] = set()
         self.dry_runs: list[str] = []
         self.refuse_dry_run: int = 0
+        self.refuse_next_dry_runs: int = 0
         self._ips = 10
         self._uids = 0
         self._versions = 0
@@ -168,6 +170,9 @@ class FakeK8s:
             self.dry_runs.append(path)
             if self.refuse_dry_run:
                 raise ApiError(self.refuse_dry_run, "admission webhook refused the dry run")
+            if self.refuse_next_dry_runs:
+                self.refuse_next_dry_runs -= 1
+                raise ApiError(503, "the API server is restarting")
 
         # A name of its own, from generateName, as the API server makes one.
         if not stored["metadata"].get("name") and stored["metadata"].get("generateName"):
