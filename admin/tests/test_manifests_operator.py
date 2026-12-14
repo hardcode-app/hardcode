@@ -32,6 +32,11 @@ SECRETS = "/api/v1/namespaces/test/secrets"
 INGRESSES = "/apis/networking.k8s.io/v1/namespaces/test/ingresses"
 STS = f"{STATEFULSETS}/p3-vscode"
 
+# The chart's vscodeHostTemplate, and one that makes no host of a 32
+# character name (its first part would be 73 characters).
+HOST_TEMPLATE = "hardcode-{name}.example.com"
+LONG_HOST_TEMPLATE = "{name}-" + "x" * 40 + ".example.com"
+
 
 def find(objects, kind, name=None):
     """
@@ -1119,6 +1124,109 @@ class OperatorTests(unittest.TestCase):
         self.assertIsNotNone(timer, "the profile is looked at again later")
         timer.cancel()
         self.assertIn("p3", self.operator._inflight, "the other reconcile is left alone")
+
+
+class HostTemplateTests(unittest.TestCase):
+    """
+    The chart's vscodeHostTemplate: every profile's VS Code host made of its
+    name, whatever the profile says (it comes from the admin UI, kubectl or
+    the chart alike); without one, the profile's own host, as before.
+    """
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.defaults = chart_defaults({"image": "img:1", "vscodeHostTemplate": HOST_TEMPLATE})
+        self.operator = Operator(self.k8s, self.defaults)
+
+    def host(self, name, spec=None, defaults=None):
+        """
+        The host a profile's Ingress gets, and its status's note on it.
+        """
+        spec = manifests.effective_spec(profile(name, spec), defaults or self.defaults)
+
+        return spec["vscodeHost"], spec["vscodeHostNote"]
+
+    def hosts(self):
+        """
+        The hosts of every Ingress there is, by the Ingress's path.
+        """
+        return {
+            path: obj["spec"]["rules"][0]["host"]
+            for path, obj in self.k8s.store.items()
+            if path.startswith(f"{INGRESSES}/")
+        }
+
+    def test_the_host_is_made_of_the_name(self):
+        self.assertEqual(self.host("team-a"), ("hardcode-team-a.example.com", ""))
+
+    def test_without_a_template_the_profiles_own_host(self):
+        defaults = chart_defaults({"image": "img:1"})
+
+        self.assertEqual(self.host("team-a", {"vscodeHost": "a.example.com"}, defaults), ("a.example.com", ""))
+        self.assertEqual(self.host("team-a", {}, defaults), ("", ""))
+
+    def test_the_profiles_own_host_is_ignored_and_said_so(self):
+        host, note = self.host("team-a", {"vscodeHost": "intranet.example.com"})
+
+        self.assertEqual(host, "hardcode-team-a.example.com")
+        self.assertIn("its own vscodeHost intranet.example.com is ignored", note)
+        self.assertEqual(
+            self.host("team-a", {"vscodeHost": "hardcode-team-a.example.com"}),
+            ("hardcode-team-a.example.com", ""),
+            "the template's own host is nothing to say",
+        )
+
+    def test_a_name_that_makes_no_host_gets_none(self):
+        defaults = chart_defaults({"vscodeHostTemplate": LONG_HOST_TEMPLATE})
+
+        host, note = self.host("a" * 32, defaults=defaults)
+        self.assertEqual(host, "")
+        self.assertTrue(note.startswith("Ingress not applied"), note)
+        self.assertIn("a part between dots is over 63 characters", note)
+
+        self.assertEqual(self.host("team-a", defaults=defaults)[1], "", "a shorter name is fine")
+
+    def test_every_profile_gets_its_ingress(self):
+        self.k8s.create(PROFILES, profile("team-a"))
+        self.operator.reconcile_by_name("team-a")
+
+        self.assertEqual(self.hosts(), {f"{INGRESSES}/team-a-vscode": "hardcode-team-a.example.com"})
+
+    def test_the_operator_ignores_the_profiles_own_host_and_reports_it(self):
+        self.k8s.create(PROFILES, profile("team-a", {"vscodeHost": "intranet.example.com"}))
+        self.operator.reconcile_by_name("team-a")
+
+        self.assertEqual(self.hosts(), {f"{INGRESSES}/team-a-vscode": "hardcode-team-a.example.com"})
+
+        status = self.k8s.get(f"{PROFILES}/team-a")["status"]
+        self.assertNotEqual(status["phase"], "Error", "it keeps running")
+        self.assertIn("its own vscodeHost intranet.example.com is ignored", status["message"])
+        self.assertIsNotNone(self.k8s.get(f"{STATEFULSETS}/team-a-vscode"))
+
+    def test_an_existing_profile_moves_to_its_host(self):
+        self.k8s.create(PROFILES, profile("team-a", {"vscodeHost": "intranet.example.com"}))
+        Operator(self.k8s, chart_defaults({"image": "img:1"})).reconcile_by_name("team-a")
+        self.assertEqual(self.hosts(), {f"{INGRESSES}/team-a-vscode": "intranet.example.com"})
+
+        # The chart gains a template, and the admin, restarted with it,
+        # reconciles the profile again: one Ingress, the old host gone.
+        self.operator.reconcile_by_name("team-a")
+        self.assertEqual(self.hosts(), {f"{INGRESSES}/team-a-vscode": "hardcode-team-a.example.com"})
+
+    def test_a_profile_whose_name_makes_no_host_says_so(self):
+        # From kubectl: the admin UI would have refused the name.
+        long_name = "a" * 32
+        self.k8s.create(PROFILES, profile(long_name))
+        Operator(
+            self.k8s, chart_defaults({"image": "img:1", "vscodeHostTemplate": LONG_HOST_TEMPLATE})
+        ).reconcile_by_name(long_name)
+
+        self.assertEqual(self.hosts(), {}, "no Ingress")
+        self.assertIsNotNone(self.k8s.get(f"{STATEFULSETS}/{long_name}-vscode"), "the rest is there")
+
+        status = self.k8s.get(f"{PROFILES}/{long_name}")["status"]
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn("isn't a host name", status["message"])
 
 
 class RestartsTests(unittest.TestCase):

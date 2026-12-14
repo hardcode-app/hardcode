@@ -192,7 +192,15 @@ profileDefaults:
   # Who may use a profile's proxy; empty means private, shared and local
   # IPv6 ranges, which covers common pod networks.
   clientRanges: ""
-  # For profiles with a vscodeHost: the Ingress they get.
+  # Every profile's VS Code host, made from its name: {name} once, e.g.
+  # "hardcode-{name}.example.com". Set, every profile gets an Ingress at its
+  # host, and a profile's own vscodeHost is ignored (its status says so), so
+  # an admin can't claim a host another service on the ingress controller
+  # serves, or a DNS name in a zone external-dns writes. Under a wildcard
+  # certificate (*.example.com), keep {name} in the first part: a wildcard
+  # covers one level. Empty: each profile's own vscodeHost, or none.
+  vscodeHostTemplate: ""
+  # For profiles with a VS Code host: the Ingress they get.
   ingressClassName: ""
   ingressAnnotations: {}
   ingressTLSSecret: ""

@@ -136,7 +136,7 @@ spec:
                 clientRanges: { type: string, description: Space-separated ranges the proxy accepts clients from (empty means the operator's default). }
                 vscodeHost:
                   type: string
-                  description: Host name for an Ingress to VS Code; empty means port-forward only.
+                  description: Host name for an Ingress to VS Code; empty means port-forward only. Ignored while the chart's profileDefaults.vscodeHostTemplate names every profile's host (the profile's status says so).
                   pattern: '^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
                 vscodeToken: { type: string, description: Fixed VS Code connection token; empty means generated. }
                 home:

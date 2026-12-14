@@ -328,6 +328,14 @@ languages while the chart's `profileDefaults.languages` is empty.
 - **The SMTP login is a Secret's**, given to the admin's container as its
   environment; with `starttls` or `tls` the server's certificate is
   checked.
+- **The chart can name every VS Code host.** An admin types a profile's
+  host as free text, checked only as a host name; where an ingress
+  controller and external-dns act on every Ingress, that lets an admin
+  claim a host another service on the same controller serves, or a DNS
+  name in any zone external-dns writes. With
+  `profileDefaults.vscodeHostTemplate`, the operator makes every
+  profile's host from its name and ignores the profile's own, wherever
+  the profile came from (the admin UI, `kubectl`, the chart).
 - **The admin trusts the Kubernetes API by the cluster's own CA**, the
   service account's `ca.crt` and nothing else, and checks the server's
   name. Python's extra strict checks (`VERIFY_X509_STRICT`, the default

@@ -539,6 +539,62 @@ def check_pod_labels(suite: Suite) -> None:
         )
 
 
+def check_host_template(suite: Suite) -> None:
+    """
+    profileDefaults.vscodeHostTemplate: handed to the operator as it is,
+    and refused at helm's time unless it names {name} once and makes a host
+    name of a name.
+    """
+
+    def with_template(template: str) -> tuple[harness.Output, list[dict]]:
+        """
+        The admin rendered with *template*, given as a JSON string: --set
+        would read a value starting with { as a list.
+        """
+        return render_admin(options=("--set-json", f"profileDefaults.vscodeHostTemplate={json.dumps(template)}"))
+
+    rendered, documents = with_template("hardcode-{name}.example.com")
+    suite.require("the admin renders with a host template", rendered.ok, rendered.text)
+    suite.check(
+        "the template reaches the operator as it is",
+        profile_defaults(documents)["vscodeHostTemplate"] == "hardcode-{name}.example.com",
+        json.dumps(profile_defaults(documents).get("vscodeHostTemplate")),
+    )
+
+    rendered, documents = render_admin()
+    suite.check(
+        "without one, no template",
+        profile_defaults(documents)["vscodeHostTemplate"] == "",
+        json.dumps(profile_defaults(documents).get("vscodeHostTemplate")),
+    )
+
+    refused = {
+        "without {name}": "hardcode.example.com",
+        "with {name} twice": "{name}.{name}.example.com",
+    }
+    for case, template in refused.items():
+        rendered, _ = with_template(template)
+        suite.check(
+            f"a template {case} is refused",
+            not rendered.ok and "vscodeHostTemplate names {name} exactly once" in rendered.text,
+            rendered.text,
+        )
+
+    # Capitals, an underscore, a single part, a part over 63 characters.
+    for template in (
+        "Hardcode-{name}.example.com",
+        "hc_{name}.example.com",
+        "hardcode-{name}",
+        "{name}" + "x" * 60 + ".a.b",
+    ):
+        rendered, _ = with_template(template)
+        suite.check(
+            f"a template that makes no host name is refused: {template}",
+            not rendered.ok and "which isn't a host name" in rendered.text,
+            rendered.text,
+        )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -563,6 +619,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the admin pod's labels")
     check_pod_labels(suite)
+
+    suite.section("the VS Code host template")
+    check_host_template(suite)
 
 
 if __name__ == "__main__":

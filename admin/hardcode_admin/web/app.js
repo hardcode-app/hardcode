@@ -1058,11 +1058,30 @@ function adminSettings(profile) {
 
   return `<div class="k">Owner</div><div><select id="st-owner">${ownerOptions(profile.owner)}</select> <span class="muted small">(they see and manage it in this portal)</span></div>
       <div class="k">Image</div><div><input type="text" class="mono" id="st-image" value="${esc(spec.image || '')}" placeholder="${esc(effective.image)}" style="width:100%"></div>
-      <div class="k">VS Code host (Ingress)</div><div><input type="text" class="mono" id="st-host" value="${esc(spec.vscodeHost || '')}" placeholder="none: use port-forward" style="width:100%"></div>
+      <div class="k">VS Code host (Ingress)</div><div>${hostSetting(profile)}</div>
       <div class="k">Home volume</div><div><input type="text" class="mono" id="st-home" value="${esc((spec.home && spec.home.size) || '')}" placeholder="${esc(effective.home.size)}" style="width:120px"> <span class="muted small">(an existing volume is grown when its StorageClass allows; it can't shrink)</span></div>
       <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
       <div class="k">VS Code memory limit</div><div>${memoryLimitField(profile, 'vscode')}</div>
       <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>`;
+}
+
+/**
+ * The settings' VS Code host: a box for the profile's own, or, where the
+ * chart's template names every profile's, the address it gives, with what
+ * became of a host of the profile's own (the operator's note).
+ */
+function hostSetting(profile) {
+  const spec = profile.spec;
+  const effective = spec.effective;
+
+  if (!hostTemplate()) {
+    return `<input type="text" class="mono" id="st-host" value="${esc(spec.vscodeHost || '')}" placeholder="none: use port-forward" style="width:100%">`;
+  }
+
+  const address = effective.vscodeHost ? `https://${effective.vscodeHost}` : 'none';
+  const note = effective.vscodeHostNote ? `<div class="muted small">${esc(effective.vscodeHostNote)}</div>` : '';
+
+  return `<span class="mono small">${esc(address)}</span> <span class="muted small">(the cluster names every profile's host)</span>${note}`;
 }
 
 /** A container's memory limit as the operator gives it (*container*: vscode, docker); '' for none. */
@@ -1302,6 +1321,7 @@ function peopleView() {
 function modal(html, onOpen) {
   const card = $('#modal-card');
   card.innerHTML = html;
+  frameDialog(card);
   $('#modal').classList.remove('hidden');
 
   card.querySelectorAll('[data-close]').forEach((button) => {
@@ -1313,6 +1333,42 @@ function modal(html, onOpen) {
 
 function closeModal() {
   $('#modal').classList.add('hidden');
+}
+
+/**
+ * Puts everything between a dialog's title and its footer (the error line
+ * and the buttons at its end) into one .modal-body, which scrolls when the
+ * dialog is taller than the window: the title and the buttons stay in view.
+ */
+function frameDialog(card) {
+  const children = [...card.children];
+
+  let first = 0;
+  if (children.length && children[0].tagName === 'H2') {
+    first = 1;
+  }
+
+  let last = children.length;
+  while (last > first && children[last - 1].matches('.modal-actions, .form-error')) {
+    last -= 1;
+  }
+
+  const body = document.createElement('div');
+  body.className = 'modal-body';
+  card.insertBefore(body, children[last] || null);
+  children.slice(first, last).forEach((child) => {
+    body.appendChild(child);
+  });
+}
+
+/** The chart's template for every profile's VS Code host ({name} in it); '' without one. */
+function hostTemplate() {
+  return (state.me && state.me.vscodeHostTemplate) || '';
+}
+
+/** The VS Code host the chart's template gives a profile called *name*. */
+function templatedHost(name) {
+  return hostTemplate().split('{name}').join(name);
 }
 
 /**
@@ -1341,16 +1397,21 @@ function languagePicker(kind) {
 /**
  * The new-profile dialog's admin-only fields: who owns it, and optionally
  * an image and a host name. A member's profile is their own, with the
- * defaults.
+ * defaults. Where the chart's template names every profile's host, there
+ * is no host to give: the dialog shows the address the name makes instead.
  */
 function newProfileAdminFields() {
   if (!isAdmin()) {
     return '';
   }
 
+  const host = hostTemplate()
+    ? `<div class="field"><label>VS Code address</label><div class="mono small" id="np-address"></div></div>`
+    : `<div class="field"><label>VS Code host for an Ingress (optional)</label><input type="text" class="mono" id="np-host" placeholder="team-a.code.example.com"></div>`;
+
   return `<div class="field"><label>Owner</label><select id="np-owner">${ownerOptions('')}</select></div>
     <div class="field"><label>VS Code image (optional)</label><input type="text" class="mono" id="np-image" placeholder="registry.example.com/hardcode/vscode:1.0"></div>
-    <div class="field"><label>VS Code host for an Ingress (optional)</label><input type="text" class="mono" id="np-host" placeholder="team-a.code.example.com"></div>`;
+    ${host}`;
 }
 
 /**
@@ -1387,13 +1448,26 @@ function newProfileModal() {
     field('#np-from').onchange = pickStarting;
     pickStarting();
 
+    // The address the chart's host template makes of the name, as it is typed.
+    const address = field('#np-address');
+    if (address) {
+      const showAddress = () => {
+        const name = field('#np-name').value.trim().toLowerCase() || 'name';
+        address.textContent = `https://${templatedHost(name)}`;
+      };
+      field('#np-name').oninput = showAddress;
+      showAddress();
+    }
+
     field('#np-create').onclick = async () => {
       const source = field('#np-from').value;
       const body = { name: field('#np-name').value.trim(), from: source };
       if (isAdmin()) {
         body.owner = field('#np-owner').value;
         body.image = field('#np-image').value.trim();
-        body.vscodeHost = field('#np-host').value.trim();
+        if (field('#np-host')) {
+          body.vscodeHost = field('#np-host').value.trim();
+        }
       }
 
       // A copy left with its source's languages keeps its source's allowlist
@@ -1876,7 +1950,9 @@ const actions = {
     }
 
     body.image = $('#st-image').value.trim();
-    body.vscodeHost = $('#st-host').value.trim();
+    if ($('#st-host')) {
+      body.vscodeHost = $('#st-host').value.trim();
+    }
 
     // The owner, sent only when it changed: saving the form after another
     // admin gave the profile to someone doesn't take it back.

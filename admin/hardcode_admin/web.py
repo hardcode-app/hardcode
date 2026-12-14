@@ -75,6 +75,12 @@ NAME_RULE = "a-z, 0-9 and -, up to 32 characters, starting with a letter and not
 # What an Ingress host may be: dot-separated DNS labels, no scheme, path or port.
 HOST_OK = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
+# Why a profile can't be given a host of its own while the chart's
+# profileDefaults.vscodeHostTemplate names every profile's.
+HOST_FROM_TEMPLATE = (
+    "vscodeHost: this cluster names every profile's VS Code host itself (the chart's vscodeHostTemplate)"
+)
+
 OPS = ("add", "remove", "enable", "disable")
 EXTENSION_OPS = ("add", "remove")
 PACKAGE_OPS = ("add", "remove")
@@ -853,6 +859,24 @@ class AdminApi:
 
         return host
 
+    def host_template(self) -> str:
+        """
+        The chart's profileDefaults.vscodeHostTemplate; empty without one.
+        """
+        return str((self.defaults or {}).get("vscodeHostTemplate") or "")
+
+    def own_host(self, value: object) -> str:
+        """
+        A profile's own Ingress host from a form field (``host_name``),
+        refused while the chart's template names every profile's; clearing
+        it is always allowed.
+        """
+        host = self.host_name(value)
+        if host and self.host_template():
+            raise HttpError(400, HOST_FROM_TEMPLATE)
+
+        return host
+
     @staticmethod
     def volume_size(volume: str, value: object) -> str:
         """
@@ -922,7 +946,7 @@ class AdminApi:
         if "image" in spec:
             spec["image"] = str(spec["image"] or "").strip() or None
         if "vscodeHost" in spec:
-            spec["vscodeHost"] = self.host_name(spec["vscodeHost"]) or None
+            spec["vscodeHost"] = self.own_host(spec["vscodeHost"]) or None
 
         # An empty size means "inherit" too, and is left alone.
         for volume in SIZED_VOLUMES:
@@ -1424,7 +1448,8 @@ class AdminApi:
         """
         Who is signed in, and as what; ``null`` when nobody is. A member's
         rights come with it, and for everyone whether new requests are
-        emailed to the admins.
+        emailed to the admins and the chart's vscodeHostTemplate (empty
+        without one), which names every profile's VS Code host.
         """
         try:
             user = self.require("full")
@@ -1440,6 +1465,7 @@ class AdminApi:
                 "role": "admin" if admin else MEMBER,
                 "rights": None if admin else rights_of(user),
                 "mail": self.mailer.enabled,
+                "vscodeHostTemplate": self.host_template(),
             }
         )
 
@@ -1496,6 +1522,17 @@ class AdminApi:
         if not NAME_OK.match(name):
             raise HttpError(400, f"name: {NAME_RULE}")
 
+        # With the chart's host template, the name makes the VS Code host:
+        # one it makes no host of would leave the profile without an Ingress.
+        if self.host_template():
+            host, problem = manifests.templated_host(self.host_template(), name)
+            if problem:
+                raise HttpError(
+                    400,
+                    f"name: this cluster's VS Code host for {name} would be {host}, which isn't a host name "
+                    f"({problem}); choose a shorter name",
+                )
+
         chosen = data.get("languages")
         languages = self.language_keys(chosen) if chosen is not None else None
 
@@ -1533,7 +1570,7 @@ class AdminApi:
             if data.get("image"):
                 spec["image"] = str(data["image"])
             if data.get("vscodeHost"):
-                spec["vscodeHost"] = self.host_name(data["vscodeHost"])
+                spec["vscodeHost"] = self.own_host(data["vscodeHost"])
             if owner:
                 spec["owner"] = owner
 

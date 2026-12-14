@@ -537,6 +537,12 @@ class Operator:
         self.prune(profile, objects)
         notes += self.resize_claims(profile, names, spec)
 
+        # With the chart's host template, the profile's own host is ignored,
+        # or its name makes no host at all (and it has no Ingress): its
+        # status says so.
+        if spec["vscodeHostNote"]:
+            notes.append(spec["vscodeHostNote"])
+
         status = self.observe(profile, names, ctx, notes)
         self.set_status(name, status, previous=profile.get("status"))
 

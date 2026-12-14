@@ -78,6 +78,17 @@ OPTIONAL_KINDS = ("Ingress", "NetworkPolicy")
 
 CLAIMS = ("home", "shared", "docker-data")
 
+# What an Ingress host may be: dot-separated DNS labels of a-z, 0-9 and -,
+# none starting or ending with -, each up to 63 characters, 253 in all.
+HOST_LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+HOST_PATTERN = re.compile(rf"^{HOST_LABEL}(\.{HOST_LABEL})+$")
+HOST_LABEL_MAX = 63
+HOST_MAX = 253
+
+# The one placeholder of the chart's profileDefaults.vscodeHostTemplate: the
+# profile's name.
+HOST_TEMPLATE_NAME = "{name}"
+
 # Squid's private networks to stay out of, unless the chart says otherwise:
 # RFC 1918, shared address space, link-local (cloud metadata) and loopback.
 PRIVATE_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"]
@@ -271,6 +282,69 @@ def with_memory_limit(resources: Any, default: dict) -> dict:
     return merged
 
 
+def host_problem(host: str) -> str:
+    """
+    What keeps *host* from being an Ingress's host name, in words that
+    finish "which isn't a host name (...)"; empty when nothing does.
+    """
+    if len(host) > HOST_MAX:
+        return f"it is over {HOST_MAX} characters"
+
+    if any(len(label) > HOST_LABEL_MAX for label in host.split(".")):
+        return f"a part between dots is over {HOST_LABEL_MAX} characters"
+
+    if not HOST_PATTERN.match(host):
+        return "it isn't dot-separated parts of a-z, 0-9 and -"
+
+    return ""
+
+
+def templated_host(template: str, name: str) -> tuple[str, str]:
+    """
+    The host the chart's vscodeHostTemplate gives a profile called *name*,
+    and what keeps it from being a host name (``host_problem``; empty when
+    nothing does).
+    """
+    host = template.replace(HOST_TEMPLATE_NAME, name)
+
+    return host, host_problem(host)
+
+
+def vscode_host(profile: dict, defaults: Optional[dict] = None) -> tuple[str, str]:
+    """
+    The host a profile's VS Code Ingress gets (empty for none), and a note
+    for its status (empty when there is nothing to say).
+
+    Without the chart's vscodeHostTemplate, the profile's own vscodeHost.
+    With one, the template's host for the profile's name, whatever the
+    profile says: host names are the cluster operator's to give, not each
+    admin's, whose free text could otherwise claim a host another service
+    on the same ingress controller serves, or a DNS name in any zone
+    external-dns writes. A host of the profile's own that differs is
+    reported as ignored. A name the template makes no host name of gets no
+    Ingress, and the note says why ("Ingress not applied", which makes the
+    profile's phase Error).
+    """
+    own = (profile.get("spec") or {}).get("vscodeHost") or ""
+    template = (defaults or {}).get("vscodeHostTemplate") or ""
+    if not template:
+        return own, ""
+
+    name = (profile.get("metadata") or {}).get("name", "")
+    host, problem = templated_host(template, name)
+
+    if problem:
+        return (
+            "",
+            f"Ingress not applied: the chart's vscodeHostTemplate makes {host} of its name, which isn't a host name ({problem})",
+        )
+
+    if own and own != host:
+        return host, f"its own vscodeHost {own} is ignored: the chart's vscodeHostTemplate gives it {host}"
+
+    return host, ""
+
+
 def effective_languages(spec: dict, defaults: Optional[dict] = None) -> list[str]:
     """
     The languages and tools a profile is built around, in catalogue order.
@@ -386,6 +460,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     else the operator's own; with those switched off
     (``built_in_resources``), the profile's or the chart's block as it is,
     else ``{}``: no requests and no limits.
+
+    ``vscodeHost`` is the host its Ingress gets, from the chart's template
+    when there is one (``vscode_host``), and ``vscodeHostNote`` what its
+    status says about that.
     """
     spec = profile.get("spec") or {}
     own_resources = built_in_resources(defaults)
@@ -413,6 +491,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     lan_config = lan_settings(defaults)
     pins = effective_pins(own_allowlist, internal_ranges, lan_config)
     ignored = {pin["name"]: pin["ignored"] for pin in pins if pin["ignored"]}
+    vscode_host_name, vscode_host_note = vscode_host(profile, defaults)
 
     return {
         "image": pick("image", fallback="hardcode-vscode:latest"),
@@ -455,7 +534,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "env": spec.get("env") or {},
         "extraVolumes": spec.get("extraVolumes") or [],
         "extraVolumeMounts": spec.get("extraVolumeMounts") or [],
-        "vscodeHost": spec.get("vscodeHost") or "",
+        "vscodeHost": vscode_host_name,
+        "vscodeHostNote": vscode_host_note,
         "vscodeToken": spec.get("vscodeToken") or "",
         "networkPolicy": {
             "enabled": pick("networkPolicy", "enabled", fallback=True),

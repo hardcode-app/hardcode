@@ -155,7 +155,14 @@ class WebTests(unittest.TestCase):
         self.assertTrue(self.users.find(ROOT)["totpEnrolled"])
         self.assertEqual(
             self.client.get("/api/me").json,
-            {"email": ROOT, "namespace": "test", "role": "admin", "rights": None, "mail": False},
+            {
+                "email": ROOT,
+                "namespace": "test",
+                "role": "admin",
+                "rights": None,
+                "mail": False,
+                "vscodeHostTemplate": "",
+            },
         )
 
         self.assertEqual(self.login().json, {"next": "totp"}, "enrolled users just enter a code")
@@ -616,6 +623,34 @@ class WebTests(unittest.TestCase):
             400,
         )
         self.assertEqual(self.client.patch("/api/profiles/team-a", json={"vscodeHost": ""}).json["vscodeHost"], "")
+        self.assertEqual(self.client.get("/api/me").json["vscodeHostTemplate"], "", "no template: as before")
+
+    def test_with_the_charts_host_template_the_name_makes_the_host(self):
+        self.with_chart(vscodeHostTemplate="hardcode-{name}.example.com")
+
+        self.assertEqual(self.client.get("/api/me").json["vscodeHostTemplate"], "hardcode-{name}.example.com")
+        self.assertEqual(self.client.get("/api/profiles/team-a").json["vscodeHost"], "hardcode-team-a.example.com")
+
+        # A host of the profile's own is the template's to give: refused at
+        # creation and afterwards, though clearing one stays possible.
+        created = self.client.post("/api/profiles", json={"name": "team-b", "vscodeHost": "intranet.example.com"})
+        self.assertEqual(created.status_code, 400)
+        self.assertEqual(created.json["error"], web.HOST_FROM_TEMPLATE)
+
+        changed = self.client.patch("/api/profiles/team-a", json={"vscodeHost": "intranet.example.com"})
+        self.assertEqual((changed.status_code, changed.json["error"]), (400, web.HOST_FROM_TEMPLATE))
+        self.assertEqual(self.client.patch("/api/profiles/team-a", json={"vscodeHost": ""}).status_code, 200)
+
+    def test_a_name_too_long_for_the_host_template_is_refused(self):
+        # A 32 character name's first part would be 73 characters.
+        self.with_chart(vscodeHostTemplate="{name}-" + "x" * 40 + ".example.com")
+        name = "a" * 32
+
+        refused = self.client.post("/api/profiles", json={"name": name})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn(f"would be {name}-{'x' * 40}.example.com, which isn't a host name", refused.json["error"])
+        self.assertIn("choose a shorter name", refused.json["error"])
+        self.assertIsNone(self.k8s.get(f"{PROFILE_PATH}/{name}"))
 
     def test_stale_settings_are_refused(self):
         self.sign_in()

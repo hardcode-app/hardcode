@@ -170,6 +170,21 @@ spec:
             {{- if not (kindIs "bool" .Values.profileDefaults.builtInResources) }}
             {{- fail "profileDefaults.builtInResources is true or false" }}
             {{- end }}
+            {{- /*
+              The host template names {name} exactly once (splitting on it
+              gives two parts), and with a name in it is a host name:
+              dot-separated parts of a-z, 0-9 and -, each up to 63
+              characters, 253 in all.
+            */}}
+            {{- with .Values.profileDefaults.vscodeHostTemplate }}
+            {{- if ne (len (splitList "{name}" .)) 2 }}
+            {{- fail "profileDefaults.vscodeHostTemplate names {name} exactly once, e.g. hardcode-{name}.example.com" }}
+            {{- end }}
+            {{- $sample := replace "{name}" "team-a" . }}
+            {{- if or (gt (len $sample) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $sample)) }}
+            {{- fail (printf "profileDefaults.vscodeHostTemplate makes %s of a profile called team-a, which isn't a host name: dot-separated parts of a-z, 0-9 and -, each up to 63 characters" $sample) }}
+            {{- end }}
+            {{- end }}
             - name: PROFILE_DEFAULTS_JSON
               value: {{ .Values.profileDefaults | toJson | quote }}
             {{- with .Values.admin.url }}

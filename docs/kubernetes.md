@@ -102,6 +102,24 @@ With `vscodeHost` set on a profile, the operator creates an Ingress for it
 with its token. **Put TLS and your own sign-in (an OAuth proxy, a VPN) in
 front of it**: otherwise the token is its only protection.
 
+Where an ingress controller and external-dns act on every Ingress, a
+host typed for each profile is a risk: an admin could claim a host
+another service on the same controller already serves (whose users, and
+their sign-ins, could then reach the sandbox), or make DNS names in any
+zone external-dns writes. Let the chart name the hosts instead:
+`profileDefaults.vscodeHostTemplate`, such as
+`hardcode-{name}.example.com`, gives every profile an Ingress at the host
+its name makes. A profile's own `vscodeHost` is then ignored (its status
+says so), the admin UI shows the address rather than asking for one, and
+a name that would make no valid host (a part over 63 characters) is
+refused when the profile is created. A profile that had a host of its own
+moves to its template's host on the next reconcile, which the admin's
+restart with the new chart starts.
+
+A wildcard certificate (`*.example.com`) covers one level only: keep the
+whole name in the first part, as in `hardcode-{name}.example.com`, not
+`{name}.code.example.com`, which would need `*.code.example.com`.
+
 Without a host name, use a port-forward and the token from its Secret:
 
 ```sh
@@ -159,6 +177,10 @@ On a cluster, also:
   is privileged by default.
 - **Put TLS and a sign-in in front of every VS Code Ingress**, and TLS on
   the admin UI's.
+- **Name the VS Code hosts in the chart**
+  (`profileDefaults.vscodeHostTemplate`) where an ingress controller or
+  external-dns acts on every Ingress, so that no admin can claim a host
+  another service serves ([Reaching VS Code](#reaching-vs-code)).
 - **Set `admin.trustedProxies`** to your Ingress controller's addresses,
   so the admin's sign-in throttle sees real client addresses. Then let
   only the Ingress controller reach the admin's pod, with a NetworkPolicy
@@ -232,7 +254,8 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.networkPolicy.squidEgressCIDR`, `.squidEgressExcept` | `0.0.0.0/0` except `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8` | where squid may connect. Private, shared, link-local (cloud metadata) and loopback ranges are excluded so the sandbox can't reach cluster, LAN or node services through the proxy; relax for an internal registry |
 | `profileDefaults.internalRanges`, `.clientRanges` | empty (squid's defaults) | address ranges an allowlisted name must never resolve to (squid refuses the request); who may use a profile's proxy. Space-separated; narrow the first for a registry on an internal address, widen the second for an unusual pod network |
 | `profileDefaults.lan.enabled`, `.lan.clusterRanges` | `false`, empty | whether profiles' *On your network* names are used at all; the cluster's own pod and service ranges, which they may not point into (until they're listed, every pin is ignored) |
-| `profileDefaults.ingressClassName`, `.ingressAnnotations`, `.ingressTLSSecret` | empty | the Ingress a profile with `vscodeHost` gets |
+| `profileDefaults.vscodeHostTemplate` | empty | every profile's VS Code host, made from its name: `{name}` exactly once, e.g. `hardcode-{name}.example.com` (anything else fails at `helm` time). Set, every profile gets an Ingress at its host and its own `vscodeHost` is ignored; under a wildcard certificate, keep `{name}` in the first part ([Reaching VS Code](#reaching-vs-code)). Empty: each profile's own `vscodeHost`, or none |
+| `profileDefaults.ingressClassName`, `.ingressAnnotations`, `.ingressTLSSecret` | empty | the Ingress a profile with a VS Code host gets |
 | `profiles[]` | `[]` | profiles to create with the chart: `name`, and optionally `allowlist` (default: the bundled `files/allowlist.txt`; `--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's), `languages` (empty: `profileDefaults.languages`), `extensions`, `owner`, `image`, `vscodeHost`, `suspended`, `home`, `docker`, `resources`, `env`. The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, its own or the default |
 
 ### A cluster without requests or limits
@@ -298,7 +321,7 @@ spec:
 | `suspended` | `false` | scale the VS Code container, squid and CoreDNS to 0; volumes stay |
 | `user` | `dev` | the VS Code container user (the image's `USERNAME`); sets the home mount path |
 | `upstreamDNS`, `internalRanges`, `clientRanges` | `profileDefaults` | |
-| `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only |
+| `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only. Ignored while the chart's `profileDefaults.vscodeHostTemplate` names every profile's host: the status's message says so |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |

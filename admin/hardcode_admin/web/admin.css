@@ -67,11 +67,18 @@
     justify-content: center;
     z-index: 40;
     backdrop-filter: blur(3px);
+    padding: 16px;
 }
 
+/* A dialog is never taller than the window (dvh: the window as it is, with
+   a phone's toolbars; vh where that is unknown). Its title, error line and
+   buttons keep their room, and the rest, which modal() puts in .modal-body,
+   scrolls between them. */
 .modal-card {
     width: 460px;
     max-width: 95vw;
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
     background: var(--card);
     border: 1px solid var(--border-2);
     border-radius: 14px;
@@ -80,6 +87,24 @@
     flex-direction: column;
     gap: 12px;
     box-shadow: 0 30px 80px rgba(0, 0, 0, .5);
+}
+
+.modal-card > * {
+    flex-shrink: 0;
+}
+
+/* The 3px of padding is the focus ring's room, which the scrolling box
+   would otherwise cut off at its edges. */
+.modal-card > .modal-body {
+    flex-shrink: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin: -3px;
+    padding: 3px;
 }
 
 .modal-actions {

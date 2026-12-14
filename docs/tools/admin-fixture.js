@@ -11,7 +11,9 @@
  *
  * The member- views are a member's (priya@example.com, who asks for
  * entries); the others an admin's. `requests` is opened as an admin's email
- * links to it, with `#request/<id>` after the address.
+ * links to it, with `#request/<id>` after the address. `&template=` gives
+ * the chart's host template (`hardcode-{name}.example.com`), which names
+ * every profile's VS Code host.
  */
 'use strict';
 
@@ -22,7 +24,8 @@
   const member = view.startsWith('member-');
   const fixture = fetch('/fixture-data.json').then((response) => response.json());
 
-  const you = { email: 'you@example.com', namespace: 'sandbox', role: 'admin', rights: null, mail: true };
+  const vscodeHostTemplate = params.get('template') || '';
+  const you = { email: 'you@example.com', namespace: 'sandbox', role: 'admin', rights: null, mail: true, vscodeHostTemplate };
   let me = signedIn ? you : null;
 
   const json = (body, status = 200) =>
@@ -36,7 +39,7 @@
 
     if (path === '/api/me') {
       if (me && member) {
-        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights: data.member.rights, mail: true });
+        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights: data.member.rights, mail: true, vscodeHostTemplate });
       }
       return json(me);
     }
@@ -178,7 +181,10 @@
     if (view === 'new-profile') {
       $('[data-act="new-profile"]').click();
       $('#np-name').value = 'team-c';
-      $('#np-host').value = 'team-c.code.example.com';
+      if ($('#np-host')) {
+        $('#np-host').value = 'team-c.code.example.com';
+      }
+      $('#np-name').dispatchEvent(new Event('input'));
       $('[data-pick="python"]').checked = true;
       $('[data-pick="rust"]').checked = true;
       return;

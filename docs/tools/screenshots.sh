@@ -9,7 +9,8 @@
 #   docs/tools/screenshots.sh app-blocked admin-people  just these
 #
 # The pages are served on 127.0.0.1:18771 (the app) and :18772 (the admin);
-# APP_PORT and ADMIN_PORT move them, so that two runs can't meet.
+# APP_PORT and ADMIN_PORT move them, so that two runs can't meet. Each
+# picture is of a 1280x860 window, unless SIZES gives it another.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -81,9 +82,9 @@ capped() {
   fi
 }
 
-# shoot <name> <url>: one screenshot, docs/images/<name>.png.
+# shoot <name> <url> <width,height>: one screenshot, docs/images/<name>.png.
 shoot() {
-  local name="$1" url="$2"
+  local name="$1" url="$2" size="$3"
 
   # Chrome's output goes nowhere: without this, a Chrome that didn't start
   # would leave the last run's picture to pass for this one.
@@ -92,7 +93,7 @@ shoot() {
   capped "$CHROME" \
     --headless=new --disable-gpu --hide-scrollbars --no-first-run --disable-extensions \
     --user-data-dir="$STAGE/chrome" \
-    --window-size="${WIDTH},${HEIGHT}" \
+    --window-size="$size" \
     --virtual-time-budget=8000 \
     --screenshot="$OUT/$name.png" \
     "$url" >/dev/null 2>&1
@@ -141,6 +142,13 @@ declare -A SHOTS=(
   [admin-new-profile]="$ADMIN?view=new-profile"
   [admin-raw-allowlist]="$ADMIN?view=raw-allowlist"
   [admin-delete]="$ADMIN?view=delete"
+  [admin-new-profile-short]="$ADMIN?view=new-profile"
+)
+
+# The pictures of another window than WIDTH x HEIGHT: a dialog taller than
+# a short window keeps its title and buttons in view, and scrolls between.
+declare -A SIZES=(
+  [admin-new-profile-short]="1280,600"
 )
 
 names=("$@")
@@ -150,7 +158,7 @@ fi
 
 failed=0
 for name in "${names[@]}"; do
-  shoot "$name" "${SHOTS[$name]}" || failed=1
+  shoot "$name" "${SHOTS[$name]}" "${SIZES[$name]:-$WIDTH,$HEIGHT}" || failed=1
 done
 
 echo "screenshots in $OUT"
