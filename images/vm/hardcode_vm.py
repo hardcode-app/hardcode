@@ -33,9 +33,18 @@ What the pod gives it (the operator renders this):
                                        supplementary group, or the privileged fallback
 
 The guest's SSH server is forwarded to 127.0.0.1:2222 only: the pod's own
-containers reach it, its Services and Ingresses don't. A fatal problem is
-said in the log and written to /dev/termination-log, where the kubelet
-looks for why a container stopped.
+containers reach it, its Services and Ingresses don't. The other way, the
+guest reaches the pod's loopback at 10.0.2.2 (user-mode networking's name
+for the host): VS Code's port and the Docker daemon's 2376 among them, the
+same reach as the VS Code container's own processes. QMP's socket, in
+/run/hardcode-vm, controls the VM entirely: that emptyDir is mounted in no
+other container of the pod.
+
+Why it stopped: a fatal problem is said in the log and written to
+/dev/termination-log, where the kubelet looks for why a container stopped,
+and which the operator reads. The exit code is only a hint, kept off
+qemu's own (0, 1): 78 the settings, 69 no usable KVM, 74 the volume, the
+seed or qemu-img, 75 a guest that didn't shut down in time.
 
 On each start:
 
@@ -47,11 +56,15 @@ On each start:
    the way as it boots.
 2. The seed: a NoCloud seed (cloud-localds) with the user dev, the public
    key, apt and the environment set to the proxy, and the proxy CA trusted
-   (squid inspects TLS).
+   (squid inspects TLS). At every boot the guest's
+   ~dev/.ssh/authorized_keys is made exactly the keys given here, so a key
+   the profile no longer has stops working at the next start.
 3. qemu-system-x86_64, with KVM, the disk and the seed as virtio drives,
-   user-mode networking (the guest's connections leave from the pod) and a
-   QMP socket. On SIGTERM, system_powerdown over QMP, and a wait for the
-   guest to shut down.
+   user-mode networking (the guest's connections leave from the pod), a
+   QMP socket, and qemu's own seccomp sandbox. On SIGTERM,
+   system_powerdown over QMP, again every few seconds (a guest still in
+   its firmware or early boot doesn't hear the first), until the guest
+   has shut down or SHUTDOWN_SECONDS have passed.
 """
 
 from __future__ import annotations
@@ -66,6 +79,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -141,6 +155,26 @@ GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/
 # What the guest reaches without the proxy.
 NO_PROXY = "localhost,127.0.0.1,::1"
 
+# Run by cloud-init at every boot (bootcmd), as root, with the profile's
+# keys as its arguments: the guest user's authorized_keys becomes exactly
+# those keys, so a key the profile no longer has is revoked. The first
+# boot runs it before cloud-init has made the user, which then gets the
+# keys from users: itself. The keys are arguments, never part of the
+# script, so nothing in one can change what runs.
+AUTHORIZED_KEYS_SCRIPT = f"""set -eu
+home="$(getent passwd {USER} | cut -d: -f6)"
+if [ -z "$home" ]; then
+  exit 0
+fi
+mkdir -p "$home/.ssh"
+chown {USER}: "$home/.ssh"
+chmod 0700 "$home/.ssh"
+keys="$(mktemp)"
+printf '%s\\n' "$@" > "$keys"
+install -m 0600 -o {USER} -g "$(id -gn {USER})" "$keys" "$home/.ssh/authorized_keys"
+rm -f "$keys"
+"""
+
 # Room the disk leaves on its volume: qcow2's own tables (about 0.02% of the
 # disk), and some to spare.
 HEADROOM_BYTES = 64 * MiB
@@ -163,9 +197,30 @@ UNITS = {
 # A proxy's URL, as status.proxyURL has it.
 PROXY = re.compile(r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$")
 
-# Exit codes: the settings are wrong; the container has no usable KVM.
-EXIT_SETTINGS = 2
-EXIT_KVM = 3
+# Exit codes, kept off qemu's own (0 and 1) and taken from sysexits.h: the
+# settings are wrong (EX_CONFIG); the container has no usable KVM
+# (EX_UNAVAILABLE); the volume, the seed or qemu-img failed (EX_IOERR); the
+# guest didn't shut down in time, and qemu was stopped (EX_TEMPFAIL). The
+# operator reads /dev/termination-log, not these.
+EXIT_SETTINGS = 78
+EXIT_KVM = 69
+EXIT_IO = 74
+EXIT_STOPPED = 75
+
+# How often a shutdown asks the guest again: a guest in its firmware, or
+# early in its boot, doesn't act on system_powerdown.
+POWERDOWN_EVERY = 5.0
+
+# qemu's seccomp sandbox: no obsolete system calls, no change of user or
+# group, no new processes, no changes to its scheduling or CPU affinity.
+SANDBOX = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
+
+# Characters YAML won't take as they are, though JSON leaves them be: DEL and
+# the C1 controls, which YAML can't print or (NEL) reads as a line break, as
+# it does the line and paragraph separators, folding them in a quoted
+# string; and the two noncharacters at the BMP's end. The seed writes them
+# as \u escapes, which both read alike.
+YAML_UNPRINTABLE = re.compile("[\x7f-\x9f\u2028\u2029\ufffe\uffff]")
 
 
 class Fatal(Exception):
@@ -327,18 +382,27 @@ Runner = Callable[..., subprocess.CompletedProcess]
 def virtual_size(path: Path, run: Runner) -> int:
     """
     The size of the disk image at *path* as the guest sees it, as qemu-img
-    reads it.
+    reads it: as qcow2 and nothing else, so that a file of another kind at
+    that path is refused rather than probed as whatever it looks like.
     """
     done = run(
-        ["qemu-img", "info", "--output=json", str(path)],
+        ["qemu-img", "info", "--format=qcow2", "--output=json", str(path)],
         capture_output=True,
         text=True,
         encoding="utf-8",
     )
     if done.returncode != 0:
-        raise Fatal(f"qemu-img can't read {path}: {(done.stderr or done.stdout).strip()}")
+        raise Fatal(
+            f"qemu-img can't read {path} as the VM's qcow2 disk: {(done.stderr or done.stdout).strip()}",
+            EXIT_IO,
+        )
 
-    return int(json.loads(done.stdout)["virtual-size"])
+    try:
+        return int(json.loads(done.stdout)["virtual-size"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise Fatal(
+            f"qemu-img's answer about {path} can't be read ({error!r}): {done.stdout[:200]!r}", EXIT_IO
+        ) from error
 
 
 def resize(path: Path, size: int, run: Runner) -> None:
@@ -352,7 +416,20 @@ def resize(path: Path, size: int, run: Runner) -> None:
         encoding="utf-8",
     )
     if done.returncode != 0:
-        raise Fatal(f"qemu-img can't resize {path} to {size} bytes: {(done.stderr or done.stdout).strip()}")
+        raise Fatal(f"qemu-img can't resize {path} to {size} bytes: {(done.stderr or done.stdout).strip()}", EXIT_IO)
+
+
+def sync(path: Path) -> None:
+    """
+    Make what is written to the file or folder at *path* durable: on the
+    disk, not only in the node's page cache, so that a crash of the node
+    can't leave it empty or half-written.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def room(paths: Paths, disk: Path, statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> int:
@@ -361,9 +438,15 @@ def room(paths: Paths, disk: Path, statvfs: Callable[[str], os.statvfs_result] =
     unprivileged user, and what the disk already holds there, less the
     headroom; in whole MiB.
     """
-    stats = statvfs(str(paths.volume))
+    try:
+        stats = statvfs(str(paths.volume))
+        held = disk.stat().st_blocks * 512 if disk.exists() else 0
+    except OSError as error:
+        raise Fatal(
+            f"the disk's volume, {paths.volume}, can't be looked at: {error.strerror or error}", EXIT_IO
+        ) from error
+
     free = stats.f_bavail * stats.f_frsize
-    held = disk.stat().st_blocks * 512 if disk.exists() else 0
 
     usable = Decimal(free + held) * (1 - HEADROOM_FRACTION) - HEADROOM_BYTES
     return max(0, int(usable)) // MiB * MiB
@@ -374,20 +457,32 @@ def prepare_disk(
     settings: Settings,
     run: Runner = subprocess.run,
     statvfs: Callable[[str], os.statvfs_result] = os.statvfs,
+    durable: Callable[[Path], None] = sync,
 ) -> int:
     """
     Make the guest's disk, or grow it, as the module says; its size.
-    """
-    if paths.partial_disk.exists():
-        log("removing a disk an interrupted first start left half-made")
-        paths.partial_disk.unlink()
 
-    if paths.disk.exists():
-        disk = paths.disk
-    else:
-        log(f"first start: copying the cloud image to the disk's volume ({paths.disk})")
-        shutil.copyfile(paths.baked, paths.partial_disk)
-        disk = paths.partial_disk
+    The first start's disk is made beside its name, made durable (synced),
+    and only then given its name, with the folder synced after: a node
+    that crashes at any point leaves either no disk.qcow2, or a whole one.
+    """
+    try:
+        if paths.partial_disk.exists():
+            log("removing a disk an interrupted first start left half-made")
+            paths.partial_disk.unlink()
+
+        if paths.disk.exists():
+            disk = paths.disk
+        else:
+            log(f"first start: copying the cloud image to the disk's volume ({paths.disk})")
+            shutil.copyfile(paths.baked, paths.partial_disk)
+            durable(paths.partial_disk)
+            disk = paths.partial_disk
+    except OSError as error:
+        raise Fatal(
+            f"the cloud image can't be copied to the disk's volume, {paths.volume}: {error.strerror or error}",
+            EXIT_IO,
+        ) from error
 
     current = virtual_size(disk, run)
     target = (settings.size // MiB) * MiB
@@ -400,16 +495,23 @@ def prepare_disk(
         )
         target = limit
 
-    if target > current:
-        resize(disk, target, run)
-        log(f"the disk grew from {gib(current)} to {gib(target)}; the guest takes the rest as it boots (growpart)")
-    elif target < current:
-        log(f"the disk is {gib(current)}, more than {gib(target)}: a disk never shrinks, so it stays {gib(current)}")
-    else:
-        log(f"the disk is {gib(current)}, as asked")
+    try:
+        if target > current:
+            resize(disk, target, run)
+            durable(disk)
+            log(f"the disk grew from {gib(current)} to {gib(target)}; the guest takes the rest as it boots (growpart)")
+        elif target < current:
+            log(
+                f"the disk is {gib(current)}, more than {gib(target)}: a disk never shrinks, so it stays {gib(current)}"
+            )
+        else:
+            log(f"the disk is {gib(current)}, as asked")
 
-    if disk == paths.partial_disk:
-        os.replace(paths.partial_disk, paths.disk)
+        if disk == paths.partial_disk:
+            os.replace(paths.partial_disk, paths.disk)
+            durable(paths.volume)
+    except OSError as error:
+        raise Fatal(f"the disk, {disk}, can't be made durable: {error.strerror or error}", EXIT_IO) from error
 
     return max(current, target)
 
@@ -445,6 +547,8 @@ def cloud_config(keys: list[str], certificates: list[str], proxy: str) -> dict:
     - The proxy for everything else: /etc/environment, which every login
       and SSH command gets, and systemd's default environment, which its
       services get. Written whole each time, so a change replaces it.
+    - The guest user's authorized_keys rewritten to exactly the keys at
+      every boot (AUTHORIZED_KEYS_SCRIPT): cloud-init's users: only adds.
     - SSH host keys kept when the seed changes, so ssh vm doesn't see a new
       host after a key or proxy change; the root partition grown to the
       disk at every boot.
@@ -454,6 +558,7 @@ def cloud_config(keys: list[str], certificates: list[str], proxy: str) -> dict:
     systemd = "[Manager]\nDefaultEnvironment=" + " ".join(f'"{name}={value}"' for name, value in variables.items())
 
     return {
+        "bootcmd": [["sh", "-c", AUTHORIZED_KEYS_SCRIPT, "hardcode-authorized-keys", *keys]],
         "users": [
             {
                 "name": USER,
@@ -493,11 +598,17 @@ def seed_files(keys: list[str], certificates: list[str], proxy: str) -> tuple[st
     The seed's user-data and meta-data, as text.
 
     Both are JSON, which YAML reads as it is: nothing in a key or a URL can
-    change the document's shape. The instance ID is the user-data's hash:
+    change the document's shape. Characters beyond ASCII are written as
+    they are (UTF-8), not as JSON's \\u escapes: YAML reads a character
+    beyond the BMP's escapes as two halves of nothing (surrogates), and
+    cloud-init stops on it. The few YAML can't take as they are stay
+    escaped (YAML_UNPRINTABLE). The instance ID is the user-data's hash:
     cloud-init applies its per-instance settings (the user, the key, the
     CA, apt) again exactly when they change.
     """
-    user_data = "#cloud-config\n" + json.dumps(cloud_config(keys, certificates, proxy), indent=2) + "\n"
+    config = json.dumps(cloud_config(keys, certificates, proxy), indent=2, ensure_ascii=False)
+    config = YAML_UNPRINTABLE.sub(lambda found: f"\\u{ord(found.group()):04x}", config)
+    user_data = "#cloud-config\n" + config + "\n"
     instance = "hardcode-" + hashlib.sha256(user_data.encode("utf-8")).hexdigest()[:16]
     meta_data = json.dumps({"instance-id": instance, "local-hostname": "vm"}, indent=2) + "\n"
 
@@ -513,8 +624,11 @@ def make_seed(paths: Paths, settings: Settings, run: Runner = subprocess.run) ->
     certificates = read_certificates(paths.proxy_ca)
     user_data, meta_data = seed_files(keys, certificates, settings.proxy)
 
-    (paths.runtime / "user-data").write_text(user_data, encoding="utf-8")
-    (paths.runtime / "meta-data").write_text(meta_data, encoding="utf-8")
+    try:
+        (paths.runtime / "user-data").write_text(user_data, encoding="utf-8")
+        (paths.runtime / "meta-data").write_text(meta_data, encoding="utf-8")
+    except OSError as error:
+        raise Fatal(f"the seed can't be written to {paths.runtime}: {error.strerror or error}", EXIT_IO) from error
 
     done = run(
         [
@@ -528,7 +642,7 @@ def make_seed(paths: Paths, settings: Settings, run: Runner = subprocess.run) ->
         encoding="utf-8",
     )
     if done.returncode != 0:
-        raise Fatal(f"cloud-localds can't make the seed: {(done.stderr or done.stdout).strip()}")
+        raise Fatal(f"cloud-localds can't make the seed: {(done.stderr or done.stdout).strip()}", EXIT_IO)
 
     log(f"the seed: the user {USER} with {len(keys)} key(s), the proxy {settings.proxy}, its CA trusted")
 
@@ -545,7 +659,8 @@ def qemu_command(paths: Paths, settings: Settings) -> list[str]:
     its socket (as -nographic, without its monitor on stdio); the disk and
     the seed as virtio drives; user-mode networking, so the guest's
     connections leave from the pod, with the guest's SSH on the pod's
-    loopback only.
+    loopback only; and qemu's seccomp sandbox (SANDBOX), so that a guest
+    that breaks into qemu can't spawn, change user or retune scheduling.
     """
     return [
         "qemu-system-x86_64",
@@ -579,6 +694,8 @@ def qemu_command(paths: Paths, settings: Settings) -> list[str]:
         "virtio-net-pci,netdev=net0,romfile=",
         "-qmp",
         f"unix:{paths.qmp},server=on,wait=off",
+        "-sandbox",
+        SANDBOX,
     ]
 
 
@@ -629,6 +746,8 @@ class Supervisor:
     stopping: threading.Event = field(default_factory=threading.Event)
     popen: Callable[..., subprocess.Popen] = subprocess.Popen
     ask: Callable[[Path, str], dict] = qmp
+    clock: Callable[[], float] = time.monotonic
+    powerdown_every: float = POWERDOWN_EVERY
 
     def run(self) -> int:
         """
@@ -650,29 +769,43 @@ class Supervisor:
 
     def shut_down(self, process: subprocess.Popen) -> int:
         """
-        system_powerdown over QMP, the wait for the guest, and qemu stopped
-        if it takes too long.
+        system_powerdown over QMP, asked again every few seconds until the
+        guest has shut down (a guest in its firmware or early boot doesn't
+        hear the first), and qemu stopped when SHUTDOWN_SECONDS run out. A
+        QMP that doesn't answer (qemu only just started) is asked again
+        too.
         """
         log(f"stopping: asking the guest to shut down (system_powerdown), {self.shutdown_seconds} seconds at most")
-        try:
-            self.ask(self.qmp_socket, "system_powerdown")
-        except (OSError, ValueError) as error:
-            log(f"QMP didn't take system_powerdown ({error}): stopping qemu")
-            return self.stop(process)
+        deadline = self.clock() + self.shutdown_seconds
+        asked = 0
+        problem = ""
 
-        try:
-            code = process.wait(timeout=self.shutdown_seconds)
-        except subprocess.TimeoutExpired:
-            log(f"the guest didn't shut down in {self.shutdown_seconds} seconds: stopping qemu")
-            return self.stop(process)
+        while self.clock() < deadline:
+            try:
+                self.ask(self.qmp_socket, "system_powerdown")
+                asked += 1
+                if asked == 2:
+                    log(f"the guest hasn't shut down yet: asking again every {self.powerdown_every:.0f} seconds")
+            except (OSError, ValueError) as error:
+                if str(error) != problem:
+                    log(f"QMP didn't take system_powerdown ({error}); trying again")
+                    problem = str(error)
 
-        log("the guest shut down cleanly")
-        return 0 if code == 0 else code
+            try:
+                code = process.wait(timeout=min(self.powerdown_every, max(0.0, deadline - self.clock())))
+            except subprocess.TimeoutExpired:
+                continue
+
+            log("the guest shut down cleanly")
+            return 0 if code == 0 else code
+
+        log(f"the guest didn't shut down in {self.shutdown_seconds} seconds: stopping qemu")
+        return self.stop(process)
 
     def stop(self, process: subprocess.Popen) -> int:
         """
-        Stop qemu as a power cut would: SIGTERM, then SIGKILL; 1, since the
-        guest didn't shut down.
+        Stop qemu as a power cut would: SIGTERM, then SIGKILL; EXIT_STOPPED,
+        since the guest didn't shut down.
         """
         process.terminate()
         try:
@@ -681,7 +814,7 @@ class Supervisor:
             process.kill()
             process.wait()
 
-        return 1
+        return EXIT_STOPPED
 
 
 # ---------------------------------------------------------------------------
@@ -741,12 +874,15 @@ def start(paths: Paths, environment: dict, stopping: threading.Event) -> int:
 
     for folder, what in ((paths.volume, "the disk's volume"), (paths.runtime, "the scratch folder")):
         if not os.access(folder, os.W_OK):
-            raise Fatal(f"{what}, {folder}, isn't writable by uid {os.getuid()}")
+            raise Fatal(f"{what}, {folder}, isn't writable by uid {os.getuid()}", EXIT_IO)
 
     # cloud-localds and qemu-img make their temporary files here: the
     # image's root is read-only.
     scratch = paths.runtime / "tmp"
-    scratch.mkdir(exist_ok=True)
+    try:
+        scratch.mkdir(exist_ok=True)
+    except OSError as error:
+        raise Fatal(f"the scratch folder, {scratch}, can't be made: {error.strerror or error}", EXIT_IO) from error
     children = {**environment, "TMPDIR": str(scratch)}
 
     def run(command: list[str], **options) -> subprocess.CompletedProcess:
@@ -794,6 +930,13 @@ def main(argv: list[str], paths: Paths = Paths()) -> int:
         log(f"can't start the VM: {error}")
         write_termination_log(paths, str(error))
         return error.code
+    except OSError as error:
+        # What no step says in its own words (qemu-img or qemu not there,
+        # say): said all the same, rather than as a traceback.
+        message = f"{error.strerror or error}{f' ({error.filename})' if error.filename else ''}"
+        log(f"can't start the VM: {message}")
+        write_termination_log(paths, message)
+        return EXIT_IO
 
 
 if __name__ == "__main__":

@@ -16,7 +16,10 @@ JSON line for each thing it sees:
 2. an Allocate for one container, for two, and for an unknown device;
 3. the node's /dev/kvm going (the report says so): the new, empty list, and
    an Allocate refused; then back again;
-4. a kubelet restart, as the kubelet does it: every socket in the directory
+4. the kubelet no longer watching the list, without restarting (its stream
+   closed, its socket as it was): the plugin registering again, and the
+   list;
+5. a kubelet restart, as the kubelet does it: every socket in the directory
    removed and its own made anew; the registration again, and the list.
 
 Then {"event": "done"}, exit 0; anything that doesn't happen in time is
@@ -71,12 +74,21 @@ class Node:
 
     def facts(self) -> dict:
         """
-        The report's facts: KVM's device of the group, 0660; or none.
+        The report's facts, every field as the probe writes them: KVM's
+        device of the group, 0660; or none.
         """
         if not self.present:
-            return {"exists": False}
+            return {"exists": False, "character": False, "major": 0, "minor": 0, "gid": -1, "mode": 0, "error": ""}
 
-        return {"exists": True, "character": True, "major": 10, "minor": 232, "gid": self.group, "mode": 0o660}
+        return {
+            "exists": True,
+            "character": True,
+            "major": 10,
+            "minor": 232,
+            "gid": self.group,
+            "mode": 0o660,
+            "error": "",
+        }
 
     def write(self) -> None:
         """
@@ -266,6 +278,11 @@ def main(directory: Path, report: Path, group: int) -> int:
     world.present = True
     world.write()
     plugin.next_list("kvm back")
+
+    plugin.close()
+    request = kubelet.registered()
+    plugin = Plugin(directory / request.endpoint)
+    plugin.next_list("after the watch was dropped")
 
     plugin.close()
     kubelet.restart()

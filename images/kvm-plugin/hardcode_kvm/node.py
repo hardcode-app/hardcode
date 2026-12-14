@@ -15,6 +15,7 @@ Standard library only: the probe imports nothing else.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import time
@@ -33,6 +34,22 @@ GROUP_READ_WRITE = stat.S_IRGRP | stat.S_IWGRP
 # plugin stops believing it: three missed looks.
 PROBE_INTERVAL = 10.0
 STALE_AFTER = 3 * PROBE_INTERVAL
+
+# How far ahead of the plugin's clock a report may be dated: the two
+# containers share the node's clock, so a report from further ahead is
+# broken, or not the probe's.
+FUTURE_TOLERANCE = 5.0
+
+# A report's fields, and what each must be: bool is bool here, never an int.
+REPORT_FIELDS = {
+    "exists": bool,
+    "character": bool,
+    "major": int,
+    "minor": int,
+    "gid": int,
+    "mode": int,
+    "error": str,
+}
 
 
 @dataclass(frozen=True)
@@ -154,9 +171,11 @@ def write_report(path: Path, facts: Facts, now: float) -> None:
 
 def read_report(path: Path, group: int, now: float, stale_after: float = STALE_AFTER) -> Verdict:
     """
-    The verdict on the probe's last report at *path*: none, unreadable or
-    older than *stale_after* seconds advertises nothing either, since the
-    node may have changed since.
+    The verdict on the probe's last report at *path*. None, one that can't
+    be read, one whose fields aren't what the probe writes (each of its
+    type), one dated in the future, or one older than *stale_after*
+    seconds: each advertises nothing, since the node may have changed
+    since, and none of them stops the plugin.
     """
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
@@ -165,17 +184,43 @@ def read_report(path: Path, group: int, now: float, stale_after: float = STALE_A
     except (OSError, ValueError) as error:
         return Verdict(False, f"the probe's report ({path}) can't be read: {error}")
 
-    try:
-        checked = float(report.pop("checked"))
-        facts = Facts(**report)
-    except (KeyError, TypeError, ValueError) as error:
-        return Verdict(False, f"the probe's report ({path}) isn't one: {error}")
+    problem = report_problem(report)
+    if problem:
+        return Verdict(False, f"the probe's report ({path}) isn't one: {problem}")
 
     # Without the age in the words: the log says each reason once.
+    checked = report["checked"]
+    if checked - now > FUTURE_TOLERANCE:
+        return Verdict(False, "the probe's report is dated in the future: it can't be trusted")
     if now - checked > stale_after:
         return Verdict(False, f"the probe hasn't reported for more than {stale_after:.0f} seconds: it may have stopped")
 
+    facts = Facts(**{name: report[name] for name in REPORT_FIELDS})
     return judge(facts, group)
+
+
+def report_problem(report: object) -> str:
+    """
+    What is wrong with a report as read, in words; "" when nothing is: an
+    object with a finite time ("checked") and each of REPORT_FIELDS, of its
+    type, and nothing else.
+    """
+    if not isinstance(report, dict):
+        return f"it is {type(report).__name__}, not an object"
+
+    checked = report.get("checked")
+    if isinstance(checked, bool) or not isinstance(checked, (int, float)) or not math.isfinite(checked):
+        return f"its time is {checked!r}"
+
+    fields = set(report) - {"checked"}
+    if fields != set(REPORT_FIELDS):
+        return f"it has {sorted(fields)}, not {sorted(REPORT_FIELDS)}"
+
+    for name, kind in REPORT_FIELDS.items():
+        if type(report[name]) is not kind:
+            return f"its {name} is {report[name]!r}, not a {kind.__name__}"
+
+    return ""
 
 
 def probe(

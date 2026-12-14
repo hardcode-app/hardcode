@@ -14,6 +14,7 @@ tests/fixtures/fake_kubelet.py.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -173,6 +174,54 @@ class Report(unittest.TestCase):
         self.path.write_text('{"checked": 1000, "colour": "blue"}', encoding="utf-8")
         self.assertIn("isn't one", node.read_report(self.path, GROUP, 1000.0).reason)
 
+    def write(self, **changes) -> None:
+        """
+        A report as the probe writes it, of a usable /dev/kvm checked at
+        1000, with *changes*.
+        """
+        report = {"checked": 1000.0, **{key: value for key, value in vars(kvm()).items()}, **changes}
+        self.path.write_text(json.dumps(report), encoding="utf-8")
+
+    def test_a_field_of_the_wrong_type_advertises_nothing(self):
+        wrong = {
+            "exists": "yes",
+            "character": 1,
+            "major": "10",
+            "minor": 232.0,
+            "gid": True,
+            "mode": "0660",
+            "error": None,
+            "checked": "now",
+        }
+        for name, value in wrong.items():
+            with self.subTest(field=name):
+                self.write(**{name: value})
+                verdict = node.read_report(self.path, GROUP, 1000.0)
+                self.assertFalse(verdict.advertise)
+                self.assertIn("isn't one", verdict.reason)
+
+    def test_a_time_that_isnt_one_advertises_nothing(self):
+        for checked in ("NaN", "Infinity"):
+            with self.subTest(checked=checked):
+                self.path.write_text('{"checked": %s, "exists": false}' % checked, encoding="utf-8")
+                self.assertFalse(node.read_report(self.path, GROUP, 1000.0).advertise)
+
+    def test_a_report_that_isnt_an_object_or_lacks_a_field_advertises_nothing(self):
+        self.path.write_text("[1, 2]", encoding="utf-8")
+        self.assertIn("not an object", node.read_report(self.path, GROUP, 1000.0).reason)
+
+        self.path.write_text('{"checked": 1000, "exists": true}', encoding="utf-8")
+        self.assertIn("isn't one", node.read_report(self.path, GROUP, 1000.0).reason)
+
+    def test_a_report_from_the_future_advertises_nothing(self):
+        self.write(checked=1000.0 + node.FUTURE_TOLERANCE + 1)
+        verdict = node.read_report(self.path, GROUP, 1000.0)
+        self.assertFalse(verdict.advertise)
+        self.assertIn("dated in the future", verdict.reason)
+
+        self.write(checked=1002.0)
+        self.assertTrue(node.read_report(self.path, GROUP, 1000.0).advertise)
+
     def test_the_probe_writes_each_look_and_logs_each_change(self):
         seen = [stat_result(stat.S_IFCHR | 0o660, os.makedev(10, 232), GROUP)] * 2
         seen.append(stat_result(stat.S_IFCHR | 0o600, os.makedev(10, 232), GROUP))
@@ -238,6 +287,40 @@ class DeviceList(unittest.TestCase):
         devices.close()
         self.assertIsNone(devices.wait(devices.snapshot()[0], 5))
         self.assertTrue(devices.closed)
+
+
+class Watching(unittest.TestCase):
+    """
+    plugin.Streams: whether the kubelet watches the list, and since when it
+    hasn't.
+    """
+
+    def test_unwatched_since_the_last_stream_ended(self):
+        now = [100.0]
+        streams = plugin.Streams(lambda: now[0])
+        self.assertEqual(streams.unwatched_since(), 100.0)
+
+        streams.opened()
+        streams.opened()
+        now[0] = 150.0
+        streams.closed()
+        self.assertIsNone(streams.unwatched_since())
+
+        now[0] = 160.0
+        streams.closed()
+        self.assertEqual(streams.unwatched_since(), 160.0)
+
+    def test_a_stream_counts_while_it_runs(self):
+        devices = plugin.Devices(1)
+        streams = plugin.Streams(lambda: 0.0)
+        stream = plugin.DevicePluginService(devices, streams).ListAndWatch(api_pb2.Empty(), FakeContext(looks=100))
+
+        next(stream)
+        self.assertIsNone(streams.unwatched_since())
+
+        devices.close()
+        self.assertEqual(list(stream), [])
+        self.assertEqual(streams.unwatched_since(), 0.0)
 
 
 class FakeContext:

@@ -7,6 +7,9 @@ The VM sidecar's two images: HardCode's KVM device plugin
     KVM_PLUGIN_IMAGE=name tests/vm.py          test a plugin image you built yourself
     VM_IMAGE=name tests/vm.py                  test a VM image you built yourself (the whole
                                                image, or its runtime stage)
+    BUILD_ENV=VM_BOOT_TCG VM_BOOT_TCG=1 tests/vm.py
+                                               boot the real VM without KVM, under qemu's
+                                               own emulator (TCG): slowly, but anywhere
 
 1. The plugin's unit tests (images/kvm-plugin/test_hardcode_kvm.py), in its
    image: the rule that decides whether a node's /dev/kvm is advertised,
@@ -20,8 +23,8 @@ The VM sidecar's two images: HardCode's KVM device plugin
 4. The plugin and a kubelet, over Unix sockets in a shared folder: the
    plugin's serve, as the chart runs it, beside a kubelet that goes
    through its life with it (tests/fixtures/fake_kubelet.py): registration,
-   the list, Allocate, /dev/kvm going and coming back, a kubelet restart;
-   then SIGTERM.
+   the list, Allocate, /dev/kvm going and coming back, the kubelet no
+   longer watching the list, a kubelet restart; then SIGTERM.
 5. The VM's unit tests (images/vm/test_hardcode_vm.py), on the build
    image's Python and on the VM image's.
 6. The VM's entrypoint in the image's runtime stage (everything but the
@@ -29,24 +32,40 @@ The VM sidecar's two images: HardCode's KVM device plugin
    (tests/fixtures/fake_qemu.py), as the operator would run it (a read-only
    root, no capabilities, uid 1000), a small qcow2 standing in for the
    cloud image and /dev/null for /dev/kvm: the first start, a restart, a
-   larger and a smaller size, a volume too small, the seed, qemu's command
-   line, the readiness check, SIGTERM, a guest that won't shut down, and
-   what it refuses.
-7. A real boot: the whole image, with KVM, booting the cloud image, SSH to
-   the guest as dev, and a clean shutdown. Only where the Docker host has
-   /dev/kvm and the cloud image is pinned; elsewhere the section says why
-   and is skipped.
+   larger and a smaller size, a volume too small, one that fills up, a
+   file at the disk's path that isn't the VM's disk; the seed (read back as
+   cloud-init's YAML reads it, a key with a character beyond the BMP in
+   it) and its authorized_keys command run for real as root
+   (tests/fixtures/authorized_keys_cases.py); qemu's command line; the
+   readiness check, SIGTERM, a guest that hears only the second
+   powerdown, one that won't shut down; what it refuses, and why, in
+   /dev/termination-log. Then the real qemu with the entrypoint's whole
+   command line, through a shim that swaps KVM for TCG
+   (tests/fixtures/qemu_tcg.py): it starts, under its seccomp sandbox,
+   answers QMP, and is stopped when nothing powers down.
+7. A real boot: the whole image booting the cloud image with KVM
+   (--device /dev/kvm, its group added): cloud-init reading the seed, the
+   user dev with the key and sudo, the proxy for logins, apt and systemd,
+   the proxy CA trusted, the root grown to the disk, readiness on the SSH
+   banner, and an ACPI shutdown on SIGTERM; then a second start with
+   another key and a larger disk: the old key refused, the new one alone,
+   the root grown again, the host key kept. In CI (CI=true) it must run:
+   a runner without /dev/kvm, or an unpinned cloud image, fails it.
+   Elsewhere it says why it is skipped. VM_BOOT_TCG=1 boots it under TCG
+   instead, through the same shim, where there is no KVM.
 
 Every container is memory-capped.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -67,7 +86,13 @@ COUNT = 3
 
 # What the VM is given, and where.
 PROXY = "http://hc-test-squid.sandbox.svc.cluster.local:3128"
-KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHardCodeTestKeyHardCodeTestKeyHardCode hardcode-vm-test"
+# A key whose comment has a character beyond the BMP (a key emoji), which
+# the seed must carry to cloud-init as it is.
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHardCodeTestKeyHardCodeTestKeyHardCode hardcode-vm-test \U0001f511"
+OTHER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnotherTestKeyAnotherTestKeyAnotherTe hardcode-vm-rotated"
+
+# The entrypoint's exit codes (images/vm/hardcode_vm.py).
+EXIT_SETTINGS, EXIT_KVM, EXIT_IO, EXIT_STOPPED = 78, 69, 74, 75
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nMIIBhardcodetest\n-----END CERTIFICATE-----\n"
 BAKED = "/opt/hardcode-vm/ubuntu-26.04-server-cloudimg-amd64.img"
 
@@ -269,7 +294,9 @@ def chart_containers(group: int = GROUP, count: int = COUNT) -> dict:
     if not rendered.ok:
         return {}
 
-    daemonset = yaml.safe_load(rendered.text)
+    # The template's NetworkPolicy comes first (Helm sorts by kind).
+    documents = [document for document in yaml.safe_load_all(rendered.text) if document]
+    daemonset = next(document for document in documents if document["kind"] == "DaemonSet")
     return {container["name"]: container for container in daemonset["spec"]["template"]["spec"]["containers"]}
 
 
@@ -453,7 +480,7 @@ def check_kubelet(suite: Suite, containers: Containers, scratch: Path) -> None:
     registrations = [item for item in seen if item["event"] == "registered"]
     suite.check(
         "it registers as hardcode-app.github.io/kvm (v1beta1, at hardcode-kvm.sock), needing no optional call",
-        len(registrations) == 2
+        len(registrations) == 3
         and all(
             item["version"] == "v1beta1"
             and item["endpoint"] == "hardcode-kvm.sock"
@@ -501,10 +528,16 @@ def check_kubelet(suite: Suite, containers: Containers, scratch: Path) -> None:
         said,
     )
     suite.check(
+        "when the kubelet stops watching the list without restarting, it registers again after its grace",
+        step("devices", "after the watch was dropped").get("devices") == healthy
+        and "the kubelet hasn't watched the list for 10 seconds: registering again" in said,
+        said,
+    )
+    suite.check(
         "after a kubelet restart (every socket removed, the kubelet's made anew) it registers again",
         step("devices", "after the restart").get("devices") == healthy
         and "the kubelet has restarted" in said
-        and said.count("registered with the kubelet as hardcode-app.github.io/kvm") == 2,
+        and said.count("registered with the kubelet as hardcode-app.github.io/kvm") == 3,
         said,
     )
 
@@ -564,12 +597,24 @@ class VmWorld:
         suite.require("a qcow2 stands in for the cloud image", made.ok, made.text)
         self.baked = baked / "cloud.img"
 
-    def options(self, runtime: Path, kvm: bool = True, volume: Optional[list[str]] = None, **environment) -> list[str]:
+    def options(
+        self,
+        runtime: Path,
+        kvm: bool = True,
+        volume: Optional[list[str]] = None,
+        qemu: str = "fake_qemu.py",
+        **environment,
+    ) -> list[str]:
         """
         docker run's options for the VM container: as the operator would
-        run it, with the fake qemu ahead of the real one. *volume* is the
-        disk's volume, when it isn't the suite's folder.
+        run it, with *qemu* (a fixture: the fake, or the TCG shim) ahead of
+        the real one, and runtime/termination-log as /dev/termination-log.
+        *volume* is the disk's volume, when it isn't the suite's folder.
         """
+        termination = runtime / "termination-log"
+        termination.write_text("", encoding="utf-8")
+        termination.chmod(0o666)
+
         settings = {
             "CPUS": "2",
             "MEMORY": "1Gi",
@@ -595,7 +640,9 @@ class VmWorld:
             "--volume",
             f"{self.baked}:{BAKED}:ro",
             "--volume",
-            f"{FIXTURES / 'fake_qemu.py'}:/usr/local/bin/qemu-system-x86_64:ro",
+            f"{FIXTURES / qemu}:/usr/local/bin/qemu-system-x86_64:ro",
+            "--volume",
+            f"{termination}:/dev/termination-log",
         ]
         if kvm:
             options += ["--volume", "/dev/null:/dev/kvm"]
@@ -611,7 +658,8 @@ class VmWorld:
     ) -> tuple[harness.Output, Path]:
         """
         Run the VM container to its end, its guest powering itself off at
-        once; what it said, and its scratch folder.
+        once; what it said, and its scratch folder (termination-log in it
+        is what the kubelet would have read).
         """
         runtime = scratch_folder(self.scratch, f"run-{case}")
         environment.setdefault("FAKE_QEMU_POWER_OFF", "1")
@@ -724,6 +772,32 @@ def check_disk(suite: Suite, world: VmWorld) -> Path:
         ran.text,
     )
 
+    foreign = scratch_folder(world.scratch, "foreign-volume")
+    (foreign / "disk.qcow2").write_bytes(b"\0" * 65536)
+    (foreign / "disk.qcow2").chmod(0o666)
+    ran, runtime = world.start("foreign", volume=["--volume", f"{foreign}:/var/lib/hardcode-vm"])
+    said = (runtime / "termination-log").read_text(encoding="utf-8")
+    suite.check(
+        "a file at the disk's path that isn't the VM's qcow2 disk is never probed as another kind: it stops "
+        f"({EXIT_IO}), saying so where the kubelet looks",
+        ran.code == EXIT_IO and "as the VM's qcow2 disk" in said and "Traceback" not in ran.text,
+        f"exit {ran.code}\n{said}\n{ran.text}",
+    )
+
+    ran, runtime = world.start(
+        "full volume",
+        volume=["--mount", "type=tmpfs,destination=/var/lib/hardcode-vm,tmpfs-size=65536,tmpfs-mode=1777"],
+    )
+    said = (runtime / "termination-log").read_text(encoding="utf-8")
+    suite.check(
+        f"a volume that fills up during the first copy: it stops ({EXIT_IO}) with the reason, no traceback",
+        ran.code == EXIT_IO
+        and "can't be copied to the disk's volume" in said
+        and "No space left on device" in said
+        and "Traceback" not in ran.text,
+        f"exit {ran.code}\n{said}\n{ran.text}",
+    )
+
     ran, _ = world.start(
         "small volume",
         SIZE="10Gi",
@@ -785,6 +859,17 @@ def check_seed(suite: Suite, world: VmWorld, runtime: Path) -> None:
     )
     suite.check("...holding the user-data the entrypoint wrote", packed.ok and packed.text == user_data, packed.text)
 
+    # cloud-init reads the user-data as YAML (PyYAML): the key, with its
+    # character beyond the BMP, must come out of it as it went in.
+    import yaml
+
+    read = yaml.safe_load(user_data)
+    suite.check(
+        "the user-data reads as cloud-init's YAML reads it, a key with a character beyond the BMP intact",
+        read == config and read["users"][0]["ssh_authorized_keys"] == [KEY] and "\\ud83d" not in user_data,
+        user_data[:2000],
+    )
+
     suite.check(
         "the user dev, with the profile's key, passwordless sudo, no password; no root or password logins",
         user.get("name") == "dev"
@@ -824,6 +909,8 @@ def check_seed(suite: Suite, world: VmWorld, runtime: Path) -> None:
         json.dumps(meta),
     )
 
+    check_authorized_keys(suite, world, runtime)
+
     command = json.loads((runtime / "qemu-command.json").read_text(encoding="utf-8"))
     text = " ".join(command)
     wanted = [
@@ -834,12 +921,62 @@ def check_seed(suite: Suite, world: VmWorld, runtime: Path) -> None:
         "-netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
         "-device virtio-net-pci,netdev=net0,romfile=",
         "-qmp unix:/run/hardcode-vm/qmp.sock,server=on,wait=off",
+        "-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
     ]
     suite.check(
         "qemu: KVM and the host's CPU, the disk and the seed as virtio drives, user-mode networking with SSH on "
-        "127.0.0.1:2222 alone, QMP on its socket",
+        "127.0.0.1:2222 alone, QMP on its socket, its seccomp sandbox",
         all(part in text for part in wanted),
         text,
+    )
+
+
+def check_authorized_keys(suite: Suite, world: VmWorld, runtime: Path) -> None:
+    """
+    The seed's authorized_keys command, run for real as root in an Ubuntu
+    container (tests/fixtures/authorized_keys_cases.py): nothing before the
+    user exists, exactly the seed's keys after, and exactly the new seed's
+    after the profile's key changed, a key added by hand gone too.
+    """
+    # The second seed, with another key: what the entrypoint writes for it.
+    sys.path.insert(0, str(VM_CONTEXT))
+    import hardcode_vm
+
+    seeds = scratch_folder(world.scratch, "seeds")
+    (seeds / "first").write_bytes((runtime / "user-data").read_bytes())
+    rotated, _ = hardcode_vm.seed_files([OTHER_KEY], [CERTIFICATE], PROXY)
+    (seeds / "second").write_text(rotated, encoding="utf-8")
+    for seed in ("first", "second"):
+        (seeds / seed).chmod(0o644)
+
+    ran = world.containers.run(
+        harness.BUILD_IMAGE,
+        "/fixtures/authorized_keys_cases.py",
+        "/seeds/first",
+        "/seeds/second",
+        memory="128m",
+        options=["--volume", f"{FIXTURES}:/fixtures:ro", "--volume", f"{seeds}:/seeds:ro", "--entrypoint", "python3"],
+    )
+    cases = {item.pop("case"): item for item in events(ran.text)}
+
+    suite.check(
+        "the keys command, on the first boot before the user exists, leaves it to cloud-init's users:",
+        cases.get("before the user") == {"exit": 0, "wrote": False},
+        ran.text,
+    )
+    first = cases.get("first", {})
+    suite.check(
+        "...then makes authorized_keys exactly the seed's key, dev's and 0600, in dev's 0700 .ssh",
+        first.get("exit") == 0
+        and first.get("file") == {"mode": "0o600", "owner": "dev", "text": f"{KEY}\n"}
+        and first.get("folder") == {"mode": "0o700", "owner": "dev"},
+        ran.text,
+    )
+    suite.check(
+        "...and at a start after the profile's key changed, exactly the new key: the old one, and one added by "
+        "hand, gone",
+        cases.get("rotated", {}).get("file") == {"mode": "0o600", "owner": "dev", "text": f"{OTHER_KEY}\n"},
+        ran.text,
     )
 
 
@@ -889,6 +1026,29 @@ def check_running(suite: Suite, world: VmWorld) -> None:
     )
     world.containers.remove(name)
 
+    runtime = scratch_folder(world.scratch, "run-late")
+    name = f"hc-vm-late-{secrets.token_hex(3)}"
+    options = world.options(runtime, FAKE_QEMU_POWERDOWN_AFTER="2", SHUTDOWN_SECONDS="30")
+    started = world.containers.run(VM_RUNTIME_IMAGE, memory="512m", options=options, name=name)
+    suite.require(
+        "the VM starts, its guest deaf to the first powerdown",
+        started.ok and wait_for_log(name, "fake qemu: running", 60),
+    )
+
+    harness.run(["docker", "kill", "--signal", "TERM", name])
+    waited = harness.run(["docker", "wait", name], timeout=60)
+    log = harness.run(["docker", "logs", name]).text
+    suite.check(
+        "a guest that doesn't hear the first powerdown (in its firmware, early in its boot) is asked again, and "
+        "shuts down cleanly",
+        waited.text.strip() == "0"
+        and log.count("fake qemu: QMP system_powerdown") == 2
+        and "asking again every 5 seconds" in log
+        and "the guest shut down cleanly" in log,
+        log,
+    )
+    world.containers.remove(name)
+
     runtime = scratch_folder(world.scratch, "run-stubborn")
     name = f"hc-vm-stubborn-{secrets.token_hex(3)}"
     options = world.options(runtime, FAKE_QEMU_IGNORE_POWERDOWN="1", SHUTDOWN_SECONDS="2")
@@ -899,8 +1059,9 @@ def check_running(suite: Suite, world: VmWorld) -> None:
     waited = harness.run(["docker", "wait", name], timeout=60)
     log = harness.run(["docker", "logs", name]).text
     suite.check(
-        "a guest that doesn't shut down in SHUTDOWN_SECONDS has qemu stopped, and the container says so",
-        waited.text.strip() == "1"
+        f"a guest that doesn't shut down in SHUTDOWN_SECONDS, asked again and again, has qemu stopped ({EXIT_STOPPED})",
+        waited.text.strip() == str(EXIT_STOPPED)
+        and log.count("fake qemu: QMP system_powerdown") >= 1
         and "the guest didn't shut down in 2 seconds: stopping qemu" in log
         and "fake qemu: terminated" in log,
         log,
@@ -914,22 +1075,86 @@ def check_refusals(suite: Suite, world: VmWorld) -> None:
     """
     suite.section("the VM's entrypoint: what it refuses")
 
-    ran, _ = world.start("no kvm", kvm=False)
+    ran, runtime = world.start("no kvm", kvm=False)
+    said = (runtime / "termination-log").read_text(encoding="utf-8")
     suite.check(
-        "no /dev/kvm: it stops (3) and says the pod has no KVM",
-        ran.code == 3 and "there is no /dev/kvm in this container" in ran.text,
-        ran.text,
+        f"no /dev/kvm: it stops ({EXIT_KVM}) and says the pod has no KVM, in its log and where the kubelet looks",
+        ran.code == EXIT_KVM
+        and "there is no /dev/kvm in this container" in ran.text
+        and "there is no /dev/kvm in this container" in said,
+        f"{ran.text}\n{said}",
     )
 
-    ran, _ = world.start("bad size", SIZE="lots")
-    suite.check("a SIZE that isn't one: it stops (2) and says so", ran.code == 2 and "SIZE is a size" in ran.text)
+    ran, runtime = world.start("bad size", SIZE="lots")
+    suite.check(
+        f"a SIZE that isn't one: it stops ({EXIT_SETTINGS}) and says so",
+        ran.code == EXIT_SETTINGS and "SIZE is a size" in (runtime / "termination-log").read_text(encoding="utf-8"),
+        ran.text,
+    )
 
     ran, _ = world.start("no proxy", PROXY_URL="")
     suite.check(
-        "no proxy: it stops (2) and says so",
-        ran.code == 2 and "PROXY_URL is the profile's proxy" in ran.text,
+        f"no proxy: it stops ({EXIT_SETTINGS}) and says so",
+        ran.code == EXIT_SETTINGS and "PROXY_URL is the profile's proxy" in ran.text,
         ran.text,
     )
+
+
+def check_real_qemu(suite: Suite, world: VmWorld) -> None:
+    """
+    The real qemu with the entrypoint's whole command line, through the
+    shim that swaps KVM for TCG (tests/fixtures/qemu_tcg.py): it starts,
+    under its own seccomp sandbox, answers QMP, and, with no operating
+    system to hear the powerdown, is asked again and again and then
+    stopped.
+    """
+    suite.section("the real qemu, with the entrypoint's command line (TCG for KVM)")
+
+    runtime = scratch_folder(world.scratch, "run-real-qemu")
+    name = f"hc-vm-qemu-{secrets.token_hex(3)}"
+    options = world.options(runtime, qemu="qemu_tcg.py", MEMORY="512Mi", SHUTDOWN_SECONDS="12")
+    started = world.containers.run(VM_RUNTIME_IMAGE, memory="1g", options=options, name=name)
+    suite.require(
+        "the VM starts with the real qemu",
+        started.ok and wait_for_log(name, "qemu (TCG, for the test):", 60),
+        started.text + harness.run(["docker", "logs", name]).text,
+    )
+
+    # Docker's seccomp filter is the container's; qemu's -sandbox adds one
+    # of its own on top.
+    harness.wait_until(lambda: harness.run(["docker", "exec", name, "test", "-S", "/run/hardcode-vm/qmp.sock"]).ok, 30)
+    filters = harness.run(
+        [
+            "docker",
+            "exec",
+            name,
+            "sh",
+            "-c",
+            "for process in /proc/[0-9]*; do"
+            ' if [ "$(cat $process/comm)" = qemu-system-x86 ]; then grep Seccomp_filters $process/status; fi;'
+            " done; grep Seccomp_filters /proc/1/status",
+        ]
+    )
+    counts = [int(number) for number in re.findall(r"^Seccomp_filters:\s+(\d+)$", filters.text, re.MULTILINE)]
+    suite.check(
+        "qemu runs under its own seccomp sandbox, on top of the container's",
+        len(counts) == 2 and counts[0] > counts[1],
+        filters.text,
+    )
+
+    harness.run(["docker", "kill", "--signal", "TERM", name])
+    waited = harness.run(["docker", "wait", name], timeout=90)
+    log = harness.run(["docker", "logs", name]).text
+    suite.check(
+        "QMP answers system_powerdown; with nothing to hear it, it is asked again until the time runs out, and qemu "
+        f"is stopped ({EXIT_STOPPED})",
+        waited.text.strip() == str(EXIT_STOPPED)
+        and "asking again every 5 seconds" in log
+        and "QMP didn't take" not in log
+        and "the guest didn't shut down in 12 seconds: stopping qemu" in log,
+        log[-3000:],
+    )
+    world.containers.remove(name)
 
 
 # ---------------------------------------------------------------------------
@@ -946,117 +1171,257 @@ def cloud_image_serial() -> str:
     return match.group(1) if match else ""
 
 
+class Boot:
+    """
+    The whole VM image, booted for real: with KVM (the Docker host's
+    /dev/kvm, its group added, as the device plugin and kvm.group give a
+    pod), or with TCG through tests/fixtures/qemu_tcg.py when asked for.
+    The disk's volume is kept from one start to the next.
+    """
+
+    def __init__(self, suite: Suite, containers: Containers, scratch: Path, kvm: Optional[dict]):
+        self.suite = suite
+        self.containers = containers
+        self.scratch = scratch
+        self.kvm = kvm
+        self.volume = scratch_folder(scratch, "real-volume")
+
+        # Two key pairs, and a CA, as the operator makes them.
+        self.secrets = scratch_folder(scratch, "real-secrets")
+        made = containers.run(
+            harness.BUILD_IMAGE,
+            "-c",
+            "ssh-keygen -q -t ed25519 -N '' -C first -f /out/first"
+            " && ssh-keygen -q -t ed25519 -N '' -C second -f /out/second"
+            " && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1"
+            " -subj /CN=hardcode-test-ca -keyout /out/ca.key -out /out/ca.pem 2>/dev/null"
+            " && chmod 0644 /out/*",
+            memory="128m",
+            options=["--volume", f"{self.secrets}:/out", "--entrypoint", "sh"],
+        )
+        suite.require("two key pairs and a CA are made", made.ok, made.text)
+
+    def start(self, case: str, key: str, size: str) -> tuple[str, Path]:
+        """
+        Start the VM with the public half of *key* and a disk of *size*;
+        its container's name and scratch folder.
+        """
+        keys = scratch_folder(self.scratch, f"real-ssh-{case}")
+        (keys / "authorized_keys").write_bytes((self.secrets / f"{key}.pub").read_bytes())
+        ca = scratch_folder(self.scratch, f"real-ca-{case}")
+        (ca / "ca.pem").write_bytes((self.secrets / "ca.pem").read_bytes())
+        for file in (keys / "authorized_keys", ca / "ca.pem"):
+            file.chmod(0o644)
+
+        runtime = scratch_folder(self.scratch, f"real-run-{case}")
+        name = f"hc-vm-real-{case}-{secrets.token_hex(3)}"
+        options = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+        if self.kvm is not None:
+            options += ["--device", "/dev/kvm", "--group-add", str(self.kvm["group"])]
+        else:
+            options += [
+                "--volume",
+                "/dev/null:/dev/kvm",
+                "--volume",
+                f"{FIXTURES / 'qemu_tcg.py'}:/usr/local/bin/qemu-system-x86_64:ro",
+            ]
+        for setting in ("CPUS=2", "MEMORY=2Gi", f"SIZE={size}", f"PROXY_URL={PROXY}", "SHUTDOWN_SECONDS=120"):
+            options += ["--env", setting]
+        options += [
+            "--volume",
+            f"{self.volume}:/var/lib/hardcode-vm",
+            "--volume",
+            f"{runtime}:/run/hardcode-vm",
+            "--volume",
+            f"{keys}:/etc/hardcode-vm/ssh:ro",
+            "--volume",
+            f"{ca}:/etc/hardcode-vm/proxy-ca:ro",
+        ]
+
+        started = self.containers.run(VM_IMAGE, memory="3g", options=options, name=name)
+        self.suite.require(f"the VM starts ({case})", started.ok, started.text)
+
+        # TCG emulates every instruction: a boot takes many times as long.
+        patience = 420 if self.kvm is not None else 3600
+        ready = harness.wait_until(
+            lambda: harness.run(["docker", "exec", name, "hardcode-vm", "ready"]).ok, patience, 5
+        )
+        self.suite.require(
+            f"the guest boots, and its SSH server answers ({case}): the readiness check's banner",
+            ready,
+            harness.run(["docker", "logs", "--tail", "80", name]).text,
+        )
+
+        return name, runtime
+
+    def ssh(self, name: str, key: str, remote: str = "bash -s < /fixtures/vm_guest_facts.sh") -> harness.Output:
+        """
+        ssh to the guest as dev with *key*, from a container in the VM
+        container's network namespace (as the VS Code container is), running
+        *remote*: by default, tests/fixtures/vm_guest_facts.sh.
+        """
+        script = (
+            f"cp /secrets/{key} /tmp/key && chmod 0600 /tmp/key && "
+            "ssh -i /tmp/key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"-o BatchMode=yes -o ConnectTimeout=30 dev@127.0.0.1 {remote}"
+        )
+        return self.containers.run(
+            harness.BUILD_IMAGE,
+            "-c",
+            script,
+            memory="128m",
+            options=[
+                "--network",
+                f"container:{name}",
+                "--volume",
+                f"{self.secrets}:/secrets:ro",
+                "--volume",
+                f"{FIXTURES}:/fixtures:ro",
+                "--entrypoint",
+                "sh",
+            ],
+            timeout=600,
+        )
+
+    def shut_down(self, name: str) -> tuple[str, str]:
+        """
+        SIGTERM, as the kubelet sends it: the exit code, and the log's end.
+        """
+        harness.run(["docker", "kill", "--signal", "TERM", name])
+        waited = harness.run(["docker", "wait", name], timeout=300)
+        log = harness.run(["docker", "logs", "--tail", "40", name]).text
+        self.containers.remove(name)
+        return waited.text.strip(), log
+
+
+def guest_facts(output: harness.Output) -> dict:
+    """
+    tests/fixtures/vm_guest_facts.sh's key=value lines; a key said more than
+    once (ca) holds them all.
+    """
+    facts: dict = {}
+    for line in output.text.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and re.fullmatch(r"[a-z_]+", key):
+            facts.setdefault(key, []).append(value)
+
+    return {key: values if len(values) > 1 else values[0] for key, values in facts.items()}
+
+
+def keys_of(facts: dict) -> str:
+    """
+    The guest's authorized_keys, from its facts.
+    """
+    return base64.b64decode(facts.get("keys", "")).decode("utf-8", "replace")
+
+
 def check_real_boot(suite: Suite, containers: Containers, scratch: Path) -> None:
     """
-    The whole image with KVM: the guest boots, answers SSH as dev, has
-    the proxy and the CA, and shuts down cleanly on SIGTERM.
+    The whole image booting the cloud image: cloud-init and everything the
+    seed sets, readiness, an ACPI shutdown; then a start with another key
+    and a larger disk. In CI it must run; elsewhere it says why not, and
+    VM_BOOT_TCG=1 runs it without KVM.
     """
-    suite.section("a real boot, with KVM")
+    tcg = os.environ.get("VM_BOOT_TCG") == "1"
+    required = os.environ.get("CI") == "true"
+    suite.section("a real boot, " + ("under TCG (VM_BOOT_TCG=1)" if tcg else "with KVM"))
 
-    kvm = host_kvm(containers)
-    if kvm is None:
-        suite.note("skipped: the Docker host has no /dev/kvm, so no VM can run here")
-        return
+    def cannot(reason: str) -> None:
+        if required:
+            suite.check(f"the real boot runs in CI: {reason}", False, reason)
+        else:
+            suite.note(f"skipped: {reason}")
+
     if set(cloud_image_serial()) <= {"0"}:
-        suite.note(
-            "skipped: the cloud image isn't pinned yet (images/vm/Dockerfile; maintenance/pins.py vendor --write)"
+        cannot("the cloud image isn't pinned yet (images/vm/Dockerfile; maintenance/pins.py vendor --write pins it)")
+        return
+
+    kvm = None if tcg else host_kvm(containers)
+    if kvm is None and not tcg:
+        cannot(
+            "the Docker host has no /dev/kvm, so no VM can run with KVM here (in CI, the job's KVM step gives the "
+            "runner's to the kvm group); VM_BOOT_TCG=1 boots it under TCG instead"
         )
         return
 
     if "VM_IMAGE" not in os.environ:
         build(suite, VM_IMAGE, VM_CONTEXT, VM_CONTEXT / "Dockerfile")
 
-    # A key pair, and a CA, as the operator makes them.
-    secrets_folder = scratch_folder(scratch, "real-secrets")
-    made = containers.run(
-        harness.BUILD_IMAGE,
-        "-c",
-        "ssh-keygen -q -t ed25519 -N '' -C hardcode-vm -f /out/id_ed25519"
-        " && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1"
-        " -subj /CN=hardcode-test-ca -keyout /out/ca.key -out /out/ca.pem 2>/dev/null"
-        " && chmod 0644 /out/*",
-        memory="128m",
-        options=["--volume", f"{secrets_folder}:/out", "--entrypoint", "sh"],
-    )
-    suite.require("a key pair and a CA are made", made.ok, made.text)
+    boot = Boot(suite, containers, scratch, kvm)
+    first_key = (boot.secrets / "first.pub").read_text(encoding="utf-8")
+    second_key = (boot.secrets / "second.pub").read_text(encoding="utf-8")
+    certificate_subject = "CN=hardcode-test-ca"
 
-    keys = scratch_folder(scratch, "real-ssh")
-    (keys / "authorized_keys").write_bytes((secrets_folder / "id_ed25519.pub").read_bytes())
-    ca = scratch_folder(scratch, "real-ca")
-    (ca / "ca.pem").write_bytes((secrets_folder / "ca.pem").read_bytes())
-    for path in (keys / "authorized_keys", ca / "ca.pem"):
-        path.chmod(0o644)
+    # The first start: everything the seed sets.
+    name, runtime = boot.start("first", "first", "8Gi")
+    instance = json.loads((runtime / "meta-data").read_text(encoding="utf-8"))["instance-id"]
+    seen = boot.ssh(name, "first")
+    facts = guest_facts(seen)
+    cas = facts.get("ca", [])
+    cas = cas if isinstance(cas, list) else [cas]
 
-    volume = scratch_folder(scratch, "real-volume")
-    runtime = scratch_folder(scratch, "real-run")
-    name = f"hc-vm-real-{secrets.token_hex(3)}"
-    options = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
-    options += ["--device", "/dev/kvm", "--group-add", str(kvm["group"])]
-    for setting in ("CPUS=2", "MEMORY=2Gi", "SIZE=8Gi", f"PROXY_URL={PROXY}", "SHUTDOWN_SECONDS=90"):
-        options += ["--env", setting]
-    options += [
-        "--volume",
-        f"{volume}:/var/lib/hardcode-vm",
-        "--volume",
-        f"{runtime}:/run/hardcode-vm",
-        "--volume",
-        f"{keys}:/etc/hardcode-vm/ssh:ro",
-        "--volume",
-        f"{ca}:/etc/hardcode-vm/proxy-ca:ro",
-    ]
-    started = containers.run(VM_IMAGE, memory="3g", options=options, name=name)
-    suite.require("the VM starts with KVM", started.ok, started.text)
-
-    answered = harness.wait_until(lambda: harness.run(["docker", "exec", name, "hardcode-vm", "ready"]).ok, 420, 5)
-    suite.require(
-        "the guest boots and its SSH server answers",
-        answered,
-        harness.run(["docker", "logs", "--tail", "60", name]).text,
-    )
-
-    # What the guest says of itself, a line each: its user, sudo, the CAs
-    # cloud-init added, the proxy, and its root filesystem's size in GiB.
-    remote = (
-        'echo "user=$(id -un)"; sudo -n true && echo sudo=yes; '
-        'for file in /usr/local/share/ca-certificates/*.crt; do openssl x509 -noout -subject -in "$file"; done; '
-        "grep https_proxy /etc/environment; "
-        'echo "root=$(df --output=size -B1G / | tail -1 | tr -d " ")"'
-    )
-    script = (
-        "cp /secrets/id_ed25519 /tmp/key && chmod 0600 /tmp/key && "
-        "ssh -i /tmp/key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes "
-        f"dev@127.0.0.1 '{remote}'"
-    )
-    inside = containers.run(
-        harness.BUILD_IMAGE,
-        "-c",
-        script,
-        memory="128m",
-        options=["--network", f"container:{name}", "--volume", f"{secrets_folder}:/secrets:ro", "--entrypoint", "sh"],
-        timeout=120,
-    )
-    root = re.search(r"^root=(\d+)$", inside.text, re.MULTILINE)
     suite.check(
-        "ssh reaches the guest as dev, with sudo, the proxy CA trusted, the proxy in its environment, and its root "
-        "grown to the disk",
-        inside.ok
-        and "user=dev" in inside.text
-        and "sudo=yes" in inside.text
-        and "hardcode-test-ca" in inside.text
-        and f'https_proxy="{PROXY}"' in inside.text
-        and root is not None
-        and int(root.group(1)) >= 7,
-        inside.text,
+        "cloud-init read the seed (its instance) and finished",
+        facts.get("cloud_init") == "done" and facts.get("instance") == instance,
+        seen.text,
     )
-
-    harness.run(["docker", "kill", "--signal", "TERM", name])
-    waited = harness.run(["docker", "wait", name], timeout=150)
-    log = harness.run(["docker", "logs", "--tail", "30", name]).text
     suite.check(
-        "SIGTERM shuts the guest down cleanly",
-        waited.text.strip() == "0" and "the guest shut down cleanly" in log,
+        "ssh reaches the guest as dev, with the profile's key alone in authorized_keys (0600, dev's), and sudo",
+        seen.ok
+        and facts.get("user") == "dev"
+        and facts.get("sudo") == "yes"
+        and keys_of(facts) == first_key
+        and facts.get("keys_file") == "600 dev",
+        seen.text,
+    )
+    suite.check(
+        "the proxy for logins, for apt and for systemd's services",
+        facts.get("environment") == f'https_proxy="{PROXY}"'
+        and PROXY in facts.get("apt", "")
+        and f"HTTPS_PROXY={PROXY}" in facts.get("systemd", ""),
+        seen.text,
+    )
+    suite.check(
+        "the proxy CA trusted: added by cloud-init, and in the system's bundle",
+        any(certificate_subject in ca for ca in cas) and facts.get("ca_in_bundle") == "yes",
+        seen.text,
+    )
+    suite.check(
+        "the root filesystem grown to the 8 GiB disk (growpart)",
+        facts.get("root_gib", "0").isdigit() and int(facts["root_gib"]) >= 7,
+        seen.text,
+    )
+    host_key = facts.get("host_key", "")
+
+    code, log = boot.shut_down(name)
+    suite.check(
+        "SIGTERM shuts the guest down cleanly (ACPI, over QMP)",
+        code == "0" and "the guest shut down cleanly" in log,
         log,
     )
+
+    # The second start: another key, a larger disk.
+    name, _ = boot.start("second", "second", "10Gi")
+    seen = boot.ssh(name, "second")
+    facts = guest_facts(seen)
+    refused = boot.ssh(name, "first", "true")
+
+    suite.check(
+        "after the key changed: the new key logs in, alone in authorized_keys, and the old one is refused",
+        seen.ok and keys_of(facts) == second_key and not refused.ok and "Permission denied" in refused.text,
+        seen.text + refused.text,
+    )
+    suite.check(
+        "the root grown again to the larger disk, and the host's key kept",
+        facts.get("root_gib", "0").isdigit()
+        and int(facts["root_gib"]) >= 9
+        and bool(host_key)
+        and facts.get("host_key") == host_key,
+        seen.text,
+    )
+
+    code, log = boot.shut_down(name)
+    suite.check("SIGTERM shuts it down cleanly again", code == "0" and "the guest shut down cleanly" in log, log)
 
 
 def body(suite: Suite) -> None:
@@ -1073,6 +1438,7 @@ def body(suite: Suite) -> None:
             check_seed(suite, world, first)
             check_running(suite, world)
             check_refusals(suite, world)
+            check_real_qemu(suite, world)
 
             check_real_boot(suite, containers, scratch)
 

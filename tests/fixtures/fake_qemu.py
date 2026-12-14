@@ -15,7 +15,9 @@ The guest it pretends to run:
 
 - FAKE_QEMU_POWER_OFF=1: powers itself off at once (qemu ends, 0);
 - on QMP system_powerdown, shuts down a second later (qemu ends, 0), unless
-  FAKE_QEMU_IGNORE_POWERDOWN=1, when it takes no notice;
+  FAKE_QEMU_IGNORE_POWERDOWN=1, when it takes no notice; with
+  FAKE_QEMU_POWERDOWN_AFTER=N, only the Nth is heard, as a guest still in
+  its firmware doesn't hear the first;
 - on SIGTERM, ends at once, as qemu does.
 """
 
@@ -47,7 +49,30 @@ def option(arguments: list[str], name: str) -> str:
     return arguments[arguments.index(name) + 1] if name in arguments else ""
 
 
-def serve_qmp(path: str, ignore_powerdown: bool) -> None:
+class Guest:
+    """
+    What the guest makes of system_powerdown: it hears the Nth (*heard_at*,
+    0 for never), and counts them.
+    """
+
+    def __init__(self, heard_at: int):
+        self.heard_at = heard_at
+        self.powerdowns = 0
+        self.lock = threading.Lock()
+
+    def powerdown(self) -> None:
+        """
+        One system_powerdown: the guest shuts down if it is the one it hears.
+        """
+        with self.lock:
+            self.powerdowns += 1
+            heard = self.heard_at and self.powerdowns == self.heard_at
+
+        if heard:
+            threading.Thread(target=power_off, daemon=True).start()
+
+
+def serve_qmp(path: str, guest: Guest) -> None:
     """
     QMP on *path*: the greeting, then an answer to each command.
     """
@@ -57,10 +82,10 @@ def serve_qmp(path: str, ignore_powerdown: bool) -> None:
 
     while True:
         connection, _ = server.accept()
-        threading.Thread(target=answer_qmp, args=(connection, ignore_powerdown), daemon=True).start()
+        threading.Thread(target=answer_qmp, args=(connection, guest), daemon=True).start()
 
 
-def answer_qmp(connection: socket.socket, ignore_powerdown: bool) -> None:
+def answer_qmp(connection: socket.socket, guest: Guest) -> None:
     """
     One QMP client's commands, answered.
     """
@@ -72,8 +97,8 @@ def answer_qmp(connection: socket.socket, ignore_powerdown: bool) -> None:
         say(f"QMP {command}")
         connection.sendall(json.dumps({"return": {}}).encode() + b"\n")
 
-        if command == "system_powerdown" and not ignore_powerdown:
-            threading.Thread(target=power_off, daemon=True).start()
+        if command == "system_powerdown":
+            guest.powerdown()
 
 
 def power_off() -> None:
@@ -121,9 +146,11 @@ def main(arguments: list[str]) -> int:
     qmp = re.match(r"unix:([^,]+)", option(arguments, "-qmp"))
     forward = re.search(r"hostfwd=tcp:([0-9.]+):([0-9]+)-:22", option(arguments, "-netdev"))
     booted_at = time.monotonic() + float(os.environ.get("FAKE_QEMU_BOOT_SECONDS", "0"))
-    ignore = os.environ.get("FAKE_QEMU_IGNORE_POWERDOWN") == "1"
+    heard_at = int(os.environ.get("FAKE_QEMU_POWERDOWN_AFTER", "1"))
+    if os.environ.get("FAKE_QEMU_IGNORE_POWERDOWN") == "1":
+        heard_at = 0
 
-    threading.Thread(target=serve_qmp, args=(qmp.group(1), ignore), daemon=True).start()
+    threading.Thread(target=serve_qmp, args=(qmp.group(1), Guest(heard_at)), daemon=True).start()
     threading.Thread(target=serve_ssh, args=(forward.group(1), int(forward.group(2)), booted_at), daemon=True).start()
     say("running")
 

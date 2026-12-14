@@ -590,9 +590,14 @@ but it mounts two folders of each node's (the kubelet's device-plugin
 directory, and `/dev`, read-only, to see `/dev/kvm`), and one of its
 containers runs as root: the release's namespace must allow that, as the
 Docker sidecar's privileged container already needs (Pod Security's
-*privileged* level). Nodes that enforce SELinux may refuse an
-unprivileged container the kubelet's directory; the chart has no setting
-for that.
+*privileged* level). The node's `/dev` is read-only all the way down
+where the node can do that (Kubernetes 1.33, containerd 2.0 or CRI-O
+1.30: MicroK8s 1.35 and later), and its `/dev/shm`, `/dev/mqueue` and
+`/dev/pts` are hidden from the plugin on every node: each node needs
+those three, as every node systemd boots has. A NetworkPolicy takes the
+plugin's pods' network away; it needs none. Nodes that enforce SELinux may
+refuse an unprivileged container the kubelet's directory; the chart has
+no setting for that.
 
 ## Reference
 

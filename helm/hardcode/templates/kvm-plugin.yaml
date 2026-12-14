@@ -26,6 +26,24 @@
     none. It doesn't run as root, which owns most of /dev, so that root's
     terminals on the node (/dev/pts, which those rules allow) stay out of
     its reach.
+
+    The node's /dev has filesystems mounted in it, and a read-only mount
+    leaves them writable: /dev/shm and /dev/mqueue are anyone's to write
+    (1777). recursiveReadOnly makes them read-only too, where the node can
+    (Kubernetes 1.33, or 1.31 with its feature gate; containerd 2.0 or
+    CRI-O 1.30; Linux 5.12). It is IfPossible, not Enabled: Enabled keeps
+    the pod from starting where the runtime can't, and MicroK8s 1.34 and
+    older still run containerd 1.7. Everywhere, empty read-only folders
+    are mounted over /dev/shm, /dev/mqueue and /dev/pts, so the probe sees
+    none of them: those three are mounted on every node systemd boots (a
+    node without POSIX message queues has no /dev/mqueue, and the probe
+    can't start there). /dev/hugepages isn't masked: the kernel makes it
+    root's, 0755, where systemd mounts it, so the probe can't write it,
+    and systemd doesn't mount it in a user-namespaced machine (LXD), where
+    a mask would keep the pod from starting.
+
+  A NetworkPolicy beside it takes the pods' network away, in and out: the
+  plugin talks to the kubelet over Unix sockets alone.
 */}}
 {{- $kvm := .Values.kvm }}
 {{- $plugin := $kvm.devicePlugin }}
@@ -155,6 +173,18 @@ spec:
             - name: dev
               mountPath: /host/dev
               readOnly: true
+              recursiveReadOnly: IfPossible
+            # Over the node's writable filesystems and its terminals: empty,
+            # read-only.
+            - name: masked
+              mountPath: /host/dev/shm
+              readOnly: true
+            - name: masked
+              mountPath: /host/dev/mqueue
+              readOnly: true
+            - name: masked
+              mountPath: /host/dev/pts
+              readOnly: true
             - name: report
               mountPath: /run/hardcode-kvm
           resources:
@@ -169,8 +199,29 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        - name: masked
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Ki
         - name: report
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+---
+# No network for the plugin's pods, in or out (where the CNI enforces
+# NetworkPolicy): it talks to the kubelet over Unix sockets alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hardcode.fullname" . }}-kvm-plugin
+  labels:
+    {{- include "hardcode.labels" . | nindent 4 }}
+    app.kubernetes.io/component: kvm-plugin
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "hardcode.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: kvm-plugin
+  policyTypes: [Ingress, Egress]
 {{- end }}

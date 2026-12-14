@@ -100,7 +100,9 @@ A change is complete when all of these are true:
   `/dev/kvm` is KVM's, of `kvm.group` and read-write for it. Nothing in
   its DaemonSet is privileged: the plugin is root with no capabilities and
   the kubelet's directory alone, the probe unprivileged with the node's
-  `/dev` read-only ([docs/security.md](docs/security.md)).
+  `/dev` read-only (recursively where the node can, its writable
+  filesystems hidden everywhere), and neither has any network
+  ([docs/security.md](docs/security.md)).
 - The repository's settings are part of the model: the rulesets on `main`
   and on `v*` tags, immutable releases, actions pinned by commit, approval
   for outside contributors, secret push protection

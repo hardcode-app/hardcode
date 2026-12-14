@@ -13,7 +13,9 @@ registered with the kubelet as the resource hardcode-app.github.io/kvm.
   on a node may have it at once.
 - When the kubelet restarts, it removes every socket in the directory and
   makes its own anew: the plugin notices (its socket gone, or the kubelet's
-  new) within a second, and starts again and registers again.
+  new) within a second, and starts again and registers again. When the
+  kubelet stops watching the list without restarting, the plugin registers
+  again after STREAM_GRACE seconds, which has the kubelet watch it afresh.
 """
 
 from __future__ import annotations
@@ -50,6 +52,11 @@ HEALTHY = "Healthy"
 TICK = 1.0
 RETRY = 5.0
 REGISTER_TIMEOUT = 10.0
+
+# How long the plugin goes without the kubelet watching its list (no
+# ListAndWatch stream open), after registering or after the last stream
+# ended, before it registers again.
+STREAM_GRACE = 10.0
 
 
 class Refused(Exception):
@@ -134,6 +141,42 @@ class Devices:
             self._condition.notify_all()
 
 
+class Streams:
+    """
+    The kubelet's ListAndWatch streams: how many are open, and since when
+    none has been.
+    """
+
+    def __init__(self, clock: Callable[[], float]):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._open = 0
+        self._since = clock()
+
+    def opened(self) -> None:
+        """
+        A stream has begun.
+        """
+        with self._lock:
+            self._open += 1
+
+    def closed(self) -> None:
+        """
+        A stream has ended.
+        """
+        with self._lock:
+            self._open -= 1
+            if self._open == 0:
+                self._since = self.clock()
+
+    def unwatched_since(self) -> Optional[float]:
+        """
+        When the last stream ended, or None while one is open.
+        """
+        with self._lock:
+            return None if self._open else self._since
+
+
 def list_response(ids: list[str]) -> api_pb2.ListAndWatchResponse:
     """
     The list ListAndWatch sends: each ID, healthy.
@@ -202,8 +245,9 @@ class DevicePluginService(api_pb2_grpc.DevicePluginServicer):
     The device-plugin service, as the kubelet calls it.
     """
 
-    def __init__(self, devices: Devices):
+    def __init__(self, devices: Devices, streams: Optional[Streams] = None):
         self.devices = devices
+        self.streams = streams or Streams(time.time)
 
     def GetDevicePluginOptions(self, request, context) -> api_pb2.DevicePluginOptions:
         """
@@ -216,16 +260,20 @@ class DevicePluginService(api_pb2_grpc.DevicePluginServicer):
         The list now, then again each time it changes, until the kubelet
         hangs up or the plugin stops.
         """
-        version, ids, _ = self.devices.snapshot()
-        yield list_response(ids)
-
-        while context.is_active() and not self.devices.closed:
-            changed = self.devices.wait(version, TICK)
-            if changed is None:
-                continue
-
-            version, ids = changed
+        self.streams.opened()
+        try:
+            version, ids, _ = self.devices.snapshot()
             yield list_response(ids)
+
+            while context.is_active() and not self.devices.closed:
+                changed = self.devices.wait(version, TICK)
+                if changed is None:
+                    continue
+
+                version, ids = changed
+                yield list_response(ids)
+        finally:
+            self.streams.closed()
 
     def Allocate(self, request, context) -> api_pb2.AllocateResponse:
         """
@@ -286,8 +334,10 @@ class Plugin:
         self.stale_after = stale_after
 
         self.devices = Devices(count)
+        self.streams = Streams(clock)
         self.server: Optional[grpc.Server] = None
         self.registered_with: Optional[tuple[int, int, int]] = None
+        self.registered_at = 0.0
         self.next_try = 0.0
         self.last_problem = ""
 
@@ -339,15 +389,18 @@ class Plugin:
 
     def keep_registered(self) -> None:
         """
-        Register when the plugin isn't, and again when the kubelet has
-        restarted since; a refusal is said once and tried again every few
-        seconds.
+        Register when the plugin isn't; again when the kubelet has
+        restarted since, or hasn't watched the list for STREAM_GRACE
+        seconds. A refusal is said once and tried again every few seconds.
         """
         if self.server is not None:
-            if self.socket.exists() and identity(self.kubelet_socket) == self.registered_with:
+            if not (self.socket.exists() and identity(self.kubelet_socket) == self.registered_with):
+                self.log("the kubelet has restarted (its socket is new, or this plugin's is gone): registering again")
+            elif self.watched():
                 return
+            else:
+                self.log(f"the kubelet hasn't watched the list for {STREAM_GRACE:.0f} seconds: registering again")
 
-            self.log("the kubelet has restarted (its socket is new, or this plugin's is gone): registering again")
             self.stop_server()
 
         if self.clock() < self.next_try:
@@ -367,7 +420,20 @@ class Plugin:
             return
 
         self.last_problem = ""
+        self.registered_at = self.clock()
         self.log(f"registered with the kubelet as {RESOURCE}, at {self.socket}")
+
+    def watched(self) -> bool:
+        """
+        Whether the kubelet watches the list: a stream open, or none for
+        less than STREAM_GRACE seconds since the registration or the last
+        stream's end, whichever is later.
+        """
+        unwatched = self.streams.unwatched_since()
+        if unwatched is None:
+            return True
+
+        return self.clock() - max(unwatched, self.registered_at) < STREAM_GRACE
 
     def start_server(self) -> None:
         """
@@ -384,7 +450,7 @@ class Plugin:
             pass
 
         server = grpc.server(futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="kvm-plugin"))
-        api_pb2_grpc.add_DevicePluginServicer_to_server(DevicePluginService(self.devices), server)
+        api_pb2_grpc.add_DevicePluginServicer_to_server(DevicePluginService(self.devices, self.streams), server)
         server.add_insecure_port(f"unix://{self.socket}")
         server.start()
 

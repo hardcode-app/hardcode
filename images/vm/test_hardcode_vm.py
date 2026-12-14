@@ -20,11 +20,18 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import hardcode_vm as vm
 
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----"
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyFakeKeyFakeKeyFakeKeyFakeKeyFakeKe hardcode-vm"
+
+# A key whose comment has a character beyond the BMP (an emoji), and one
+# whose comment has characters YAML can't take as they are (NEL, which it
+# reads as a line break, a C1 control, a line separator).
+WIDE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWideWideWideWideWideWideWideWideWideWide dev \U0001f511 laptop"
+CONTROL_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIControlControlControlControlControl dev \x85\x9b\u2028"
 PROXY = "http://team-a-squid.sandbox.svc.cluster.local:3128"
 
 
@@ -74,18 +81,20 @@ class Reading(unittest.TestCase):
 
 class FakeQemuImg:
     """
-    qemu-img's info and resize, on a table of sizes.
+    qemu-img's info and resize, on a table of sizes; *answer*, when given,
+    is what info says instead.
     """
 
-    def __init__(self, sizes: dict):
+    def __init__(self, sizes: dict, answer: str = ""):
         self.sizes = sizes
+        self.answer = answer
         self.calls = []
 
     def __call__(self, command, **options):
         self.calls.append(command)
 
         if command[1] == "info":
-            answer = json.dumps({"virtual-size": self.sizes[command[-1]], "format": "qcow2"})
+            answer = self.answer or json.dumps({"virtual-size": self.sizes[command[-1]], "format": "qcow2"})
             return subprocess.CompletedProcess(command, 0, answer, "")
 
         self.sizes[command[-2]] = int(command[-1])
@@ -120,7 +129,13 @@ class Disk(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
-    def prepare(self, size: str, existing: int = 0, free: int = 1024 * vm.GiB) -> tuple[int, FakeQemuImg]:
+    def prepare(
+        self,
+        size: str,
+        existing: int = 0,
+        free: int = 1024 * vm.GiB,
+        durable=vm.sync,
+    ) -> tuple[int, FakeQemuImg]:
         """
         prepare_disk with SIZE *size*, a disk of *existing* bytes already
         there (none when 0), and *free* bytes free on the volume.
@@ -131,7 +146,7 @@ class Disk(unittest.TestCase):
             sizes[str(self.paths.disk)] = existing
 
         qemu_img = FakeQemuImg(sizes)
-        made = vm.prepare_disk(self.paths, settings(SIZE=size), qemu_img, Volume(free))
+        made = vm.prepare_disk(self.paths, settings(SIZE=size), qemu_img, Volume(free), durable)
         return made, qemu_img
 
     def test_the_first_start_copies_the_image_and_resizes_it(self):
@@ -169,6 +184,69 @@ class Disk(unittest.TestCase):
         self.paths.partial_disk.write_bytes(b"half")
         self.prepare("50Gi")
         self.assertEqual(self.paths.disk.read_bytes(), b"qcow2 stand-in")
+
+    def test_the_first_disk_is_durable_before_it_has_its_name(self):
+        synced = []
+
+        def durable(path):
+            synced.append((path, self.paths.disk.exists()))
+            vm.sync(path)
+
+        self.prepare("50Gi", durable=durable)
+        self.assertEqual(
+            synced,
+            [
+                (self.paths.partial_disk, False),
+                (self.paths.partial_disk, False),
+                (self.paths.volume, True),
+            ],
+        )
+
+    def test_a_grown_disk_is_synced(self):
+        synced = []
+        self.prepare("80Gi", existing=50 * vm.GiB, durable=synced.append)
+        self.assertEqual(synced, [self.paths.disk])
+
+    def test_qemu_img_reads_the_disk_as_qcow2_only(self):
+        _, qemu_img = self.prepare("50Gi", existing=50 * vm.GiB)
+        self.assertEqual(qemu_img.calls[0][:4], ["qemu-img", "info", "--format=qcow2", "--output=json"])
+
+    def test_a_disk_qemu_img_refuses_is_said(self):
+        self.paths.disk.write_bytes(b"not qcow2")
+
+        def refuses(command, **options):
+            return subprocess.CompletedProcess(command, 1, "", "Image is not in qcow2 format")
+
+        with self.assertRaises(vm.Fatal) as refusal:
+            vm.prepare_disk(self.paths, settings(), refuses, Volume(vm.GiB))
+        self.assertEqual(refusal.exception.code, vm.EXIT_IO)
+        self.assertIn("as the VM's qcow2 disk: Image is not in qcow2 format", str(refusal.exception))
+
+    def test_an_answer_qemu_img_shouldnt_give_is_said(self):
+        self.paths.disk.write_bytes(b"disk")
+        for answer in ("not json", '{"format": "qcow2"}', '{"virtual-size": "big"}'):
+            with self.subTest(answer=answer):
+                with self.assertRaises(vm.Fatal) as refusal:
+                    vm.prepare_disk(self.paths, settings(), FakeQemuImg({}, answer), Volume(vm.GiB))
+                self.assertEqual(refusal.exception.code, vm.EXIT_IO)
+                self.assertIn("can't be read", str(refusal.exception))
+
+    def test_a_copy_that_fails_is_said(self):
+        self.paths.baked.unlink()
+        with self.assertRaises(vm.Fatal) as refusal:
+            self.prepare("50Gi")
+        self.assertEqual(refusal.exception.code, vm.EXIT_IO)
+        self.assertIn("can't be copied to the disk's volume", str(refusal.exception))
+
+    def test_a_volume_that_cant_be_looked_at_is_said(self):
+        def full(path):
+            raise OSError(5, "Input/output error")
+
+        self.paths.disk.write_bytes(b"disk")
+        with self.assertRaises(vm.Fatal) as refusal:
+            vm.prepare_disk(self.paths, settings(), FakeQemuImg({str(self.paths.disk): vm.GiB}), full)
+        self.assertEqual(refusal.exception.code, vm.EXIT_IO)
+        self.assertIn("can't be looked at: Input/output error", str(refusal.exception))
 
 
 class Seed(unittest.TestCase):
@@ -209,6 +287,26 @@ class Seed(unittest.TestCase):
         self.assertIn('no_proxy="localhost,127.0.0.1,::1"\n', environment)
         self.assertTrue(environment.startswith('PATH="/usr/local/sbin:'))
         self.assertIn(f'"HTTPS_PROXY={PROXY}"', files["/etc/systemd/system.conf.d/90-hardcode-proxy.conf"])
+
+    def test_authorized_keys_are_exactly_the_keys_at_every_boot(self):
+        command = self.config["bootcmd"][0]
+        self.assertEqual(command[:2], ["sh", "-c"])
+        self.assertEqual(command[2], vm.AUTHORIZED_KEYS_SCRIPT)
+        self.assertEqual(command[3:], ["hardcode-authorized-keys", KEY])
+        self.assertIn('install -m 0600 -o dev -g "$(id -gn dev)"', vm.AUTHORIZED_KEYS_SCRIPT)
+        self.assertNotIn(KEY, vm.AUTHORIZED_KEYS_SCRIPT)
+
+    def test_characters_beyond_ascii_are_written_as_they_are(self):
+        user_data, _ = vm.seed_files([WIDE_KEY], [CERTIFICATE + "\n"], PROXY)
+        self.assertIn("\U0001f511 laptop", user_data)
+        self.assertNotIn("\\ud83d", user_data)
+        self.assertEqual(json.loads(user_data.split("\n", 1)[1])["users"][0]["ssh_authorized_keys"], [WIDE_KEY])
+
+    def test_characters_yaml_cant_take_stay_escaped(self):
+        user_data, _ = vm.seed_files([CONTROL_KEY], [CERTIFICATE + "\n"], PROXY)
+        self.assertIn("dev \\u0085\\u009b\\u2028", user_data)
+        self.assertNotIn("\x85", user_data)
+        self.assertEqual(json.loads(user_data.split("\n", 1)[1])["users"][0]["ssh_authorized_keys"], [CONTROL_KEY])
 
     def test_the_partition_grows_and_host_keys_stay(self):
         self.assertEqual(self.config["growpart"], {"mode": "auto", "devices": ["/"]})
@@ -254,6 +352,10 @@ class Qemu(unittest.TestCase):
         self.assertIn("-drive file=/run/hardcode-vm/seed.img,format=raw,if=virtio,readonly=on", text)
         self.assertIn("-netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22", text)
         self.assertIn("-qmp unix:/run/hardcode-vm/qmp.sock,server=on,wait=off", text)
+        self.assertIn(
+            "-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            text,
+        )
 
 
 class Kvm(unittest.TestCase):
@@ -307,9 +409,11 @@ class Shutdown(unittest.TestCase):
     Supervisor: SIGTERM asks the guest to shut down, and waits for it.
     """
 
-    def supervise(self, guest_shuts_down: bool) -> tuple[int, list, FakeProcess]:
+    def supervise(self, hears: int, failures: int = 0) -> tuple[int, list, FakeProcess]:
         """
-        Run the supervisor, stop it, and see what it did.
+        Run the supervisor, stop it, and see what it did: the guest shuts
+        down at the *hears*-th system_powerdown (never at 0), and QMP fails
+        the first *failures* times.
         """
         ends = threading.Event()
         process = FakeProcess(ends)
@@ -317,21 +421,80 @@ class Shutdown(unittest.TestCase):
 
         def ask(path, command):
             asked.append(command)
-            if guest_shuts_down:
+            if len(asked) <= failures:
+                raise ConnectionRefusedError(111, "Connection refused")
+            if hears and len(asked) - failures >= hears:
                 ends.set()
             return {"return": {}}
 
-        supervisor = vm.Supervisor(["qemu"], Path("/qmp"), 1, popen=lambda *a, **k: process, ask=ask)
+        supervisor = vm.Supervisor(
+            ["qemu"],
+            Path("/qmp"),
+            1,
+            popen=lambda *a, **k: process,
+            ask=ask,
+            powerdown_every=0.05,
+        )
         supervisor.stopping.set()
         return supervisor.run(), asked, process
 
     def test_a_clean_shutdown(self):
-        code, asked, process = self.supervise(guest_shuts_down=True)
+        code, asked, process = self.supervise(hears=1)
         self.assertEqual((code, asked, process.signals), (0, ["system_powerdown"], []))
 
+    def test_a_guest_that_doesnt_hear_the_first_is_asked_again(self):
+        code, asked, process = self.supervise(hears=3)
+        self.assertEqual((code, asked, process.signals), (0, ["system_powerdown"] * 3, []))
+
+    def test_a_qmp_that_isnt_there_yet_is_asked_again(self):
+        code, asked, process = self.supervise(hears=1, failures=2)
+        self.assertEqual((code, len(asked), process.signals), (0, 3, []))
+
     def test_a_guest_that_takes_too_long_is_stopped(self):
-        code, asked, process = self.supervise(guest_shuts_down=False)
-        self.assertEqual((code, asked, process.signals), (1, ["system_powerdown"], ["TERM"]))
+        code, asked, process = self.supervise(hears=0)
+        self.assertEqual((code, process.signals), (vm.EXIT_STOPPED, ["TERM"]))
+        self.assertGreater(len(asked), 2)
+        self.assertEqual(set(asked), {"system_powerdown"})
+
+
+class Stopping(unittest.TestCase):
+    """
+    main: why the VM didn't start, said in words and in
+    /dev/termination-log, with an exit code off qemu's own.
+    """
+
+    def test_exit_codes_are_off_qemus(self):
+        codes = {vm.EXIT_SETTINGS, vm.EXIT_KVM, vm.EXIT_IO, vm.EXIT_STOPPED}
+        self.assertEqual(len(codes), 4)
+        self.assertFalse(codes & {0, 1})
+
+    def test_a_failure_without_words_of_its_own_is_said_all_the_same(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "volume").mkdir()
+            (root / "run").mkdir()
+            (root / "cloud.img").write_bytes(b"not a qcow2")
+            (root / "termination-log").write_text("", encoding="utf-8")
+            paths = vm.Paths(
+                baked=root / "cloud.img",
+                volume=root / "volume",
+                runtime=root / "run",
+                kvm=Path("/dev/null"),
+                termination_log=root / "termination-log",
+            )
+
+            # qemu-img isn't on the build image's PATH (an OSError of its
+            # own), and in the VM image it refuses the stand-in (a Fatal):
+            # either way, words and the same exit code.
+            environment = {"PROXY_URL": PROXY, "PATH": os.environ.get("PATH", "")}
+            with mock.patch.dict(os.environ, environment, clear=True):
+                code = vm.main([], paths)
+
+            said = (root / "termination-log").read_text(encoding="utf-8")
+
+        self.assertEqual(code, vm.EXIT_IO)
+        self.assertTrue(said.strip(), said)
+        self.assertNotIn("Traceback", said)
 
 
 class Readiness(unittest.TestCase):

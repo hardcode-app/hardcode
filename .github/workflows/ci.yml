@@ -132,18 +132,33 @@ jobs:
       - run: tests/docker.py
 
   # The VM sidecar's images: the KVM device plugin against a kubelet over
-  # Unix sockets, and the VM's entrypoint with a fake qemu; a real boot
-  # where the runner has /dev/kvm and the cloud image is pinned.
+  # Unix sockets, the VM's entrypoint with a fake qemu, and a real boot of
+  # the whole image with KVM, which must run here: with CI=true handed into
+  # the build image, a runner without /dev/kvm or an unpinned cloud image
+  # fails the job rather than skipping the boot.
   vm:
     name: VM sidecar (the KVM device plugin and the VM)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # GitHub's Linux runners have /dev/kvm. Its udev rule for KVM (from
+      # GitHub's own guide, which makes it 0666) makes it the kvm group's,
+      # read-write, as on a node: the test then gives its uid 1000
+      # container that group, as kvm.group gives a pod.
+      - name: KVM for the real boot
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
       - uses: ./.github/actions/build-image
       - run: tests/vm.py
+        env:
+          BUILD_ENV: CI
 
   release:
     name: Release steps

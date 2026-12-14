@@ -223,7 +223,9 @@ kubelet over the real API.
 - **Nothing is privileged.** Both of the DaemonSet's containers drop every
   capability, can't gain privileges, have a read-only root, a memory limit
   and the runtime's default seccomp profile. The pod has no API token and
-  no host network, PIDs or IPC.
+  no host network, PIDs or IPC, and a NetworkPolicy beside the DaemonSet
+  takes its network away, in and out (where the CNI enforces policies): it
+  talks to the kubelet over Unix sockets alone.
 - **The plugin runs as root, for two files.** The kubelet's device-plugin
   directory is root's (mode 0750), and so is the kubelet's socket in it
   (0755): connecting to that socket, and making the plugin's own beside
@@ -245,16 +247,31 @@ kubelet over the real API.
   container has (`null`, `zero`, `random`, terminals): it sees the device
   files, and opens none. It isn't root, which owns most of `/dev`, so
   that the node's terminals those rules do allow (`/dev/pts`), which
-  belong to whoever is logged in there, stay out of its reach. The
-  read-only mount leaves the filesystems mounted under `/dev`
-  (`/dev/shm`, `/dev/mqueue`) as they are on the node: what the probe
-  could write there, as any unprivileged user can, counts against its
-  48 MiB memory limit.
+  belong to whoever is logged in there, stay out of its reach.
+- **None of the node's `/dev` is writable to the probe.** A read-only
+  mount leaves the filesystems mounted inside `/dev` as they are, and two
+  are anyone's to write: `/dev/shm` and `/dev/mqueue` (mode 1777). The
+  mount is recursively read-only (`recursiveReadOnly`) wherever the node
+  can do it: Kubernetes 1.33 (1.31 with its feature gate), containerd 2.0
+  or CRI-O 1.30, Linux 5.12. It asks for that as `IfPossible`, not
+  `Enabled`, which would keep the pod from starting on an older runtime:
+  MicroK8s 1.34 and older run containerd 1.7 (1.35 has 2.1, 1.36 2.2).
+  On every node, whatever its runtime, `/dev/shm`, `/dev/mqueue` and
+  `/dev/pts` are hidden under empty, read-only folders of the pod's own,
+  so the probe can't write the first two or reach the node's terminals.
+  Those three are mounted on every node systemd boots; a node whose kernel
+  has no POSIX message queues has no `/dev/mqueue`, and the probe can't
+  start there (its pod says so). `/dev/hugepages` isn't hidden: the
+  kernel makes it root's, mode 0755, where systemd mounts it, so the probe
+  can't write it; and systemd doesn't mount it in a user-namespaced
+  machine (LXD), where a hidden folder's missing mount point would keep
+  the pod from starting.
 - **KVM is advertised only where an unprivileged qemu can use it**:
   KVM's own device (10:232, not a link), owned by `kvm.group` and
-  read-write for that group. On any other node, or when the probe hasn't
-  reported for half a minute, the plugin advertises nothing and refuses
-  `Allocate`, and its log says why.
+  read-write for that group. On any other node, or when the probe's
+  report is older than half a minute, dated in the future, or not what
+  the probe writes (each field of its type), the plugin advertises
+  nothing and refuses `Allocate`, and its log says why.
 - **`kvm.group` is never 0.** Pods that use KVM get it as a
   supplementary group, and root's group would give them every file it
   may write; the chart refuses it, and so does the plugin.

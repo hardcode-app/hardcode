@@ -1281,10 +1281,15 @@ def check_profile_passthrough(suite: Suite) -> None:
     )
 
 
-def render_kvm_plugin(*settings: str, options: tuple[str, ...] = ()) -> tuple[harness.Output, list[dict]]:
+def render_kvm_plugin(
+    *settings: str,
+    options: tuple[str, ...] = (),
+    kind: str = "DaemonSet",
+) -> tuple[harness.Output, list[dict]]:
     """
     The whole chart rendered with *settings* (``--set`` values) and helm's
-    *options*: the output, and the KVM device plugin's DaemonSets in it.
+    *options*: the output, and the objects of *kind* in it (the KVM device
+    plugin's DaemonSet, by default).
     """
     import yaml
 
@@ -1296,7 +1301,7 @@ def render_kvm_plugin(*settings: str, options: tuple[str, ...] = ()) -> tuple[ha
     rendered = harness.run(command)
     documents = [document for document in yaml.safe_load_all(rendered.text) if document] if rendered.ok else []
 
-    return rendered, [document for document in documents if document["kind"] == "DaemonSet"]
+    return rendered, [document for document in documents if document["kind"] == kind]
 
 
 def check_kvm_plugin(suite: Suite) -> None:
@@ -1307,7 +1312,14 @@ def check_kvm_plugin(suite: Suite) -> None:
     read-only; kvm.group, count and kubeletDir checked at helm's time.
     """
     rendered, daemonsets = render_kvm_plugin()
-    suite.check("off by default: no DaemonSet", rendered.ok and daemonsets == [], rendered.text[-500:])
+    _, policies = render_kvm_plugin(kind="NetworkPolicy")
+    suite.check(
+        "off by default: no DaemonSet, and no NetworkPolicy of its own",
+        rendered.ok
+        and daemonsets == []
+        and [policy["metadata"]["name"] for policy in policies] == ["hc-hardcode-sandbox-default-deny"],
+        rendered.text[-500:],
+    )
 
     on = ("kvm.devicePlugin.enabled=true", "kvm.group=108")
     rendered, daemonsets = render_kvm_plugin(
@@ -1359,7 +1371,7 @@ def check_kvm_plugin(suite: Suite) -> None:
         "nothing of the node's but what the two need: no host network, PIDs or IPC, no API token",
         not any(pod.get(key) for key in ("hostNetwork", "hostPID", "hostIPC"))
         and pod["automountServiceAccountToken"] is False
-        and set(volumes) == {"device-plugins", "dev", "report"},
+        and set(volumes) == {"device-plugins", "dev", "masked", "report"},
         json.dumps(pod, indent=2),
     )
     suite.check(
@@ -1372,17 +1384,58 @@ def check_kvm_plugin(suite: Suite) -> None:
         and volumes["device-plugins"]["hostPath"] == {"path": "/var/lib/kubelet/device-plugins", "type": "Directory"},
         json.dumps({"plugin": plugin, "volumes": volumes}, indent=2),
     )
+    probe_mounts = [
+        (mount["name"], mount["mountPath"], mount.get("readOnly", False)) for mount in probe["volumeMounts"]
+    ]
     suite.check(
         "the probe: unprivileged, the node's /dev read-only (a directory that always exists, never /dev/kvm "
         "itself), and the report",
         probe["securityContext"]["runAsUser"] == 65532
         and probe["securityContext"]["runAsNonRoot"] is True
-        and set(mounts(probe)) == {"dev", "report"}
-        and mounts(probe)["dev"] == {"name": "dev", "mountPath": "/host/dev", "readOnly": True}
+        and ("dev", "/host/dev", True) in probe_mounts
+        and ("report", "/run/hardcode-kvm", False) in probe_mounts
         and volumes["dev"]["hostPath"] == {"path": "/dev", "type": "Directory"}
         and "emptyDir" in volumes["report"]
         and probe["args"][:3] == ["probe", "--device", "/host/dev/kvm"],
         json.dumps({"probe": probe, "volumes": volumes}, indent=2),
+    )
+
+    # The node's /dev has filesystems in it that a plain read-only mount
+    # leaves writable. Recursively read-only where the node can, and never
+    # a reason for the pod not to start where it can't; and the writable
+    # ones, and the node's terminals, hidden under empty read-only folders
+    # everywhere.
+    dev_mount = next(mount for mount in probe["volumeMounts"] if mount["name"] == "dev")
+    masked = sorted(path for name, path, read_only in probe_mounts if name == "masked" and read_only)
+    suite.check(
+        "...recursively read-only where the node can (IfPossible, never Enabled, which would stop the pod on "
+        "containerd 1.7)",
+        dev_mount.get("recursiveReadOnly") == "IfPossible" and "mountPropagation" not in dev_mount,
+        json.dumps(dev_mount),
+    )
+    suite.check(
+        "...with /dev/shm, /dev/mqueue and /dev/pts under empty read-only folders, in the probe alone",
+        masked == ["/host/dev/mqueue", "/host/dev/pts", "/host/dev/shm"]
+        and len(probe_mounts) == 5
+        and volumes["masked"].get("emptyDir", {}).get("medium") == "Memory"
+        and "masked" not in mounts(plugin),
+        json.dumps(probe_mounts),
+    )
+
+    # No network for the plugin's pods, in or out.
+    rendered, policies = render_kvm_plugin(*on, kind="NetworkPolicy")
+    own = [policy for policy in policies if policy["metadata"]["name"] == "hc-hardcode-kvm-plugin"]
+    selector = daemonset["spec"]["selector"]["matchLabels"]
+    suite.check(
+        "a NetworkPolicy takes every network away from the plugin's pods: both kinds of traffic, no rule letting "
+        "any in",
+        len(own) == 1
+        and own[0]["spec"]["podSelector"] == {"matchLabels": selector}
+        and selector == daemonset["spec"]["template"]["metadata"]["labels"]
+        and own[0]["spec"]["policyTypes"] == ["Ingress", "Egress"]
+        and "ingress" not in own[0]["spec"]
+        and "egress" not in own[0]["spec"],
+        json.dumps(own, indent=2),
     )
 
     # A gid from a values file is a float to Helm, from --set an int: the
