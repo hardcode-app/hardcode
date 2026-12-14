@@ -120,7 +120,8 @@ Every container the operator creates has CPU and memory requests and a
 memory limit of the operator's own unless the chart gives it a
 `resources` block (`profileDefaults.resources`, `.dockerResources`,
 `.squidResources`, `.corednsResources`, and the init containers'
-`.renderAllowlistResources` and `.seedHomeResources`); a profile's
+`.renderAllowlistResources`, `.chownVolumesResources` and
+`.seedHomeResources`); a profile's
 `spec.resources` and `spec.dockerResources` come first. On a cluster that
 runs its pods without requests or limits on purpose, set
 `profileDefaults.builtInResources: false`, with `profileDefaults.resources`
@@ -137,6 +138,7 @@ installs the chart on a local kind cluster, signs in with TOTP through the
 API, checks a member's view and an approved request, and checks the
 operator builds, changes and deletes profiles for real
 (squid and CoreDNS pods come up; the VS Code image isn't loaded, so those pods
-stay Pending).
+stay Pending, but for one whose Docker sidecar starts on volumes the
+cluster has just provisioned).
 
 The full documentation is in [docs/kubernetes.md](../docs/kubernetes.md) (chart, CRD, operator) and [docs/admin.md](../docs/admin.md) (UI with screenshots, API).

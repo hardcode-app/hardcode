@@ -137,9 +137,11 @@ profileDefaults:
     limits: { memory: 4Gi }
   # Squid, CoreDNS, and the init containers: the allowlist's renderer
   # (render-allowlist, in squid's and CoreDNS's pods, which checks each
-  # policy with squid's own parser) and the home's first seeding
-  # (seed-home, in the VS Code pod). Unset, the operator's own, as shown;
-  # only the chart sets these, as a profile has no fields for them.
+  # policy with squid's own parser), and in the VS Code pod the volumes'
+  # owner (chown-volumes, which gives the top of each volume to the
+  # containers' user at every start) and the home's first seeding
+  # (seed-home). Unset, the operator's own, as shown; only the chart sets
+  # these, as a profile has no fields for them.
   # squidResources:
   #   requests: { cpu: 50m, memory: 128Mi }
   #   limits: { memory: 512Mi }
@@ -149,6 +151,9 @@ profileDefaults:
   # renderAllowlistResources:
   #   requests: { cpu: 10m, memory: 32Mi }
   #   limits: { memory: 256Mi }
+  # chownVolumesResources:
+  #   requests: { cpu: 10m, memory: 16Mi }
+  #   limits: { memory: 64Mi }
   # seedHomeResources:
   #   requests: { cpu: 50m, memory: 64Mi }
   #   limits: { memory: 256Mi }

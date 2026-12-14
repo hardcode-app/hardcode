@@ -267,6 +267,7 @@ class ResourcesTests(unittest.TestCase):
         ("p-squid", "squid"): "squidResources",
         ("p-coredns", "render-allowlist"): "renderAllowlistResources",
         ("p-coredns", "coredns"): "corednsResources",
+        ("p-vscode", "chown-volumes"): "chownVolumesResources",
         ("p-vscode", "seed-home"): "seedHomeResources",
         ("p-vscode", "vscode"): "resources",
         ("p-vscode", "docker"): "dockerResources",
@@ -278,6 +279,7 @@ class ResourcesTests(unittest.TestCase):
         "squidResources": manifests.SQUID_RESOURCES,
         "corednsResources": manifests.COREDNS_RESOURCES,
         "renderAllowlistResources": manifests.RENDER_RESOURCES,
+        "chownVolumesResources": manifests.CHOWN_RESOURCES,
         "seedHomeResources": manifests.SEED_RESOURCES,
     }
 
@@ -465,7 +467,8 @@ class RenderTests(unittest.TestCase):
             statefulset["spec"]["template"]["metadata"]["annotations"], {"hardcode-app.github.io/token-hash": "t"}
         )
 
-        seed = pod["initContainers"][0]
+        chown, seed = pod["initContainers"]
+        self.assertEqual(chown["name"], "chown-volumes", "the volumes are their user's before anything uses them")
         self.assertEqual(
             (seed["name"], seed["image"], seed["command"][-2:]),
             ("seed-home", "reg/vscode:1", ["/home/dev", "/mnt/home"]),
@@ -1425,6 +1428,102 @@ class ChangeHoldTests(unittest.TestCase):
 
         self.now += operator.QUIET_SECONDS + 1
         self.assertEqual(self.operator.change_hold(self.current()), 0, "the change may be what puts it right")
+
+
+class VolumeOwnershipTests(unittest.TestCase):
+    """
+    The VS Code pod's volumes: their tops given to uid 1000 by an init
+    container with nothing but CHOWN, and no fsGroup for the kubelet to
+    apply to every file in them.
+    """
+
+    CTX = {"dnsClusterIP": "10.96.0.5", "caCert": "CERT", "allowlistHash": "h", "tokenHash": "t"}
+
+    def vscode_pod(self, spec=None, defaults=None):
+        """
+        The pod spec of the VS Code StatefulSet a profile with *spec* renders.
+        """
+        objects = manifests.render(profile("p", spec or {}), defaults or chart_defaults(), self.CTX)
+
+        return pod_spec(find(objects, "StatefulSet"))
+
+    def test_the_volumes_are_given_to_their_user_before_anything_uses_them(self):
+        pod = self.vscode_pod({"image": "reg/vscode:1"})
+        chown = pod["initContainers"][0]
+
+        self.assertEqual([init["name"] for init in pod["initContainers"]], ["chown-volumes", "seed-home"])
+        self.assertEqual(chown["image"], "reg/vscode:1", "an image the pod has already")
+        self.assertEqual(
+            chown["command"],
+            ["chown", "1000:1000", "/mnt/home", "/mnt/shared", "/mnt/docker-data"],
+            "the top of each claim, and nothing inside it: no -R",
+        )
+        self.assertEqual(
+            [(mount["name"], mount["mountPath"]) for mount in chown["volumeMounts"]],
+            [("home", "/mnt/home"), ("shared", "/mnt/shared"), ("docker-data", "/mnt/docker-data")],
+        )
+        self.assertEqual(
+            chown["securityContext"],
+            {
+                "runAsUser": 0,
+                "runAsGroup": 0,
+                "privileged": False,
+                "allowPrivilegeEscalation": False,
+                "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"], "add": ["CHOWN"]},
+            },
+            "root, with CHOWN alone",
+        )
+        self.assertEqual(chown["resources"], manifests.CHOWN_RESOURCES)
+
+    def test_without_the_sidecar_only_the_claims_in_use(self):
+        pod = self.vscode_pod({"docker": {"enabled": False}})
+        chown = pod["initContainers"][0]
+
+        self.assertEqual(chown["command"], ["chown", "1000:1000", "/mnt/home", "/mnt/shared"])
+        self.assertEqual([mount["name"] for mount in chown["volumeMounts"]], ["home", "shared"])
+
+    def test_the_pod_has_no_fs_group(self):
+        pod = self.vscode_pod()
+
+        self.assertNotIn("fsGroup", pod.get("securityContext") or {})
+        self.assertNotIn("fsGroupChangePolicy", pod.get("securityContext") or {})
+
+    def test_no_file_of_the_pods_own_is_readable_only_through_a_group(self):
+        # Without fsGroup, a ConfigMap's or Secret's files are root's, so
+        # uid 1000 reads them only if their mode lets everyone: the default
+        # (0644), never a defaultMode of the pod's own.
+        pod = self.vscode_pod()
+
+        for volume in pod["volumes"]:
+            source = volume.get("configMap") or volume.get("secret") or volume.get("projected")
+            if source is None:
+                continue
+
+            with self.subTest(volume=volume["name"]):
+                self.assertNotIn("defaultMode", source)
+                self.assertFalse(any("mode" in item for item in source.get("items", [])))
+
+
+class DockerSidecarTests(unittest.TestCase):
+    """
+    The Docker sidecar's own settings: tini reaping the shims its
+    containers leave.
+    """
+
+    CTX = {"dnsClusterIP": "10.96.0.5", "caCert": "CERT", "allowlistHash": "h", "tokenHash": "t"}
+
+    def sidecar(self, spec=None, defaults=None):
+        """
+        The Docker sidecar a profile with *spec* renders with the chart's
+        *defaults*.
+        """
+        objects = manifests.render(profile("p", spec or {}), defaults or chart_defaults(), self.CTX)
+
+        return containers_of(objects)[("p-vscode", "docker")]
+
+    def test_tini_reaps_what_the_daemons_containers_leave(self):
+        self.assertEqual(env_of(self.sidecar())["TINI_SUBREAPER"], "1")
 
 
 @unittest.skipUnless(shutil.which("bash") and os.name != "nt", "needs bash")

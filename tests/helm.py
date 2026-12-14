@@ -27,13 +27,14 @@ ADMIN_SELECTOR = {
 
 # The profileDefaults keys of the containers' resources: the VS Code
 # container's, the Docker sidecar's, squid's, CoreDNS's, and the init
-# containers' (render-allowlist, seed-home).
+# containers' (render-allowlist, chown-volumes, seed-home).
 RESOURCE_KEYS = [
     "resources",
     "dockerResources",
     "squidResources",
     "corednsResources",
     "renderAllowlistResources",
+    "chownVolumesResources",
     "seedHomeResources",
 ]
 

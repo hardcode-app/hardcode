@@ -8,7 +8,9 @@ that the operator builds them, and that a member sees only their own and
 asks for an entry an admin then approves. The VS Code image isn't loaded (it is 12 GB),
 so vscode pods stay Pending, but squid and CoreDNS come up for real, and a
 small probe pod in a VS Code container's network position checks that the
-NetworkPolicies are enforced (kind's own network plugin enforces them).
+NetworkPolicies are enforced (kind's own network plugin enforces them). A
+profile with the probe's image in the VS Code image's place runs its Docker
+sidecar for real, on volumes the cluster's StorageClass provisions.
 
     tests/e2e_kind.py                create the cluster "hardcode-e2e", test, delete it
     KEEP_CLUSTER=1 tests/e2e_kind.py leave the cluster for inspection
@@ -74,13 +76,20 @@ PROFILE_RESOURCES = [
 
 # The probe image: Ubuntu with Python, built here rather than pulled, because
 # kind can't import a multi-platform image from Docker's image store, only
-# one built locally for this platform.
+# one built locally for this platform. It stands in for the VS Code image
+# too, where the Docker sidecar is what is tested: its init containers need
+# a shell, cp and chown, which it has, and its command waits for ever.
 PROBE_DOCKERFILE = """\
 FROM ubuntu:26.04
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends python3-minimal \\
  && rm -rf /var/lib/apt/lists/*
+CMD ["sleep", "infinity"]
 """
+
+# The profile whose Docker sidecar runs for real, and its pod.
+DOCKER_PROFILE = "e2e-docker"
+DOCKER_POD = f"{DOCKER_PROFILE}-vscode-0"
 
 
 class Kubectl:
@@ -232,8 +241,8 @@ def port_forward(kubectl: Kubectl) -> Iterator[None]:
 
 def load_images(suite: Suite, docker: Docker) -> None:
     """
-    Build the admin and squid images from the checkout and load them into
-    the cluster's node.
+    Build the admin and squid images from the checkout, and the probe,
+    and load them into the cluster's node.
     """
     suite.section("building and loading images")
 
@@ -245,7 +254,10 @@ def load_images(suite: Suite, docker: Docker) -> None:
         built = docker.build(SQUID_IMAGE, ROOT / "images" / "squid")
         suite.require(f"{SQUID_IMAGE} builds", built.ok, built.text)
 
-    for image in (ADMIN_IMAGE, SQUID_IMAGE):
+    built = docker.build_from_text(PROBE_IMAGE, PROBE_DOCKERFILE)
+    suite.require(f"{PROBE_IMAGE} builds", built.ok, built.text)
+
+    for image in (ADMIN_IMAGE, SQUID_IMAGE, PROBE_IMAGE):
         loaded = harness.run(["kind", "load", "docker-image", image, "--name", CLUSTER], timeout=600)
         suite.require(f"{image} is loaded into the cluster", loaded.ok, loaded.text)
 
@@ -469,7 +481,7 @@ def check_members(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
     suite.check("the member sees it approved", states == ["approved"], str(states))
 
 
-def check_policies_enforced(suite: Suite, kubectl: Kubectl, docker: Docker) -> None:
+def check_policies_enforced(suite: Suite, kubectl: Kubectl) -> None:
     """
     A pod in a VS Code container's network position reaches its profile's squid and
     DNS, and nothing else.
@@ -480,11 +492,6 @@ def check_policies_enforced(suite: Suite, kubectl: Kubectl, docker: Docker) -> N
     behind them, because policies are written against pod addresses.
     """
     suite.section("the policies are enforced: a probe in the VS Code container's network position")
-
-    built = docker.build_from_text(PROBE_IMAGE, PROBE_DOCKERFILE)
-    suite.require(f"{PROBE_IMAGE} builds", built.ok, built.text)
-    loaded = harness.run(["kind", "load", "docker-image", PROBE_IMAGE, "--name", CLUSTER], timeout=600)
-    suite.require(f"{PROBE_IMAGE} is loaded into the cluster", loaded.ok, loaded.text)
 
     # The bulk edit above rolled squid and CoreDNS (their strategy is
     # Recreate). Until the new pods are up, the Services have no endpoints
@@ -566,6 +573,80 @@ def check_policies_enforced(suite: Suite, kubectl: Kubectl, docker: Docker) -> N
     kubectl("delete", "pod", "e2e-probe", "--wait=false")
 
 
+def check_docker_sidecar(suite: Suite, kubectl: Kubectl) -> None:
+    """
+    A profile's Docker sidecar starts on volumes the cluster's StorageClass
+    has just provisioned, whose roots are root's (kind's local-path makes
+    them so, as most provisioners do): the chown-volumes init container
+    gives them to uid 1000 first, which rootless dockerd needs to chmod its
+    data root. Its VS Code container is the probe image, which waits.
+    """
+    suite.section("the Docker sidecar on freshly provisioned volumes")
+
+    profile = {
+        "apiVersion": "hardcode-app.github.io/v1alpha1",
+        "kind": "Profile",
+        "metadata": {"name": DOCKER_PROFILE},
+        "spec": {
+            "image": PROBE_IMAGE,
+            # The probe image's user, whose home seed-home copies.
+            "user": "ubuntu",
+            "docker": {"enabled": True},
+            "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"memory": "128Mi"}},
+            "dockerResources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "1Gi"}},
+        },
+    }
+    applied = kubectl("apply", "-f", "-", input=json.dumps(profile))
+    suite.require(f"the profile {DOCKER_PROFILE} is created", applied.ok, applied.text)
+
+    def sidecar(path: str) -> str:
+        """
+        A field of the Docker sidecar's status in its pod, by its JSONPath
+        there: ``.ready``, ``.restartCount``.
+        """
+        return kubectl.field(f"pod/{DOCKER_POD}", f'{{.status.containerStatuses[?(@.name=="docker")]{path}}}')
+
+    # Docker's image is pulled by the node, from Docker Hub.
+    ready = harness.wait_until(lambda: sidecar(".ready") == "true", timeout=300, interval=5)
+    if not ready:
+        described = kubectl("describe", "pod", DOCKER_POD).tail(30)
+        chown = kubectl("logs", DOCKER_POD, "-c", "chown-volumes", "--tail=10").text
+        logs = kubectl("logs", DOCKER_POD, "-c", "docker", "--tail=30").text
+        suite.abort("the Docker sidecar didn't become ready", f"{described}\n{chown}\n{logs}")
+
+    suite.check(
+        "the Docker sidecar becomes ready, without restarting",
+        sidecar(".restartCount") == "0",
+        f"restarts: {sidecar('.restartCount')}",
+    )
+
+    exit_code = kubectl.field(
+        f"pod/{DOCKER_POD}",
+        '{.status.initContainerStatuses[?(@.name=="chown-volumes")].state.terminated.exitCode}',
+    )
+    suite.check("chown-volumes ran first, and finished", exit_code == "0", f"exit code: {exit_code!r}")
+
+    claim = f"pvc/docker-data-{DOCKER_POD}"
+    storage_class = kubectl.field(claim, "{.spec.storageClassName}")
+    suite.check(
+        f"its Docker volume was provisioned for it, by the StorageClass {storage_class or '(none)'}",
+        kubectl.field(claim, "{.status.phase}") == "Bound" and storage_class != "",
+        kubectl("get", claim, "-o", "wide").text,
+    )
+
+    # dockerd chmods its data root to 710 as it starts, which only the
+    # owner may do.
+    data_root = "/home/rootless/.local/share/docker"
+    owner = kubectl("exec", DOCKER_POD, "-c", "docker", "--", "stat", "-c", "%u %a", data_root)
+    suite.check(
+        "the daemon's data root is uid 1000's, with the mode dockerd gave it (710)",
+        owner.ok and owner.text.strip() == "1000 710",
+        owner.text,
+    )
+
+    kubectl("delete", "profile", DOCKER_PROFILE, "--wait=false")
+
+
 def check_suspend_and_delete(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
     suite.section("suspend and delete")
 
@@ -591,7 +672,8 @@ def run_checks(suite: Suite) -> None:
             check_reconciled(suite, kubectl)
             check_profiles_through_api(suite, kubectl, api)
             check_members(suite, kubectl, api)
-            check_policies_enforced(suite, kubectl, docker)
+            check_policies_enforced(suite, kubectl)
+            check_docker_sidecar(suite, kubectl)
             check_suspend_and_delete(suite, kubectl, api)
 
 

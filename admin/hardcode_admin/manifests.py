@@ -57,6 +57,7 @@ COREDNS_RESOURCES = {"requests": {"cpu": "20m", "memory": "32Mi"}, "limits": {"m
 # pods, checks each policy with squid's own parser, which sizes its tables
 # for squid.conf's descriptors.
 RENDER_RESOURCES = {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "256Mi"}}
+CHOWN_RESOURCES = {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"memory": "64Mi"}}
 SEED_RESOURCES = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "256Mi"}}
 
 # The resource names in REST paths.
@@ -110,6 +111,14 @@ if [ ! -e "$mnt/.hardcode-seeded" ]; then
 fi
 [ -L "$mnt/shared" ] || [ -e "$mnt/shared" ] || ln -s /shared "$mnt/shared"
 """
+
+# The user the VS Code container and the Docker sidecar run as (Docker's
+# rootless image's "rootless"), to whom the chown-volumes init container
+# gives the top of each volume.
+VOLUME_OWNER = "1000:1000"
+
+# Where the chown-volumes init container mounts each claim.
+CHOWN_MOUNTS = "/mnt"
 
 # A Kubernetes quantity: a number with an optional decimal or binary suffix.
 _QUANTITY = re.compile(r"^(\d+(?:\.\d+)?)([KMGTPE]i?|[kmun]?)$")
@@ -530,6 +539,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "squidResources": resources("squidResources", SQUID_RESOURCES),
         "corednsResources": resources("corednsResources", COREDNS_RESOURCES),
         "renderAllowlistResources": resources("renderAllowlistResources", RENDER_RESOURCES),
+        "chownVolumesResources": resources("chownVolumesResources", CHOWN_RESOURCES),
         "seedHomeResources": resources("seedHomeResources", SEED_RESOURCES),
         "env": spec.get("env") or {},
         "extraVolumes": spec.get("extraVolumes") or [],
@@ -1032,6 +1042,13 @@ def _docker_container(build: _Build) -> dict:
         + [
             {"name": "DOCKER_TLS_CERTDIR", "value": "/certs"},
             {"name": "SSL_CERT_FILE", "value": "/proxy-ca/ca.pem"},
+            # The image runs dockerd under its tini (docker-init) inside
+            # rootlesskit, where tini isn't the first process. As a
+            # subreaper, it is given the containerd shim each container
+            # leaves behind as it exits, and reaps it: otherwise the shim
+            # stays a zombie under rootlesskit, which reaps only its own
+            # child, and tini warns as it starts.
+            {"name": "TINI_SUBREAPER", "value": "1"},
         ],
         "securityContext": {"privileged": spec["docker"]["privileged"]},
         "readinessProbe": {
@@ -1048,6 +1065,52 @@ def _docker_container(build: _Build) -> dict:
             {"name": "proxy-ca", "mountPath": "/proxy-ca", "readOnly": True},
             *spec["extraVolumeMounts"],
         ],
+    }
+
+
+def _chown_volumes_init(build: _Build) -> dict:
+    """
+    The init container that gives the top of each volume the pod's
+    containers mount (home and shared; docker-data while the Docker sidecar
+    is on) to uid 1000, their user.
+
+    A new volume's root is root's on most provisioners, and the users can't
+    write in it. Rootless dockerd even chmods its data root as it starts,
+    which only the owner may do: on a root-owned volume it exits, and the
+    sidecar restarts for ever.
+
+    Only the top, never what is inside: rootless Docker keeps the files of
+    its containers' users under its subordinate ids (100000 and up), and a
+    recursive chown would make them root's inside the containers. It runs
+    at every start, where it changes nothing once done, as root with every
+    capability dropped but CHOWN.
+    """
+    spec = build.spec
+
+    claims = ["home", "shared"]
+    if spec["docker"]["enabled"]:
+        claims.append("docker-data")
+
+    mounts = [{"name": claim, "mountPath": f"{CHOWN_MOUNTS}/{claim}"} for claim in claims]
+    tops = [mount["mountPath"] for mount in mounts]
+
+    return {
+        "name": "chown-volumes",
+        # The VS Code image, which the pod has already: its chown.
+        "image": spec["image"],
+        "imagePullPolicy": spec["imagePullPolicy"],
+        # No -R: the mount points alone.
+        "command": ["chown", VOLUME_OWNER, *tops],
+        "securityContext": {
+            "runAsUser": 0,
+            "runAsGroup": 0,
+            "privileged": False,
+            "allowPrivilegeEscalation": False,
+            "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"], "add": ["CHOWN"]},
+        },
+        "resources": spec["chownVolumesResources"],
+        "volumeMounts": mounts,
     }
 
 
@@ -1107,8 +1170,14 @@ def _vscode_statefulset(build: _Build) -> dict:
                     "imagePullSecrets": spec["imagePullSecrets"],
                     "dnsPolicy": "None",
                     "dnsConfig": dns_config,
-                    "securityContext": {"fsGroup": 1000},
-                    "initContainers": [seed_home],
+                    # No fsGroup: with one, the kubelet goes through every
+                    # file of every volume at each start to give it that
+                    # group and group rw, Docker's data with its image
+                    # layers included, which changes their group and
+                    # permissions inside the containers, and takes longer
+                    # as the data grows. chown-volumes gives the volumes'
+                    # tops to uid 1000 instead.
+                    "initContainers": [_chown_volumes_init(build), seed_home],
                     "containers": containers,
                     "volumes": volumes,
                 },

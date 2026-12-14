@@ -35,7 +35,8 @@ spec:                                 team-a-squid              Deployment + Ser
   need Docker can do without (`docker.enabled: false`).
 - **A default StorageClass** (or `home.storageClass` and the like): each
   profile claims volumes for its home folder (20Gi), `/shared` (5Gi) and
-  its Docker daemon (30Gi).
+  its Docker daemon (30Gi). A new volume may be root's, as most
+  provisioners leave it: the pod gives it to its user as it starts.
 - **Images the cluster can pull.** A released chart points at the images
   that release published on GHCR
   (`ghcr.io/hardcode-app/hardcode-{vscode,squid,gateway,admin}`).
@@ -248,7 +249,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.builtInResources` | `true` | whether the operator gives containers resources of its own: its requests and memory limits (below) where nothing is configured, and a memory limit on any block without one. `false` for clusters that run their pods without requests or limits on purpose: each container then gets exactly the block configured for it, and none without one. Give `resources` and `dockerResources` as `null` too, as `values.yaml` sets them ([below](#a-cluster-without-requests-or-limits)) |
 | `profileDefaults.resources`, `.dockerResources` | 250m CPU / 1Gi requests, 8Gi limit; 100m / 256Mi, 4Gi | the VS Code container's and the sidecar's resources (Kubernetes `resources` blocks: requests and limits, CPU and memory). A profile can set its own. While `builtInResources` is on, a profile's without a memory limit gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi) |
 | `profileDefaults.squidResources`, `.corednsResources` | unset: the operator's own, 50m / 128Mi requests and a 512Mi limit; 20m / 32Mi and 128Mi | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart sets them |
-| `profileDefaults.renderAllowlistResources`, `.seedHomeResources` | unset: the operator's own, 10m / 32Mi requests and a 256Mi limit; 50m / 64Mi and 256Mi | the init containers': `render-allowlist` in squid's and CoreDNS's pods (it checks each policy with squid's own parser), `seed-home` in the VS Code pod (it copies the image's home into a new volume once). Only the chart sets them |
+| `profileDefaults.renderAllowlistResources`, `.chownVolumesResources`, `.seedHomeResources` | unset: the operator's own, 10m / 32Mi requests and a 256Mi limit; 10m / 16Mi and 64Mi; 50m / 64Mi and 256Mi | the init containers': `render-allowlist` in squid's and CoreDNS's pods (it checks each policy with squid's own parser), `chown-volumes` in the VS Code pod (it gives the top of each volume to the containers' user at every start), `seed-home` there too (it copies the image's home into a new volume once). Only the chart sets them |
 | `profileDefaults.networkPolicy.enabled` | `true` | the three NetworkPolicies per profile |
 | `profileDefaults.networkPolicy.defaultDeny` | `true` | a policy the chart installs that denies everything to and from every pod the operator creates, before any profile exists; a profile's own policies then allow what its pods need (so a profile with `networkPolicy.enabled: false` is fully isolated while this is on) |
 | `profileDefaults.networkPolicy.squidEgressCIDR`, `.squidEgressExcept` | `0.0.0.0/0` except `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `127.0.0.0/8` | where squid may connect. Private, shared, link-local (cloud metadata) and loopback ranges are excluded so the sandbox can't reach cluster, LAN or node services through the proxy; relax for an internal registry |
@@ -326,7 +327,7 @@ spec:
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
 | `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
-| `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount` |
+| `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount`. The pod has no `fsGroup`, and `chown-volumes` leaves these alone: their files must be readable (and writable, where they should be) by uid 1000 by their own owner and mode, such as a Secret's or ConfigMap's default mode, 0644 |
 | `networkPolicy.enabled`, `.squidEgressCIDR`, `.squidEgressExcept` | `profileDefaults` | |
 
 Names follow the admin's rule (`a-z`, `0-9` and `-`, up to 32 characters,
@@ -433,12 +434,33 @@ allowlist entries of such profiles at their next reconcile.
   again; the sidecar can be switched on and off freely. A size change is
   applied to the existing PVC (expansion, where the StorageClass allows
   it); a smaller size is reported in the status, not applied.
+- A new volume's root is usually root's, which the containers' user
+  (uid 1000) can't write in, and rootless `dockerd` changes its data
+  root's mode as it starts, which only the owner may do: on a root-owned
+  volume it stops at once, and the sidecar restarts over and over. So the
+  VS Code pod's first init container, `chown-volumes`, gives the top
+  directory of each volume its containers mount (`home`, `shared`, and
+  `docker-data` while the sidecar is on) to uid and gid 1000, at every
+  start, which changes nothing once done. Only the top: rootless Docker
+  keeps the files of its containers' users under its subordinate ids
+  (100000 and up), and a recursive change would make them root's inside
+  the containers (a database that checks who owns its data would refuse
+  to start). It runs as root with every capability dropped but `CHOWN`,
+  from the VS Code image the pod has already.
+- The VS Code pod has **no `fsGroup`**. With one, the kubelet goes
+  through every file of every volume at each start, Docker's data with
+  its image layers included, to give it that group and group read and
+  write, which changes their group and permissions inside the containers
+  and takes longer as the data grows (`fsGroupChangePolicy:
+  OnRootMismatch` wouldn't spare Docker's volume, whose root `dockerd`
+  sets to 710 at each start). Nothing of the pod's own needs one: its
+  ConfigMaps keep their default mode, 0644, and the daemon's certificates
+  are written by the user that reads them.
 - A fresh home PVC is empty, unlike a Docker volume. A `seed-home` init
   container copies the image's home folder (VS Code server, Claude Code,
-  dotfiles; the extensions aren't in the image) in once, entry by entry so
-  the volume root's own ownership (often root's) is never touched, and
-  marks it `.hardcode-seeded` last, so a copy that was interrupted is done
-  again and a seeded home is left alone.
+  dotfiles; the extensions aren't in the image) in once, entry by entry,
+  and marks it `.hardcode-seeded` last, so a copy that was interrupted is
+  done again and a seeded home is left alone.
 - Every object carries an **owner reference** to the Profile, so deleting
   the Profile deletes all of it; the StatefulSet's
   `persistentVolumeClaimRetentionPolicy` (`whenDeleted: Delete`,
@@ -458,25 +480,34 @@ allowlist entries of such profiles at their next reconcile.
   the message.
 - Memory limits on every container by default: vscode 8Gi and sidecar
   4Gi (`resources`, `dockerResources`), squid 512Mi, CoreDNS 128Mi, the
-  init containers 256Mi, the admin itself 256Mi, each with requests
-  besides. A profile that sets resources without a memory limit gets the
-  chart's (`profileDefaults`), or the built-in one when the chart has
-  none. Squid's, CoreDNS's and the init containers' are set only in the
-  chart (`profileDefaults.squidResources`, `.corednsResources`,
-  `.renderAllowlistResources`, `.seedHomeResources`): the CRD has no
-  fields for them. A runaway process is OOM-killed, never allowed to eat
+  init containers 256Mi (`chown-volumes` 64Mi), the admin itself 256Mi,
+  each with requests besides. A profile that sets resources without a
+  memory limit gets the chart's (`profileDefaults`), or the built-in one
+  when the chart has none. Squid's, CoreDNS's and the init containers'
+  are set only in the chart (`profileDefaults.squidResources`,
+  `.corednsResources`, `.renderAllowlistResources`,
+  `.chownVolumesResources`, `.seedHomeResources`): the CRD has no fields
+  for them. A runaway process is OOM-killed, never allowed to eat
   the node. A chart with `profileDefaults.builtInResources: false` turns
   the operator's own off: each container then has only what is configured
   for it, which may be nothing
   ([A cluster without requests or limits](#a-cluster-without-requests-or-limits)).
 
-The VS Code pod: the `vscode` container (uid 1000, `NET_RAW` dropped,
-proxy variables and CA paths set exactly as with Compose, `ENABLE_DOCKER`
+The VS Code pod: the `chown-volumes` and `seed-home` init containers
+(above), the `vscode` container (uid 1000, `NET_RAW` dropped, proxy
+variables and CA paths set exactly as with Compose, `ENABLE_DOCKER`
 telling it whether a daemon is beside it, the extension list mounted
 read-only at `/etc/hardcode/extensions`, 1Gi `/dev/shm`) and the `docker`
 sidecar (privileged by default, proxy variables, `SSL_CERT_FILE` pointing
 at the proxy CA), sharing the `shared` PVC and the daemon's client
 certificates. No sandbox pod mounts a service-account token.
+
+The sidecar runs Docker's image as it is, its entrypoint starting the
+daemon under `rootlesskit` and Docker's `tini` (`docker-init`). There
+`tini` isn't the first process, so the sidecar sets `TINI_SUBREAPER`:
+`tini` then takes in the containerd shim each container leaves behind as
+it exits, and reaps it, where it would otherwise stay a zombie (and
+`tini` warns as it starts).
 
 The sidecar still runs Docker's own image, without HardCode's setup for
 the proxy's certificate. A container that makes HTTPS requests needs

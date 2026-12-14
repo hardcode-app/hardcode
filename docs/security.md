@@ -175,6 +175,22 @@ and CoreDNS the DNS server that answers name lookups.
   `RESOLVE_IN_ROOT`), so a symlink can't point it at the sidecar's own
   files, such as the daemon's TLS key. It reads regular files only, up to
   10 MiB each.
+- **On Kubernetes, one init container runs as root, with one
+  capability.** A new volume is usually root's, and rootless Docker must
+  own its data folder. So `chown-volumes`, the VS Code pod's first init
+  container, makes uid 1000 the owner of the top folder of each of the
+  pod's own volumes (home, `/shared`, Docker's) as the pod starts. It runs
+  as root with every capability dropped but `CHOWN`, not privileged,
+  unable to gain privileges and on a read-only filesystem, and it never
+  goes inside a volume: a recursive change would make the files of
+  Docker's containers root's inside them. It runs before anything from
+  the sandbox does, from the same image as the VS Code container.
+- **On Kubernetes, the VS Code pod has no `fsGroup`.** With one, the
+  kubelet would give every file in every volume the group and group
+  read and write at each start, Docker's image layers included, changing
+  what their permissions are inside containers. Nothing of HardCode's
+  needs it; a volume a profile mounts of its own (`extraVolumes`) must
+  let uid 1000 in by its own owner and mode.
 - **The Docker daemon is optional.** `hardcode docker off` (the switch on
   the docker row of the app's Overview, `docker.enabled: false` on
   Kubernetes) leaves the rootless daemon out of the profile entirely:
