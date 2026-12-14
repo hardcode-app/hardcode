@@ -57,8 +57,12 @@ On each start:
 2. The seed: a NoCloud seed (cloud-localds) with the user dev, the public
    key, apt and the environment set to the proxy, and the proxy CA trusted
    (squid inspects TLS). At every boot the guest's
-   ~dev/.ssh/authorized_keys is made exactly the keys given here, so a key
-   the profile no longer has stops working at the next start.
+   ~dev/.ssh/authorized_keys is made exactly the keys given here: a key
+   the profile no longer has is removed from authorized_keys at the next
+   start. That holds for a guest nobody has tampered with, and no further:
+   whoever held the old key had passwordless root in the guest and could
+   have left another way in. For phase B's docs: a key that may have been
+   compromised means a new disk, not only a new key.
 3. qemu-system-x86_64, with KVM, the disk and the seed as virtio drives,
    user-mode networking (the guest's connections leave from the pod), a
    QMP socket, and qemu's own seccomp sandbox. On SIGTERM,
@@ -157,7 +161,9 @@ NO_PROXY = "localhost,127.0.0.1,::1"
 
 # Run by cloud-init at every boot (bootcmd), as root, with the profile's
 # keys as its arguments: the guest user's authorized_keys becomes exactly
-# those keys, so a key the profile no longer has is revoked. The first
+# those keys, so a key the profile no longer has is removed from it at the
+# next start (in a guest nobody has tampered with: see the module's
+# docstring). The first
 # boot runs it before cloud-init has made the user, which then gets the
 # keys from users: itself. The keys are arguments, never part of the
 # script, so nothing in one can change what runs.
@@ -346,6 +352,10 @@ def read_keys(path: Path) -> list[str]:
         raise Fatal(
             f"no public key at {path} ({error.strerror or error}): the profile's VM key belongs there"
         ) from error
+    except UnicodeDecodeError as error:
+        raise Fatal(
+            f"{path} isn't UTF-8 text ({error.reason} at byte {error.start}): OpenSSH public keys are"
+        ) from error
 
     keys = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if not keys:
@@ -364,6 +374,8 @@ def read_certificates(path: Path) -> list[str]:
         raise Fatal(
             f"no proxy CA at {path} ({error.strerror or error}): the profile's proxy CA belongs there"
         ) from error
+    except UnicodeDecodeError as error:
+        raise Fatal(f"{path} isn't UTF-8 text ({error.reason} at byte {error.start}): a PEM certificate is") from error
 
     found = re.findall(r"-----BEGIN CERTIFICATE-----\s.*?-----END CERTIFICATE-----", text, re.DOTALL)
     if not found:
@@ -548,7 +560,8 @@ def cloud_config(keys: list[str], certificates: list[str], proxy: str) -> dict:
       and SSH command gets, and systemd's default environment, which its
       services get. Written whole each time, so a change replaces it.
     - The guest user's authorized_keys rewritten to exactly the keys at
-      every boot (AUTHORIZED_KEYS_SCRIPT): cloud-init's users: only adds.
+      every boot (AUTHORIZED_KEYS_SCRIPT), so an old key is removed from
+      it: cloud-init's users: only adds.
     - SSH host keys kept when the seed changes, so ssh vm doesn't see a new
       host after a key or proxy change; the root partition grown to the
       disk at every boot.

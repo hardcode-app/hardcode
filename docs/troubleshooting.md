@@ -347,6 +347,20 @@ spec.access: …`. A status that says the CRD *is older than this chart* is
 the other case: apply the chart's CRD with `kubectl apply -f crds/`
 ([Kubernetes](kubernetes.md#running-it-day-to-day)).
 
+### The KVM device plugin's `probe` container doesn't start
+
+`kubectl -n <ns> describe pods -l app.kubernetes.io/component=kvm-plugin`
+shows the `probe` container waiting with `CreateContainerError` or
+`RunContainerError` (the runtime decides which), and a message naming
+`/host/dev/mqueue` that ends in `read-only file system` or `no such file or
+directory`. The node has no `/dev/mqueue`: its kernel has no POSIX message
+queues, or nothing mounts them there (systemd does, with
+`dev-mqueue.mount`). The probe hides the node's `/dev/mqueue` under a
+folder of its own, which needs that mount point, and the node's `/dev` is
+read-only to the pod, so the folder can't be made. That node offers no
+KVM until it has `/dev/mqueue`; or keep the plugin off it with
+`kvm.devicePlugin.nodeSelector`.
+
 ### The allowlist works, but the sandbox reaches anything
 
 The cluster's network plugin (CNI) doesn't enforce NetworkPolicy. The

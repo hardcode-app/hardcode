@@ -465,7 +465,7 @@ def check_kubelet(suite: Suite, containers: Containers, scratch: Path) -> None:
     started = containers.run(PLUGIN_IMAGE, *plugin["args"], memory="128m", name=serve, options=options)
     suite.require("the plugin starts, as root with no capabilities and a read-only root", started.ok, started.text)
 
-    waited = harness.run(["docker", "wait", kubelet], timeout=180)
+    waited = harness.run(["docker", "wait", kubelet], timeout=300)
     seen = events(harness.run(["docker", "logs", kubelet]).text)
     said = harness.run(["docker", "logs", serve]).text
     suite.require(
@@ -480,7 +480,7 @@ def check_kubelet(suite: Suite, containers: Containers, scratch: Path) -> None:
     registrations = [item for item in seen if item["event"] == "registered"]
     suite.check(
         "it registers as hardcode-app.github.io/kvm (v1beta1, at hardcode-kvm.sock), needing no optional call",
-        len(registrations) == 3
+        len(registrations) == 6
         and all(
             item["version"] == "v1beta1"
             and item["endpoint"] == "hardcode-kvm.sock"
@@ -535,9 +535,28 @@ def check_kubelet(suite: Suite, containers: Containers, scratch: Path) -> None:
     )
     suite.check(
         "after a kubelet restart (every socket removed, the kubelet's made anew) it registers again",
-        step("devices", "after the restart").get("devices") == healthy
-        and "the kubelet has restarted" in said
-        and said.count("registered with the kubelet as hardcode-app.github.io/kvm") == 3,
+        step("devices", "after the restart").get("devices") == healthy and "the kubelet has restarted" in said,
+        said,
+    )
+
+    # A kubelet that takes the registration and doesn't watch: asked 10,
+    # 20 and 40 seconds apart, said once in the log.
+    unwatched = next((item["at"] for item in seen if item["event"] == "unwatched"), 0)
+    times = [item["at"] for item in registrations[-3:]]
+    gaps = [later - earlier for earlier, later in zip([unwatched, *times], times)]
+    suite.check(
+        "a kubelet that takes the registration and never watches is asked again after 10, 20, then 40 seconds",
+        len(gaps) == 3
+        and 9 <= gaps[0] <= 14
+        and 18 <= gaps[1] <= 25
+        and 37 <= gaps[2] <= 46
+        and step("devices", "after backing off").get("devices") == healthy,
+        f"seconds between: {gaps}",
+    )
+    suite.check(
+        "...and the log says so once an episode, not at each registration",
+        said.count("the kubelet hasn't watched the list for 10 seconds") == 2
+        and said.count("registered with the kubelet as hardcode-app.github.io/kvm") == 4,
         said,
     )
 
@@ -603,6 +622,7 @@ class VmWorld:
         kvm: bool = True,
         volume: Optional[list[str]] = None,
         qemu: str = "fake_qemu.py",
+        keys: Optional[Path] = None,
         **environment,
     ) -> list[str]:
         """
@@ -634,7 +654,7 @@ class VmWorld:
             "--volume",
             f"{runtime}:/run/hardcode-vm",
             "--volume",
-            f"{self.keys}:/etc/hardcode-vm/ssh:ro",
+            f"{keys or self.keys}:/etc/hardcode-vm/ssh:ro",
             "--volume",
             f"{self.ca}:/etc/hardcode-vm/proxy-ca:ro",
             "--volume",
@@ -654,6 +674,7 @@ class VmWorld:
         case: str,
         kvm: bool = True,
         volume: Optional[list[str]] = None,
+        keys: Optional[Path] = None,
         **environment,
     ) -> tuple[harness.Output, Path]:
         """
@@ -663,7 +684,7 @@ class VmWorld:
         """
         runtime = scratch_folder(self.scratch, f"run-{case}")
         environment.setdefault("FAKE_QEMU_POWER_OFF", "1")
-        options = self.options(runtime, kvm, volume, **environment)
+        options = self.options(runtime, kvm, volume, keys=keys, **environment)
 
         return self.containers.run(VM_RUNTIME_IMAGE, memory="512m", options=options, timeout=120), runtime
 
@@ -1090,6 +1111,17 @@ def check_refusals(suite: Suite, world: VmWorld) -> None:
         f"a SIZE that isn't one: it stops ({EXIT_SETTINGS}) and says so",
         ran.code == EXIT_SETTINGS and "SIZE is a size" in (runtime / "termination-log").read_text(encoding="utf-8"),
         ran.text,
+    )
+
+    latin = scratch_folder(world.scratch, "ssh-latin-1")
+    (latin / "authorized_keys").write_bytes(b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHardCode caf\xe9\n")
+    (latin / "authorized_keys").chmod(0o644)
+    ran, runtime = world.start("latin-1 key", keys=latin)
+    said = (runtime / "termination-log").read_text(encoding="utf-8")
+    suite.check(
+        f"a key file that isn't UTF-8: it stops ({EXIT_SETTINGS}) and says so, no traceback",
+        ran.code == EXIT_SETTINGS and "isn't UTF-8 text" in said and "Traceback" not in ran.text,
+        f"exit {ran.code}\n{said}\n{ran.text}",
     )
 
     ran, _ = world.start("no proxy", PROXY_URL="")

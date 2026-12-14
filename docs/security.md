@@ -256,6 +256,8 @@ kubelet over the real API.
   or CRI-O 1.30, Linux 5.12. It asks for that as `IfPossible`, not
   `Enabled`, which would keep the pod from starting on an older runtime:
   MicroK8s 1.34 and older run containerd 1.7 (1.35 has 2.1, 1.36 2.2).
+  The chart leaves the field out for Kubernetes before 1.30, whose API
+  server doesn't know it, rather than raising its own minimum.
   On every node, whatever its runtime, `/dev/shm`, `/dev/mqueue` and
   `/dev/pts` are hidden under empty, read-only folders of the pod's own,
   so the probe can't write the first two or reach the node's terminals.

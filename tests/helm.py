@@ -1413,6 +1413,28 @@ def check_kvm_plugin(suite: Suite) -> None:
         dev_mount.get("recursiveReadOnly") == "IfPossible" and "mountPropagation" not in dev_mount,
         json.dumps(dev_mount),
     )
+    # Before 1.30 the API server doesn't know recursiveReadOnly: left out
+    # there, the masks kept.
+    probes = {}
+    for version in ("1.29.9", "1.30.0", "1.33.4"):
+        rendered, found = render_kvm_plugin(*on, options=("--kube-version", version))
+        pod = found[0]["spec"]["template"]["spec"] if found else {}
+        probes[version] = next(
+            (container for container in pod.get("containers", []) if container["name"] == "probe"), {}
+        )
+    recursive = {
+        version: next(mount for mount in probe["volumeMounts"] if mount["name"] == "dev").get("recursiveReadOnly")
+        for version, probe in probes.items()
+        if probe
+    }
+    suite.check(
+        "...rendered for Kubernetes 1.30 and later only, whose API server knows the field; the masks on every version",
+        recursive == {"1.29.9": None, "1.30.0": "IfPossible", "1.33.4": "IfPossible"}
+        and all(
+            sum(mount["name"] == "masked" for mount in probe.get("volumeMounts", [])) == 3 for probe in probes.values()
+        ),
+        json.dumps(recursive),
+    )
     suite.check(
         "...with /dev/shm, /dev/mqueue and /dev/pts under empty read-only folders, in the probe alone",
         masked == ["/host/dev/mqueue", "/host/dev/pts", "/host/dev/shm"]

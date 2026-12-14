@@ -335,6 +335,18 @@ class Seed(unittest.TestCase):
             with self.assertRaises(vm.Fatal):
                 vm.read_certificates(Path(folder) / "missing.pem")
 
+    def test_files_that_arent_utf8_are_said(self):
+        with tempfile.TemporaryDirectory() as folder:
+            latin = Path(folder) / "latin-1"
+            latin.write_bytes(b"ssh-ed25519 AAAA caf\xe9\n")
+
+            for read in (vm.read_keys, vm.read_certificates):
+                with self.subTest(read=read.__name__):
+                    with self.assertRaises(vm.Fatal) as refusal:
+                        read(latin)
+                    self.assertEqual(refusal.exception.code, vm.EXIT_SETTINGS)
+                    self.assertIn("isn't UTF-8 text", str(refusal.exception))
+
 
 class Qemu(unittest.TestCase):
     """

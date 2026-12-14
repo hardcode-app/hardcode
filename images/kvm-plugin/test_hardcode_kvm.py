@@ -323,6 +323,15 @@ class Watching(unittest.TestCase):
         self.assertEqual(streams.unwatched_since(), 0.0)
 
 
+class Backoff(unittest.TestCase):
+    """
+    plugin.unwatched_grace: how long a kubelet that doesn't watch is given.
+    """
+
+    def test_doubling_up_to_a_minute(self):
+        self.assertEqual([plugin.unwatched_grace(count) for count in range(6)], [10, 20, 40, 60, 60, 60])
+
+
 class FakeContext:
     """
     A gRPC call's context that stays active for a number of looks.

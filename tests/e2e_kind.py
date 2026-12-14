@@ -13,7 +13,12 @@ so vscode pods stay Pending, but squid and CoreDNS come up for real, and a
 small probe pod in a VS Code container's network position checks that the
 NetworkPolicies are enforced (kind's own network plugin enforces them). A
 profile with the probe's image in the VS Code image's place runs its Docker
-sidecar for real, on volumes the cluster's StorageClass provisions.
+sidecar for real, on volumes the cluster's StorageClass provisions. Last,
+the chart's KVM device plugin starts on the node, built from the checkout:
+both its containers run, it registers with the real kubelet and, with no
+usable /dev/kvm there, advertises nothing; the probe sees the node's /dev
+read-only, its /dev/shm empty and unwritable; and the node's /dev is as it
+was.
 
     tests/e2e_kind.py                create the cluster "hardcode-e2e", test, delete it
     KEEP_CLUSTER=1 tests/e2e_kind.py leave the cluster for inspection
@@ -50,6 +55,12 @@ KEEP_CLUSTER = os.environ.get("KEEP_CLUSTER") == "1"
 ADMIN_IMAGE = "hardcode-admin:e2e"
 SQUID_IMAGE = os.environ.get("SQUID_IMAGE", "hardcode-squid:test")
 PROBE_IMAGE = "hardcode-probe:test"
+PLUGIN_IMAGE = "hardcode-kvm-plugin:e2e"
+
+# The KVM device plugin's group: one no node's /dev/kvm has, so that even a
+# node with KVM (a kind node sees its host's devices) offers none.
+KVM_GROUP = 4242
+KVM_RESOURCE = "hardcode-app.github.io/kvm"
 
 ADMIN_EMAIL = "admin@example.com"
 ADMIN_PASSWORD = "e2e-bootstrap-password"
@@ -250,8 +261,8 @@ def port_forward(kubectl: Kubectl) -> Iterator[None]:
 
 def load_images(suite: Suite, docker: Docker) -> None:
     """
-    Build the admin and squid images from the checkout, and the probe,
-    and load them into the cluster's node.
+    Build the admin, squid and KVM device plugin images from the checkout,
+    and the probe, and load them into the cluster's node.
     """
     suite.section("building and loading images")
 
@@ -266,7 +277,10 @@ def load_images(suite: Suite, docker: Docker) -> None:
     built = docker.build_from_text(PROBE_IMAGE, PROBE_DOCKERFILE)
     suite.require(f"{PROBE_IMAGE} builds", built.ok, built.text)
 
-    for image in (ADMIN_IMAGE, SQUID_IMAGE, PROBE_IMAGE):
+    built = docker.build(PLUGIN_IMAGE, ROOT, dockerfile=ROOT / "images" / "kvm-plugin" / "Dockerfile")
+    suite.require(f"{PLUGIN_IMAGE} builds", built.ok, built.text)
+
+    for image in (ADMIN_IMAGE, SQUID_IMAGE, PROBE_IMAGE, PLUGIN_IMAGE):
         loaded = harness.run(["kind", "load", "docker-image", image, "--name", CLUSTER], timeout=600)
         suite.require(f"{image} is loaded into the cluster", loaded.ok, loaded.text)
 
@@ -835,6 +849,142 @@ def check_suspend_and_delete(suite: Suite, kubectl: Kubectl, api: AdminApi) -> N
     suite.note(kubectl("get", "profiles").text)
 
 
+def node_dev(node: str) -> set[str]:
+    """
+    The kind node's /dev, one level: each entry's type and name, as find
+    prints them ("c /dev/null", "d /dev/pts").
+    """
+    listed = harness.run(
+        ["docker", "exec", node, "find", "/dev", "-mindepth", "1", "-maxdepth", "1", "-printf", "%y %p\n"]
+    )
+    return set(listed.text.split("\n")) - {""} if listed.ok else set()
+
+
+def check_kvm_plugin(suite: Suite, kubectl: Kubectl) -> None:
+    """
+    The chart's KVM device plugin on the kind node, as the chart runs it.
+    kind has no KVM to give (and kvm.group is one no node has): both
+    containers run, the plugin registers with the real kubelet and
+    advertises nothing, the probe's /dev is read-only, its /dev/shm (and
+    /dev/mqueue, /dev/pts) hidden under empty read-only folders, and the
+    node's /dev is left exactly as it was.
+    """
+    suite.section("the KVM device plugin on the node")
+
+    node = f"{CLUSTER}-control-plane"
+    before = node_dev(node)
+    suite.require("the node's /dev can be listed", bool(before))
+
+    upgraded = kubectl.helm(
+        "upgrade",
+        "hc",
+        ROOT / "helm" / "hardcode",
+        "-n",
+        NAMESPACE,
+        "--reuse-values",
+        "--set",
+        "kvm.devicePlugin.enabled=true",
+        "--set",
+        f"kvm.group={KVM_GROUP}",
+        "--set",
+        f"kvm.devicePlugin.image={PLUGIN_IMAGE}",
+    )
+    suite.require("the chart takes kvm.devicePlugin.enabled", upgraded.ok, upgraded.text)
+
+    selector = "app.kubernetes.io/component=kvm-plugin"
+
+    def states() -> dict:
+        """
+        Each of the plugin pod's containers, by name: "running", or what
+        it waits on or ended with (CreateContainerError: ...).
+        """
+        listed = kubectl("get", "pods", "-l", selector, "-o", "json")
+        pods = json.loads(listed.text)["items"] if listed.ok else []
+        found = {}
+        for pod in pods:
+            for status in pod.get("status", {}).get("containerStatuses", []):
+                state = status.get("state", {})
+                if "running" in state:
+                    found[status["name"]] = "running"
+                else:
+                    detail = state.get("waiting") or state.get("terminated") or {}
+                    found[status["name"]] = f"{detail.get('reason', 'unknown')}: {detail.get('message', '')}".strip()
+        return found
+
+    running = harness.wait_until(lambda: states() == {"plugin": "running", "probe": "running"}, 180, 3)
+    if not running:
+        suite.abort(
+            f"the plugin's pod isn't running both containers: {states() or 'no pod'}",
+            kubectl("describe", "pods", "-l", selector).tail(40),
+        )
+    suite.check("both of the plugin's containers run (the plugin, and the probe with the node's /dev)", True)
+
+    def plugin_log() -> str:
+        return kubectl("logs", "-l", selector, "-c", "plugin", "--tail=100").text
+
+    said = harness.wait_until(
+        lambda: "registered with the kubelet as" in plugin_log() and "advertising none:" in plugin_log(), 60, 2
+    )
+    suite.check(
+        "the plugin registers with the kubelet, and advertises nothing: the node has no /dev/kvm it may give",
+        said,
+        f"the plugin's log, which should say 'registered with the kubelet as' and 'advertising none:':\n{plugin_log()}",
+    )
+
+    pod = kubectl("get", "pods", "-l", selector, "-o", "jsonpath={.items[0].metadata.name}").text.strip()
+    report = kubectl("exec", pod, "-c", "probe", "--", "cat", "/run/hardcode-kvm/node.json")
+    facts = json.loads(report.text) if report.ok and report.text.strip().startswith("{") else {}
+    suite.check(
+        f"the probe reports no /dev/kvm the plugin may use (none, or not group {KVM_GROUP}'s)",
+        bool(facts) and (facts.get("exists") is False or facts.get("gid") != KVM_GROUP),
+        f"the probe's report: {report.text}",
+    )
+
+    def allocatable() -> Optional[str]:
+        return json.loads(kubectl.field("nodes", "{.items[0].status.allocatable}", namespace=NAMESPACE) or "{}").get(
+            KVM_RESOURCE
+        )
+
+    # The kubelet reports an empty list as a capacity of 0, on its next
+    # status update.
+    settled = harness.wait_until(lambda: allocatable() in (None, "0"), 60, 5)
+    suite.check(
+        f"the node's allocatable {KVM_RESOURCE} is 0, or not there at all",
+        settled,
+        f"allocatable {KVM_RESOURCE}: {allocatable()!r}",
+    )
+
+    # As the probe's user: each of these must be empty, and refuse a write.
+    for path in ("/host/dev/shm", "/host/dev/mqueue", "/host/dev/pts"):
+        listed = kubectl("exec", pod, "-c", "probe", "--", "ls", "-A", path)
+        touched = kubectl("exec", pod, "-c", "probe", "--", "touch", f"{path}/hardcode-e2e")
+        suite.check(
+            f"in the probe, {path} is an empty folder it can't write",
+            listed.ok and listed.text.strip() == "" and not touched.ok,
+            f"ls -A {path}: exit {listed.code}, {listed.text.strip()!r}; touch: exit {touched.code}, "
+            f"{touched.text.strip()!r} (it should fail)",
+        )
+
+    touched = kubectl("exec", pod, "-c", "probe", "--", "touch", "/host/dev/hardcode-e2e")
+    suite.check(
+        "in the probe, the node's /dev itself refuses a write",
+        not touched.ok,
+        f"touch /host/dev/hardcode-e2e: exit {touched.code}, {touched.text.strip()!r} (it should fail)",
+    )
+
+    recursive = kubectl.field(
+        f"pod/{pod}", '{.status.containerStatuses[?(@.name=="probe")].volumeMounts[?(@.name=="dev")].recursiveReadOnly}'
+    )
+    suite.note(f"the probe's /dev is recursively read-only on this node: {recursive or 'not reported'}")
+
+    after = node_dev(node)
+    suite.check(
+        "the node's /dev is as it was: nothing made, nothing gone",
+        after == before,
+        f"made: {sorted(after - before)}\ngone: {sorted(before - after)}",
+    )
+
+
 def run_checks(suite: Suite) -> None:
     with Docker() as docker, kind_cluster(suite) as kubectl:
         load_images(suite, docker)
@@ -850,6 +1000,8 @@ def run_checks(suite: Suite) -> None:
             check_policies_enforced(suite, kubectl)
             check_docker_sidecar(suite, kubectl)
             check_suspend_and_delete(suite, kubectl, api)
+
+        check_kvm_plugin(suite, kubectl)
 
 
 if __name__ == "__main__":

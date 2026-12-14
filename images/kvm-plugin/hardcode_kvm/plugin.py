@@ -15,7 +15,10 @@ registered with the kubelet as the resource hardcode-app.github.io/kvm.
   makes its own anew: the plugin notices (its socket gone, or the kubelet's
   new) within a second, and starts again and registers again. When the
   kubelet stops watching the list without restarting, the plugin registers
-  again after STREAM_GRACE seconds, which has the kubelet watch it afresh.
+  again after STREAM_GRACE seconds, which has the kubelet watch it afresh;
+  a kubelet that takes the registration and still doesn't watch is asked
+  again less and less often, up to once a minute, and the log says so
+  once.
 """
 
 from __future__ import annotations
@@ -55,8 +58,19 @@ REGISTER_TIMEOUT = 10.0
 
 # How long the plugin goes without the kubelet watching its list (no
 # ListAndWatch stream open), after registering or after the last stream
-# ended, before it registers again.
+# ended, before it registers again; doubled after each registration the
+# kubelet doesn't follow with a watch, up to MAX_STREAM_GRACE.
 STREAM_GRACE = 10.0
+MAX_STREAM_GRACE = 60.0
+
+
+def unwatched_grace(unanswered: int) -> float:
+    """
+    How long the plugin waits for the kubelet to watch the list after
+    *unanswered* registrations in a row it hasn't followed with a watch:
+    STREAM_GRACE, doubled each time, up to MAX_STREAM_GRACE.
+    """
+    return min(STREAM_GRACE * 2**unanswered, MAX_STREAM_GRACE)
 
 
 class Refused(Exception):
@@ -338,6 +352,10 @@ class Plugin:
         self.server: Optional[grpc.Server] = None
         self.registered_with: Optional[tuple[int, int, int]] = None
         self.registered_at = 0.0
+
+        # Registrations in a row the kubelet hasn't followed with a watch:
+        # the episode the log says once, and the backoff's count.
+        self.unanswered = 0
         self.next_try = 0.0
         self.last_problem = ""
 
@@ -390,16 +408,24 @@ class Plugin:
     def keep_registered(self) -> None:
         """
         Register when the plugin isn't; again when the kubelet has
-        restarted since, or hasn't watched the list for STREAM_GRACE
-        seconds. A refusal is said once and tried again every few seconds.
+        restarted since, or hasn't watched the list for a while (watched).
+        A refusal is said once and tried again every few seconds; a
+        kubelet that keeps taking the registration without watching is
+        said once, and asked less and less often.
         """
         if self.server is not None:
             if not (self.socket.exists() and identity(self.kubelet_socket) == self.registered_with):
                 self.log("the kubelet has restarted (its socket is new, or this plugin's is gone): registering again")
+                self.unanswered = 0
             elif self.watched():
                 return
             else:
-                self.log(f"the kubelet hasn't watched the list for {STREAM_GRACE:.0f} seconds: registering again")
+                self.unanswered += 1
+                if self.unanswered == 1:
+                    self.log(
+                        f"the kubelet hasn't watched the list for {STREAM_GRACE:.0f} seconds: registering again, "
+                        f"then less and less often (up to every {MAX_STREAM_GRACE:.0f} seconds) until it does"
+                    )
 
             self.stop_server()
 
@@ -421,19 +447,26 @@ class Plugin:
 
         self.last_problem = ""
         self.registered_at = self.clock()
-        self.log(f"registered with the kubelet as {RESOURCE}, at {self.socket}")
+
+        # Within an episode, the first registration again is said, and the
+        # rest aren't.
+        if self.unanswered <= 1:
+            self.log(f"registered with the kubelet as {RESOURCE}, at {self.socket}")
 
     def watched(self) -> bool:
         """
         Whether the kubelet watches the list: a stream open, or none for
-        less than STREAM_GRACE seconds since the registration or the last
-        stream's end, whichever is later.
+        less than unwatched_grace since the registration or the last
+        stream's end, whichever is later. A stream since the registration
+        ends an episode of unanswered ones.
         """
         unwatched = self.streams.unwatched_since()
+        if unwatched is None or unwatched > self.registered_at:
+            self.unanswered = 0
         if unwatched is None:
             return True
 
-        return self.clock() - max(unwatched, self.registered_at) < STREAM_GRACE
+        return self.clock() - max(unwatched, self.registered_at) < unwatched_grace(self.unanswered)
 
     def start_server(self) -> None:
         """

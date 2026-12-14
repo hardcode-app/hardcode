@@ -33,7 +33,9 @@
     (Kubernetes 1.33, or 1.31 with its feature gate; containerd 2.0 or
     CRI-O 1.30; Linux 5.12). It is IfPossible, not Enabled: Enabled keeps
     the pod from starting where the runtime can't, and MicroK8s 1.34 and
-    older still run containerd 1.7. Everywhere, empty read-only folders
+    older still run containerd 1.7. It is rendered for Kubernetes 1.30 and
+    later only, whose API server knows the field: the chart's minimum
+    stays where it was for everyone, the plugin on or off. Everywhere, empty read-only folders
     are mounted over /dev/shm, /dev/mqueue and /dev/pts, so the probe sees
     none of them: those three are mounted on every node systemd boots (a
     node without POSIX message queues has no /dev/mqueue, and the probe
@@ -173,7 +175,9 @@ spec:
             - name: dev
               mountPath: /host/dev
               readOnly: true
+              {{- if semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version }}
               recursiveReadOnly: IfPossible
+              {{- end }}
             # Over the node's writable filesystems and its terminals: empty,
             # read-only.
             - name: masked

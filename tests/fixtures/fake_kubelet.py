@@ -20,7 +20,10 @@ JSON line for each thing it sees:
    closed, its socket as it was): the plugin registering again, and the
    list;
 5. a kubelet restart, as the kubelet does it: every socket in the directory
-   removed and its own made anew; the registration again, and the list.
+   removed and its own made anew; the registration again, and the list;
+6. a kubelet that takes registrations and doesn't watch: the time of three
+   registrations in a row, the plugin asking less and less often; then
+   the list, which ends that.
 
 Then {"event": "done"}, exit 0; anything that doesn't happen in time is
 {"event": "timeout", ...}, exit 1.
@@ -152,17 +155,19 @@ class Kubelet:
                 path.unlink()
         self.start()
 
-    def registered(self) -> api_pb2.RegisterRequest:
+    def registered(self, wait: float = WAIT) -> api_pb2.RegisterRequest:
         """
-        The next registration, said.
+        The next registration, said, with when it came (seconds on this
+        process's clock).
         """
         try:
-            request = self.registration.requests.get(timeout=WAIT)
+            request = self.registration.requests.get(timeout=wait)
         except queue.Empty:
             give_up("a registration")
 
         say(
             "registered",
+            at=round(time.monotonic(), 1),
             version=request.version,
             endpoint=request.endpoint,
             resource=request.resource_name,
@@ -289,6 +294,15 @@ def main(directory: Path, report: Path, group: int) -> int:
     request = kubelet.registered()
     plugin = Plugin(directory / request.endpoint)
     plugin.next_list("after the restart")
+
+    # Watching no more, and not watching again after the registrations
+    # that follow: 10, 20 and 40 seconds apart, the plugin backing off.
+    plugin.close()
+    say("unwatched", at=round(time.monotonic(), 1))
+    for _ in range(3):
+        request = kubelet.registered(wait=90)
+    plugin = Plugin(directory / request.endpoint)
+    plugin.next_list("after backing off")
     plugin.close()
 
     say("done")
