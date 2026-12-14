@@ -38,7 +38,7 @@ profiles are isolated from each other and can run different images.
 | `profiles/<name>/` (.env, allowlist.txt, override) | a `Profile` object: `spec.languages`, `spec.extensions`, `spec.allowlist`, `spec.image`, sizes, mounts |
 | `hardcode enable/disable <lang>`, `hardcode extension add` | the **Languages / Tools** and **Extensions** tabs, or a patch to `spec.languages` / `spec.extensions` |
 | `hardcode -p name up` | the operator, as soon as the Profile exists |
-| `hardcode --all allow …` | **All allowlists** in the admin UI (the cluster's shared list, which profiles made later get too), or `POST /api/shared/allowlist` |
+| `hardcode --all allow …` | `profileDefaults.sharedAllowlist` in the chart's values, or **All allowlists** in the admin UI (the cluster's shared list); profiles made later get both |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts` (PVCs), applied to vscode and docker |
 | `hardcode forward` | `spec.forwards` → an Ingress per forward at the chart's `forwardHostTemplate`; **All forwards** for every profile |
 | the gateway | `vscodeHost` → an Ingress per profile, and one per forward, or `kubectl port-forward` |
@@ -95,12 +95,14 @@ live in the `hardcode-admin-users` Secret, members' requests in
   as text), blocked traffic from its squid and CoreDNS pods with one-click
   allow, its forwards (a server in the sandbox at an address of its own;
   admins add and switch them), the VS Code URL and token, settings (image,
-  host, volume size, Docker sidecar, suspend), delete.
+  host, access option, volume size, Docker sidecar, suspend), delete.
 - **Requests**: members' requests for allowlist entries, to approve or deny
   (emailed to every admin when `admin.smtp` is set).
 - **All allowlists** and **All forwards**: the entries and the forwards
-  every profile has, those made later too (the cluster's shared list, in
-  the ConfigMap `hardcode-shared`); a profile switches one off.
+  every profile has, those made later too: the chart's
+  (`profileDefaults.sharedAllowlist`, `profileDefaults.forwards`), shown
+  as they are, and the cluster's shared list, in the ConfigMap
+  `hardcode-shared`, which admins change; a profile switches one off.
 - **People**: admins and members; add, change a member's rights, remove,
   reset someone's 2FA. A member signs in too, and sees only the profiles
   they own.
@@ -108,6 +110,22 @@ live in the `hardcode-admin-users` Secret, members' requests in
 Every change is a patch to the Profile object; the operator applies it within
 seconds (squid and CoreDNS restart on an allowlist change). `kubectl` works
 just as well: `kubectl edit profile team-a`.
+
+### Profiles defined by the deployment
+
+When the release is deployed from infrastructure code and everything that
+shapes a profile should live there, set `admin.declarative: true` and
+define the profiles in `profiles[]`. The admin UI then shows the profiles
+read-only, with a line saying they are defined by the deployment, and its
+API refuses every change to a profile or to the shared lists; the operator
+ignores the `hardcode-shared` ConfigMap (the UI says so when it exists).
+Status, VS Code's address and token, a new token, blocked traffic and the
+accounts still work. A member's allowlist request is still recorded and
+emailed: the admin sees the exact line to add to that profile's
+`allowlist` in the values, copies it, and marks the request done (or
+declines it). Without it, a `helm upgrade` puts back every field the chart
+renders, so an entry approved in the UI on a chart-made profile would be
+lost at the next deploy.
 
 ## Values
 
@@ -118,9 +136,44 @@ emails about members' requests), `profileDefaults.*` (images, sizes, docker,
 `docker.pruneHours`: after how many hours every Docker sidecar cleans up
 unused images and build cache, 24 by default, network policy, Ingress class for profiles with a VS
 Code host, `vscodeHostTemplate` to name every profile's host from its
-name, `forwardHostTemplate` and `forwards` for forwards, and
-`networkPolicy.ingressFrom` for who may reach the VS Code pods), and
-`profiles[]` to create profiles with the chart.
+name, `forwardHostTemplate` and `forwards` for forwards,
+`networkPolicy.ingressFrom` for who may reach the VS Code pods,
+`sharedAllowlist` for entries every profile has, and `access` for access
+options), `admin.declarative`, and `profiles[]` to create profiles with
+the chart: every key of an entry but `name` goes into the Profile's spec
+as it is given (any field of the CRD), and an empty or missing
+`allowlist` is the bundled one.
+
+**Access options** decide who may reach each profile through your
+Ingress controller, without HardCode ever handling an address: each is a
+name, a description, and Ingress annotations (a Traefik middleware with
+an IP allowlist, say). A profile picks one (`spec.access`, or in the
+admin UI); a profile without one gets `access.default`.
+
+```yaml
+profileDefaults:
+  access:
+    default: developers
+    options:
+      developers:
+        description: All developers
+        ingressAnnotations:
+          traefik.ingress.kubernetes.io/router.middlewares: hardcode-developers@kubernetescrd
+      ryan:
+        description: Ryan only
+        ingressAnnotations:
+          traefik.ingress.kubernetes.io/router.middlewares: hardcode-developer-ryan@kubernetescrd
+        forwardIngressAnnotations:
+          traefik.ingress.kubernetes.io/router.middlewares: hardcode-developers@kubernetescrd
+```
+
+The VS Code Ingress gets `ingressAnnotations` with the option's laid over
+them, key by key; the forwards' Ingresses get the forwards' annotations
+with the option's `forwardIngressAnnotations` laid over them (or, without
+those, its `ingressAnnotations`). An option sets annotations only: hosts
+and TLS Secrets stay the chart's. A profile naming an option the chart
+doesn't have gets no Ingress at all, and its status says why: it never
+falls back to the default.
 
 Every container the operator creates has CPU and memory requests and a
 memory limit of the operator's own unless the chart gives it a

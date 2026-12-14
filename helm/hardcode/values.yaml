@@ -37,6 +37,21 @@ admin:
   # The web UI. The operator part runs regardless.
   ui:
     enabled: true
+  # Declarative: true when this chart's values are the only place a
+  # profile's configuration comes from, as when the release is deployed
+  # from infrastructure code. The admin then refuses every change to a
+  # profile (creating, editing, suspending, deleting, its allowlist,
+  # extensions, packages, forwards, access option, settings) and to the
+  # shared lists (All allowlists, All forwards), and the operator ignores
+  # the hardcode-shared ConfigMap. What changes no profile still works:
+  # status, VS Code's address and token, a new token, blocked traffic,
+  # accounts and People. A member's allowlist request is still recorded
+  # (and emailed): an admin sees the exact line to add to that profile's
+  # allowlist in profiles[] below, then marks the request done or
+  # declines it. Change a profile by changing these values and deploying
+  # again. false (the default): the admin UI changes profiles, as the
+  # chart's profiles[] do.
+  declarative: false
   service:
     type: ClusterIP
     port: 80
@@ -90,6 +105,21 @@ profileDefaults:
   # VS Code container keeps installed (changed without a restart) and which
   # allowlist entries HardCode provides it.
   languages: []
+  # Allowlist entries every profile has, those made later too: text in the
+  # allowlist's own format (one entry a line, "rw" or "ssh" after it, # for
+  # comments), as the All allowlists page is for the admins. A profile has
+  # HardCode's entries for its languages first, then these, then the
+  # admins' shared list (All allowlists, the ConfigMap hardcode-shared,
+  # ignored while admin.declarative is true), then its own. A profile
+  # switches one of these off with an "off <entry>" line in its own
+  # allowlist, as it does one HardCode provides. The operator checks each
+  # line with the proxy's rules: a line that isn't an entry is left out
+  # (never given to the proxy) and said in every profile's status, and
+  # "off" and "lan" lines here are ignored, as they belong to a profile.
+  # sharedAllowlist: |
+  #   registry.example.com
+  #   git.example.com/our-team   rw
+  sharedAllowlist: ""
   upstreamDNS: /etc/resolv.conf
   home: { size: 20Gi, storageClass: "" }
   shared: { size: 5Gi, storageClass: "" }
@@ -250,20 +280,69 @@ profileDefaults:
   # Ingress's (ingressAnnotations, ingressTLSSecret).
   forwardIngressAnnotations: {}
   forwardIngressTLSSecret: ""
+  # Access options: who may reach a profile's VS Code and its forwards, as
+  # your Ingress controller decides it (an IP allowlist, a sign-in), given
+  # as named sets of Ingress annotations. HardCode never handles addresses
+  # itself; the annotations are passed on as they are. A profile picks one
+  # by name (spec.access; admins pick it from a list in the admin UI, and
+  # members see it but can't change it); a profile without one gets
+  # default, or with no default none. Its VS Code Ingress gets
+  # ingressAnnotations above with the option's ingressAnnotations laid over
+  # them, key by key. Its forwards' Ingresses get the forwards' annotations
+  # above (forwardIngressAnnotations, or without them ingressAnnotations)
+  # with the option's forwardIngressAnnotations laid over them, or, when
+  # the option has none, its ingressAnnotations: so VS Code can be its
+  # owner's alone while the forwards are open to the team. An option
+  # changes nothing but annotations: no host, no TLS Secret. Each name is
+  # a-z, 0-9 and -, up to 63 characters; each option has a description
+  # (optional, shown in the admin UI) and its annotations, nothing else.
+  #
+  # A profile that names an option this list doesn't have (one removed
+  # from it, say), or that would take a default that isn't one, gets no
+  # Ingress at all, VS Code's or its forwards', and its status says why:
+  # it never falls back to the default, which may let more people in.
+  # Without options, every profile's Ingresses are as above.
+  # access:
+  #   default: developers
+  #   options:
+  #     developers:
+  #       description: All developers
+  #       ingressAnnotations:
+  #         traefik.ingress.kubernetes.io/router.middlewares: hardcode-developers@kubernetescrd
+  #     ryan:
+  #       description: Ryan only
+  #       ingressAnnotations:
+  #         traefik.ingress.kubernetes.io/router.middlewares: hardcode-developer-ryan@kubernetescrd
+  #       forwardIngressAnnotations:
+  #         traefik.ingress.kubernetes.io/router.middlewares: hardcode-developers@kubernetescrd
+  access:
+    default: ""
+    options: {}
 
-# Profiles to create with the chart (the admin UI and kubectl can add more).
+# Profiles to create with the chart (the admin UI and kubectl can add more,
+# unless admin.declarative is true). Every key of an entry but name goes
+# into the Profile's spec as it is given: any field of a Profile's spec
+# (see the CRD, crds/profiles.hardcode-app.github.io.yaml), such as user,
+# home, shared, docker, resources, dockerResources, env, extraVolumes,
+# extraVolumeMounts, networkPolicy, imagePullSecrets, clientRanges or
+# access, and the API server checks them against the CRD as Helm applies
+# them. A key the chart leaves out is the profile's default.
 # allowlist: the profile's own part (its own entries, and "off <entry>" for
-# provided ones it switches off); "" means the bundled one (files/allowlist.txt,
-# the template's); pass the repo's with
+# provided ones it switches off); empty or left out means the bundled one
+# (files/allowlist.txt, the template's); pass the repo's with
 # --set-file profiles[0].allowlist=template/allowlist.txt. The
-# operator adds the entries HardCode provides to the profile's languages.
-# languages: empty means profileDefaults.languages.
+# operator adds the entries HardCode provides to the profile's languages,
+# and profileDefaults.sharedAllowlist.
+# languages: left out means profileDefaults.languages (or all of them); an
+# empty list means none.
 # extensions: VS Code extensions of the profile's own (publisher.name).
 # packages: Ubuntu packages of the profile's own, which the VS Code container
 # installs as it starts (the image is shared here): each start takes longer.
 # forwards: forwards of the profile's own ({name, port}), besides
 # profileDefaults.forwards; served while profileDefaults.forwardHostTemplate
 # is set.
+# access: one of profileDefaults.access.options, by name; the chart refuses
+# one that isn't.
 profiles: []
 #  - name: default
 #    allowlist: ""
@@ -273,5 +352,6 @@ profiles: []
 #    owner: ""              # an admin UI account's email: the member it belongs to
 #    image: ""
 #    vscodeHost: ""
+#    access: ""             # e.g. developers, from profileDefaults.access.options
 #    forwards: []           # e.g. [{name: django, port: 9000}]
 #    suspended: false

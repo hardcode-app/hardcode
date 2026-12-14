@@ -166,6 +166,17 @@ spec:
               value: {{ .Values.admin.cookieSecure | quote }}
             - name: TRUSTED_PROXIES
               value: {{ .Values.admin.trustedProxies | join "," | quote }}
+            {{- /*
+              Declarative mode: a real true or false only. A quoted "true"
+              (--set-string) is refused rather than guessed at, as a quoted
+              "false" for builtInResources is: the setting decides who may
+              change the profiles, so it must say what it means.
+            */}}
+            {{- if not (kindIs "bool" .Values.admin.declarative) }}
+            {{- fail "admin.declarative is true or false" }}
+            {{- end }}
+            - name: DECLARATIVE
+              value: {{ .Values.admin.declarative | ternary "1" "0" | quote }}
             {{- /* Only false switches the operator's resources off: a quoted "false" would leave them on unnoticed. */}}
             {{- if not (kindIs "bool" .Values.profileDefaults.builtInResources) }}
             {{- fail "profileDefaults.builtInResources is true or false" }}
@@ -262,6 +273,75 @@ spec:
             {{- fail (printf "profileDefaults.networkPolicy.ingressFrom: a peer has namespaceSelector, podSelector or ipBlock, not %s" $key) }}
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- /*
+              The entries every profile has: text in the allowlist's own
+              format (null or empty for none). Its lines are the
+              operator's to check, with the parser the proxy's renderer
+              agrees with, which Helm doesn't have: here, only that it is
+              text and not, say, a list of entries.
+            */}}
+            {{- $sharedAllowlist := .Values.profileDefaults.sharedAllowlist }}
+            {{- if not (or (kindIs "invalid" $sharedAllowlist) (kindIs "string" $sharedAllowlist)) }}
+            {{- fail "profileDefaults.sharedAllowlist is text in the allowlist's own format, one entry a line (sharedAllowlist: |, then the lines)" }}
+            {{- end }}
+            {{- /*
+              Access options: named sets of Ingress annotations a profile
+              picks by name. access has default and options, nothing else
+              (a misspelt key would quietly leave every profile without
+              its option). Each option's name is a DNS label, as a
+              profile's spec.access is, and the option a map of a
+              description (text) and its annotations (maps of a name to a
+              text, as the API server takes them), nothing else: an
+              option changes the annotations only, never a host or a TLS
+              Secret. The default, when set, is one of the options. null
+              counts as none, as elsewhere here.
+            */}}
+            {{- $access := .Values.profileDefaults.access | default dict }}
+            {{- if not (kindIs "map" $access) }}
+            {{- fail "profileDefaults.access is a map: options (each option's annotations, by name) and default" }}
+            {{- end }}
+            {{- range $key, $_ := $access }}
+            {{- if not (has $key (list "default" "options")) }}
+            {{- fail (printf "profileDefaults.access has default and options, not %s" $key) }}
+            {{- end }}
+            {{- end }}
+            {{- $accessOptions := $access.options | default dict }}
+            {{- if not (kindIs "map" $accessOptions) }}
+            {{- fail "profileDefaults.access.options maps each option's name to its description, ingressAnnotations and forwardIngressAnnotations" }}
+            {{- end }}
+            {{- range $optionName, $option := $accessOptions }}
+            {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $optionName) }}
+            {{- fail (printf "profileDefaults.access.options: %q isn't an option's name: a-z, 0-9 and -, up to 63 characters, not starting or ending with -" $optionName) }}
+            {{- end }}
+            {{- if not (kindIs "map" $option) }}
+            {{- fail (printf "profileDefaults.access.options: %s is a map of its description, ingressAnnotations and forwardIngressAnnotations" $optionName) }}
+            {{- end }}
+            {{- range $key, $value := $option }}
+            {{- if eq $key "description" }}
+            {{- if not (or (kindIs "invalid" $value) (kindIs "string" $value)) }}
+            {{- fail (printf "profileDefaults.access.options: %s's description is text" $optionName) }}
+            {{- end }}
+            {{- else if has $key (list "ingressAnnotations" "forwardIngressAnnotations") }}
+            {{- if not (or (kindIs "invalid" $value) (kindIs "map" $value)) }}
+            {{- fail (printf "profileDefaults.access.options: %s's %s is a map of annotations, each a name and a text" $optionName $key) }}
+            {{- end }}
+            {{- range $annotation, $text := $value }}
+            {{- if not (kindIs "string" $text) }}
+            {{- fail (printf "profileDefaults.access.options: %s's %s: the value of %s is text (quote it)" $optionName $key $annotation) }}
+            {{- end }}
+            {{- end }}
+            {{- else }}
+            {{- fail (printf "profileDefaults.access.options: %s has %s, but an access option sets only the Ingresses' annotations (description, ingressAnnotations, forwardIngressAnnotations)" $optionName $key) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- $accessDefault := $access.default | default "" }}
+            {{- if not (kindIs "string" $accessDefault) }}
+            {{- fail "profileDefaults.access.default is the name of one of profileDefaults.access.options, or empty" }}
+            {{- end }}
+            {{- if and $accessDefault (not (hasKey $accessOptions $accessDefault)) }}
+            {{- fail (printf "profileDefaults.access.default is %s, which isn't one of profileDefaults.access.options" $accessDefault) }}
             {{- end }}
             - name: PROFILE_DEFAULTS_JSON
               value: {{ .Values.profileDefaults | toJson | quote }}

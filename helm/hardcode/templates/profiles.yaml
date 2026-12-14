@@ -1,52 +1,51 @@
+{{- /*
+  The access options a chart profile may name (profileDefaults.access.options;
+  operator.yaml checks the rest of them). Anything but a map counts as none
+  here, and operator.yaml says what is wrong with it.
+*/ -}}
+{{- $access := .Values.profileDefaults.access | default dict }}
+{{- $accessOptions := dict }}
+{{- if kindIs "map" $access }}
+{{- $accessOptions = $access.options | default dict }}
+{{- end }}
+{{- if not (kindIs "map" $accessOptions) }}
+{{- $accessOptions = dict }}
+{{- end }}
 {{- range .Values.profiles }}
+{{- if not (kindIs "map" .) }}
+{{- fail "each of profiles is a map: its name, and the fields of its spec" }}
+{{- end }}
+{{- $name := required "each profile needs a name" .name }}
+{{- /*
+  An access option the chart doesn't have would leave the profile without
+  any Ingress (the operator fails closed): refused here, where it is said
+  as the release is deployed, rather than in the profile's status.
+*/ -}}
+{{- with .access }}
+{{- if not (hasKey $accessOptions (toString .)) }}
+{{- $known := keys $accessOptions | sortAlpha | join ", " | default "none" }}
+{{- fail (printf "profiles: %s's access %s isn't one of profileDefaults.access.options (%s)" $name (toString .) $known) }}
+{{- end }}
+{{- end }}
 {{- /* Its own allowlist, or the bundled template's: the profile's own
      entries, and the provided ones it switches off. The operator adds the
-     entries HardCode provides to its languages. */ -}}
+     entries HardCode provides to its languages, and the chart's
+     sharedAllowlist. */ -}}
 {{- $allowlist := .allowlist | default ($.Files.Get "files/allowlist.txt") }}
+{{- /* Everything else in the entry is the profile's spec, as given: the
+     CRD's schema is what checks it, as the API server applies it. */ -}}
+{{- $spec := omit . "name" "allowlist" }}
 ---
 apiVersion: hardcode-app.github.io/v1alpha1
 kind: Profile
 metadata:
-  name: {{ required "each profile needs a name" .name }}
+  name: {{ $name }}
   labels:
     {{- include "hardcode.labels" $ | nindent 4 }}
 spec:
   allowlist: |
 {{ $allowlist | indent 4 }}
-  {{- with .languages }}
-  languages: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .extensions }}
-  extensions: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .packages }}
-  packages: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .owner }}
-  owner: {{ . | quote }}
-  {{- end }}
-  {{- with .image }}
-  image: {{ . | quote }}
-  {{- end }}
-  {{- with .vscodeHost }}
-  vscodeHost: {{ . | quote }}
-  {{- end }}
-  {{- with .forwards }}
-  forwards: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- if .suspended }}
-  suspended: true
-  {{- end }}
-  {{- with .home }}
-  home: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .docker }}
-  docker: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .resources }}
-  resources: {{ toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .env }}
-  env: {{ toYaml . | nindent 4 }}
+  {{- with $spec }}
+  {{- toYaml . | nindent 2 }}
   {{- end }}
 {{- end }}

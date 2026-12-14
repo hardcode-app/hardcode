@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
+from pathlib import Path
 
 import harness
 from harness import ROOT, Suite
 
 CHART = ROOT / "helm" / "hardcode"
 BUNDLED_ALLOWLIST = CHART / "files" / "allowlist.txt"
+CRD = CHART / "crds" / "profiles.hardcode-app.github.io.yaml"
 BOOTSTRAP_ADMIN = ["--set", "admin.email=a@b.co", "--set", "admin.password=secretsecret"]
 
 # The languages team-a is declared with.
@@ -98,21 +101,34 @@ def render() -> harness.Output:
     return harness.run(command)
 
 
-def render_profiles(suite: Suite, *settings: str) -> list[dict]:
+def profiles_rendered(*settings: str, options: tuple[str, ...] = ()) -> tuple[harness.Output, list[dict]]:
     """
-    Just the Profile objects the chart renders with *settings* (``--set``
-    values).
+    The Profile objects the chart renders with *settings* (``--set``
+    values), and helm's *options* besides (``--set-json``, ``-f``, ...):
+    the output, and the documents (none when it failed).
     """
     import yaml
 
     command = ["helm", "template", "hc", CHART, "--namespace", "sandbox", "--show-only", "templates/profiles.yaml"]
     for setting in settings:
         command += ["--set", setting]
+    command += options
 
     rendered = harness.run(command)
+    documents = [document for document in yaml.safe_load_all(rendered.text) if document] if rendered.ok else []
+
+    return rendered, documents
+
+
+def render_profiles(suite: Suite, *settings: str) -> list[dict]:
+    """
+    Just the Profile objects the chart renders with *settings* (``--set``
+    values), which must render.
+    """
+    rendered, documents = profiles_rendered(*settings)
     suite.require(f"profiles render with {' '.join(settings)}", rendered.ok, rendered.text)
 
-    return [document for document in yaml.safe_load_all(rendered.text) if document]
+    return documents
 
 
 def check_profile_allowlists(suite: Suite, team_a: dict) -> None:
@@ -795,6 +811,329 @@ def check_ingress_from(suite: Suite) -> None:
         )
 
 
+def check_access_options(suite: Suite) -> None:
+    """
+    profileDefaults.access: named sets of Ingress annotations, handed to
+    the operator as they are; refused at helm's time unless every option
+    is a DNS label's name with a description and annotations and nothing
+    else, and the default is one of them. A chart profile names one that
+    is, or the chart is refused: the operator would leave it without
+    Ingresses.
+    """
+
+    def with_access(value: object) -> tuple[harness.Output, list[dict]]:
+        """
+        The admin rendered with *value* at profileDefaults.access, given
+        as JSON.
+        """
+        return render_admin(options=("--set-json", f"profileDefaults.access={json.dumps(value)}"))
+
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    suite.check(
+        "by default, no access options and no default",
+        profile_defaults(documents)["access"] == {"default": "", "options": {}},
+        json.dumps(profile_defaults(documents).get("access")),
+    )
+
+    access = {
+        "default": "developers",
+        "options": {
+            "developers": {
+                "description": "All developers",
+                "ingressAnnotations": {
+                    "traefik.ingress.kubernetes.io/router.middlewares": "hardcode-developers@kubernetescrd",
+                },
+            },
+            "ryan": {
+                "description": "Ryan only",
+                "ingressAnnotations": {
+                    "traefik.ingress.kubernetes.io/router.middlewares": "hardcode-developer-ryan@kubernetescrd",
+                },
+                "forwardIngressAnnotations": {
+                    "traefik.ingress.kubernetes.io/router.middlewares": "hardcode-developers@kubernetescrd",
+                },
+            },
+            # Nothing but a name: the chart's annotations as they are.
+            "plain": {},
+        },
+    }
+    rendered, documents = with_access(access)
+    suite.require("the admin renders with access options", rendered.ok, rendered.text)
+    suite.check(
+        "the access options reach the operator as they are",
+        profile_defaults(documents)["access"] == access,
+        json.dumps(profile_defaults(documents).get("access"), indent=2),
+    )
+
+    rendered, documents = render_admin(options=("--set-json", "profileDefaults.access=null"))
+    suite.check(
+        "access: null is no options",
+        rendered.ok and "access" not in profile_defaults(documents),
+        rendered.text,
+    )
+
+    # Each refusal, and the words that say what is wrong. The chart's own
+    # default (default "", options {}) is merged under each.
+    refused = {
+        "access that isn't a map": ("developers", "profileDefaults.access is a map"),
+        "a misspelt key of access": ({"defualt": "developers"}, "profileDefaults.access has default and options"),
+        "options that aren't a map": ({"options": ["developers"]}, "profileDefaults.access.options maps"),
+        "a name with capitals": ({"options": {"Developers": {}}}, "isn't an option's name"),
+        "a name that starts with -": ({"options": {"-developers": {}}}, "isn't an option's name"),
+        "a name with an underscore": ({"options": {"dev_team": {}}}, "isn't an option's name"),
+        "an option that isn't a map": ({"options": {"developers": "all"}}, "developers is a map of its description"),
+        "an option with a host": (
+            {"options": {"developers": {"host": "a.example.com"}}},
+            "developers has host, but an access option sets only the Ingresses' annotations",
+        ),
+        "an option with a TLS Secret": (
+            {"options": {"developers": {"ingressTLSSecret": "other-tls"}}},
+            "developers has ingressTLSSecret, but an access option sets only the Ingresses' annotations",
+        ),
+        "annotations that aren't a map": (
+            {"options": {"developers": {"ingressAnnotations": ["a"]}}},
+            "developers's ingressAnnotations is a map of annotations",
+        ),
+        "an annotation that isn't text": (
+            {"options": {"developers": {"forwardIngressAnnotations": {"example.com/open": True}}}},
+            "the value of example.com/open is text",
+        ),
+        "a description that isn't text": (
+            {"options": {"developers": {"description": 5}}},
+            "developers's description is text",
+        ),
+        "a default that isn't an option": (
+            {"default": "everyone", "options": {"developers": {}}},
+            "profileDefaults.access.default is everyone, which isn't one of profileDefaults.access.options",
+        ),
+        "a default without options": (
+            {"default": "everyone"},
+            "profileDefaults.access.default is everyone, which isn't one of",
+        ),
+    }
+    for case, (value, said) in refused.items():
+        rendered, _ = with_access(value)
+        suite.check(f"{case} is refused", not rendered.ok and said in rendered.text, rendered.text)
+
+    # A chart profile's own option: on its Profile when the chart has it,
+    # and refused when it doesn't.
+    options = ("--set-json", f"profileDefaults.access={json.dumps(access)}")
+    rendered, profiles = profiles_rendered("profiles[0].name=ryans", "profiles[0].access=ryan", options=options)
+    suite.check(
+        "a chart profile names one of the options",
+        rendered.ok and profiles[0]["spec"].get("access") == "ryan",
+        rendered.text,
+    )
+
+    rendered, _ = profiles_rendered("profiles[0].name=ryans", "profiles[0].access=everyone", options=options)
+    suite.check(
+        "a chart profile naming an option the chart doesn't have is refused",
+        not rendered.ok
+        and "profiles: ryans's access everyone isn't one of profileDefaults.access.options (developers, plain, ryan)"
+        in rendered.text,
+        rendered.text,
+    )
+
+    rendered, _ = profiles_rendered("profiles[0].name=ryans", "profiles[0].access=ryan")
+    suite.check(
+        "a chart profile naming an option, on a chart without any, is refused",
+        not rendered.ok and "isn't one of profileDefaults.access.options (none)" in rendered.text,
+        rendered.text,
+    )
+
+
+def check_declarative(suite: Suite) -> None:
+    """
+    admin.declarative: the admin's DECLARATIVE, "0" unless the chart says
+    true; anything but a real true or false refused at helm's time.
+    """
+
+    def declarative(documents: list[dict]) -> str:
+        """
+        The admin's DECLARATIVE in the rendered *documents*.
+        """
+        environment = {variable["name"]: variable for variable in admin_container(documents)["env"]}
+
+        return environment["DECLARATIVE"]["value"]
+
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    suite.check("by default, the admin UI changes profiles", declarative(documents) == "0")
+
+    rendered, documents = render_admin("admin.declarative=true")
+    suite.require("the admin renders declarative", rendered.ok, rendered.text)
+    suite.check("admin.declarative: true reaches the admin", declarative(documents) == "1")
+
+    for value in ("true", "yes"):
+        rendered, _ = render_admin(options=("--set-string", f"admin.declarative={value}"))
+        suite.check(
+            f"a declarative of {value!r} as text is refused",
+            not rendered.ok and "admin.declarative is true or false" in rendered.text,
+            rendered.text,
+        )
+
+
+def check_shared_allowlist(suite: Suite) -> None:
+    """
+    profileDefaults.sharedAllowlist: the entries every profile has, as
+    text in the allowlist's own format, handed to the operator as it is
+    (the operator checks its lines); anything but text refused at helm's
+    time.
+    """
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    suite.check(
+        "by default, no shared entries of the chart's",
+        profile_defaults(documents)["sharedAllowlist"] == "",
+        json.dumps(profile_defaults(documents).get("sharedAllowlist")),
+    )
+
+    text = "# Our own\nregistry.example.com\ngit.example.com/our-team   rw\n"
+    rendered, documents = render_admin(options=("--set-json", f"profileDefaults.sharedAllowlist={json.dumps(text)}"))
+    suite.require("the admin renders with shared entries", rendered.ok, rendered.text)
+    suite.check(
+        "the shared entries reach the operator as they are",
+        profile_defaults(documents)["sharedAllowlist"] == text,
+        json.dumps(profile_defaults(documents).get("sharedAllowlist")),
+    )
+
+    for case, value in {"a list of entries": ["registry.example.com"], "a map": {"registry.example.com": "rw"}}.items():
+        rendered, _ = render_admin(options=("--set-json", f"profileDefaults.sharedAllowlist={json.dumps(value)}"))
+        suite.check(
+            f"{case} is refused",
+            not rendered.ok and "profileDefaults.sharedAllowlist is text" in rendered.text,
+            rendered.text,
+        )
+
+
+# A chart profile with every field of a Profile's spec: the values the
+# sample-maker (spec_sample) can't make from the CRD's schema alone, by
+# field. A string with a pattern needs one here, as does a list of them, so
+# that the sample is one the CRD takes.
+SPEC_SAMPLES = {
+    "allowlist": "# A profile's own\nexample.com\ngithub.com/team-a/app.git   rw\noff pypi.org\n",
+    "access": "ryan",
+    "vscodeHost": "team-a.code.example.com",
+    "extensions": ["eamodio.gitlens", "ms-python.black-formatter"],
+    "packages": ["jq", "postgresql-client"],
+    "forwards": [{"name": "django", "port": 9000}, {"name": "app", "enabled": False}],
+    "resources": {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {"memory": "12Gi"}},
+    "dockerResources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "6Gi"}},
+    "env": {"EDITOR": "vim", "TEAM": "a"},
+    "extraVolumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "team-a-data"}}],
+    "extraVolumeMounts": [{"name": "data", "mountPath": "/data"}],
+}
+
+
+class NoSample(Exception):
+    """
+    A field of the CRD's schema the sample-maker can't make a value for:
+    one for SPEC_SAMPLES.
+    """
+
+
+def spec_sample(path: str, schema: dict) -> object:
+    """
+    A value for the field at *path* (``spec.docker.image``) of the CRD's
+    *schema*: an enum's first choice, a number its minimum allows, true, a
+    list of one sample, and an object with a sample of each of its fields.
+    ``NoSample`` for one it can't make sure the CRD takes: a string with a
+    pattern, an object with no fields of its own, a type it doesn't know.
+    """
+    kind = schema.get("type")
+    name = path.rsplit(".", 1)[-1].removesuffix("[]")
+
+    if kind == "string" and schema.get("enum"):
+        return schema["enum"][0]
+    if kind == "string" and not schema.get("pattern"):
+        return f"sample-{name}"
+    if kind == "integer":
+        return schema.get("minimum", 0) + 1
+    if kind == "boolean":
+        return True
+    if kind == "array" and "items" in schema:
+        return [spec_sample(f"{path}[]", schema["items"])]
+    if kind == "object" and schema.get("properties"):
+        return {key: spec_sample(f"{path}.{key}", value) for key, value in schema["properties"].items()}
+    if kind == "object" and isinstance(schema.get("additionalProperties"), dict):
+        return {"SAMPLE": spec_sample(f"{path}.SAMPLE", schema["additionalProperties"])}
+
+    raise NoSample(path)
+
+
+def check_profile_passthrough(suite: Suite) -> None:
+    """
+    A chart profile's entry goes into its Profile's spec as it is given:
+    every field of the CRD's spec, read from the CRD itself, so that a
+    field added to it later is checked too (or, if no sample can be made
+    of it, named here as one to add to SPEC_SAMPLES). An empty list is
+    passed on as it is, so languages: [] is none, as for any Profile.
+    """
+    import yaml
+
+    crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+    fields = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+
+    entry = {}
+    missing = []
+    for field, schema in fields.items():
+        if field in SPEC_SAMPLES:
+            entry[field] = SPEC_SAMPLES[field]
+            continue
+
+        try:
+            entry[field] = spec_sample(f"spec.{field}", schema)
+        except NoSample as error:
+            missing.append(str(error))
+
+    suite.check(
+        "a sample for every field of the CRD's spec",
+        not missing,
+        f"add one to SPEC_SAMPLES in tests/helm.py: {', '.join(missing)}",
+    )
+
+    # The option the sample names, so that the chart takes it.
+    values = {
+        "profileDefaults": {"access": {"options": {SPEC_SAMPLES["access"]: {"description": "Ryan only"}}}},
+        "profiles": [{"name": "everything", **entry}],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="hc-helm-") as directory:
+        values_file = Path(directory) / "values.yaml"
+        values_file.write_text(json.dumps(values, indent=2), encoding="utf-8")
+
+        rendered, profiles = profiles_rendered(options=("--values", str(values_file)))
+
+    suite.require("a profile with every field renders", rendered.ok, rendered.text)
+
+    # Each field as it was given, and nothing besides.
+    spec = profiles[0]["spec"]
+    different = [field for field in sorted(set(entry) | set(spec)) if entry.get(field) != spec.get(field)]
+    suite.check(
+        f"all {len(entry)} fields of the CRD's spec reach the Profile as given",
+        not different,
+        "\n".join(f"{field}: gave {entry.get(field)!r}, got {spec.get(field)!r}" for field in different),
+    )
+
+    # An empty list is the profile's: no languages at all, not the chart's.
+    rendered, profiles = profiles_rendered(
+        options=("--set-json", 'profiles=[{"name": "none", "languages": [], "extensions": []}]'),
+    )
+    suite.check(
+        "an empty list is passed on as it is",
+        rendered.ok and profiles[0]["spec"].get("languages") == [] and profiles[0]["spec"].get("extensions") == [],
+        rendered.text,
+    )
+
+    rendered, _ = profiles_rendered(options=("--set-json", 'profiles=["default"]'))
+    suite.check(
+        "a profile that isn't a map is refused",
+        not rendered.ok and "each of profiles is a map" in rendered.text,
+        rendered.text,
+    )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -831,6 +1170,18 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("who may reach a VS Code pod")
     check_ingress_from(suite)
+
+    suite.section("access options")
+    check_access_options(suite)
+
+    suite.section("declarative mode")
+    check_declarative(suite)
+
+    suite.section("the chart's shared allowlist")
+    check_shared_allowlist(suite)
+
+    suite.section("a chart profile's spec, as given")
+    check_profile_passthrough(suite)
 
 
 if __name__ == "__main__":

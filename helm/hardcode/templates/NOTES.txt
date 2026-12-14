@@ -26,6 +26,8 @@ Profiles:
   VS Code for "{{ .name }}": {{ if .vscodeHost }}https://{{ .vscodeHost }}/{{ else }}kubectl -n {{ $.Release.Namespace }} port-forward svc/{{ .name }}-vscode 8000:8000{{ end }}
      token: kubectl -n {{ $.Release.Namespace }} get secret {{ .name }}-vscode-token -o jsonpath='{.data.token}' | base64 -d
 {{- end }}
+{{- else if .Values.admin.declarative }}
+  None created by the chart. admin.declarative is on: add them to profiles[] in the chart's values.
 {{- else }}
   None created by the chart; add them in the admin UI or with kubectl (kind: Profile, apiVersion: hardcode-app.github.io/v1alpha1).
 {{- end }}

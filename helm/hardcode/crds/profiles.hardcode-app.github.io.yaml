@@ -138,6 +138,20 @@ spec:
                   type: string
                   description: Host name for an Ingress to VS Code; empty means port-forward only. Ignored while the chart's profileDefaults.vscodeHostTemplate names every profile's host (the profile's status says so).
                   pattern: '^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+                # The pattern is the chart's rule for an option's name in
+                # profileDefaults.access.options.
+                access:
+                  type: string
+                  description: >-
+                    The access option the profile's Ingresses get: one of the chart's
+                    profileDefaults.access.options, by name (empty: the chart's
+                    access.default, or none). An option sets the Ingresses' annotations
+                    and nothing else (who may reach VS Code and the forwards, as the
+                    Ingress controller decides it); never a host or a TLS Secret. A name
+                    the chart doesn't have (one removed from it, say) leaves the profile
+                    without any Ingress, VS Code's or its forwards', and its status says
+                    why: it never falls back to the default.
+                  pattern: '^$|^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
                 vscodeToken: { type: string, description: Fixed VS Code connection token; empty means generated. }
                 # The pattern is the admin's manifests.FORWARD_NAME and
                 # maxItems its MAX_FORWARDS; the admin's tests check both.
@@ -155,7 +169,8 @@ spec:
                     with the name of one of those gives it another port, and
                     {name, enabled: false} switches it off. A server in the VS Code container, or a port a Docker
                     container publishes, listening on 0.0.0.0. A forward has no token: it is as
-                    open as the chart's Ingress annotations make it. Not 8000 (VS Code) or 2376
+                    open as the chart's Ingress annotations, and the profile's access option's,
+                    make it. Not 8000 (VS Code) or 2376
                     (the Docker daemon); one that can't be served (a host that isn't one, or
                     that another profile has) is said in the status.
                   items:
