@@ -121,8 +121,11 @@ FORWARDS_OFF = "this cluster serves no forwards (the chart's profileDefaults.for
 
 # Where the chart's profileDefaults, as the operator and the admin pass them
 # around, carry the cluster's shared list (shared.with_shared): what every
-# profile inherits besides the chart's.
-SHARED = "shared"
+# profile inherits besides the chart's. Never a key profileDefaults could
+# have: "shared" there is the shared volume's size and storage class, which
+# the list would replace. HardCode's own prefix, and a slash, keep it apart
+# from any value the chart has or will have.
+SHARED = f"{GROUP}/cluster-shared"
 
 # An access option's name: a DNS label, as the chart checks the names of
 # profileDefaults.access.options and the CRD spec.access.

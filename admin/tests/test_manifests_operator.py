@@ -2208,6 +2208,37 @@ class DeclarativeOperatorTests(unittest.TestCase):
         )
 
 
+class SharedVolumeTests(unittest.TestCase):
+    """
+    The chart's profileDefaults.shared, the shared volume's size and
+    storage class, reaches every profile's claim, beside the cluster's
+    shared list, which the operator and the admin carry in the same
+    profileDefaults.
+    """
+
+    def test_the_operator_gives_the_claim_the_charts_size_and_class(self):
+        k8s = FakeK8s()
+        k8s.create(CONFIGMAPS, {"metadata": {"name": shared.NAME}, "data": {shared.ALLOWLIST: "a.example.com\n"}})
+        operator = Operator(k8s, chart_defaults({"image": "img:1", "shared": {"size": "50Gi", "storageClass": "fast"}}))
+        k8s.create(PROFILES, profile("p"))
+
+        operator.reconcile(k8s.get(f"{PROFILES}/p"))
+
+        claims = k8s.get(f"{STATEFULSETS}/p-vscode")["spec"]["volumeClaimTemplates"]
+        claim = next(item for item in claims if item["metadata"]["name"] == "shared")
+        self.assertEqual(
+            (claim["spec"]["resources"]["requests"]["storage"], claim["spec"].get("storageClassName")),
+            ("50Gi", "fast"),
+        )
+
+    def test_the_shared_list_has_a_key_of_its_own(self):
+        values = yaml.safe_load(VALUES.read_text(encoding="utf-8"))["profileDefaults"]
+        inherited = shared.with_shared(values, shared.Shared(allowlist="a.example.com\n"))
+
+        self.assertNotIn(manifests.SHARED, values, "no key of the chart's is replaced")
+        self.assertEqual(inherited["shared"], values["shared"])
+
+
 class RestartsTests(unittest.TestCase):
     """
     What a change of a profile restarts (manifests.restarts): the components

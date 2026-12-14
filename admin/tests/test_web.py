@@ -1487,6 +1487,13 @@ class WebTests(unittest.TestCase):
         self.assertIn("choose a shorter name", refused.json["error"])
         self.assertIsNone(self.k8s.get(f"{PROFILE_PATH}/{name}"))
 
+    def test_the_charts_shared_volume_is_every_profiles(self):
+        self.with_chart(shared={"size": "50Gi", "storageClass": "fast"})
+        shared.write(self.k8s, "test", shared.Shared(allowlist="a.example.com\n"))
+
+        effective = self.client.get("/api/profiles/team-a").json["spec"]["effective"]
+        self.assertEqual(effective["shared"], {"size": "50Gi", "storageClass": "fast"})
+
     def test_a_memory_limit_keeps_the_rest_of_the_containers_resources(self):
         self.with_chart()
         shown = self.client.get("/api/profiles/team-a").json
