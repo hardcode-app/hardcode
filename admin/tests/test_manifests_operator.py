@@ -17,7 +17,7 @@ from unittest import mock
 
 import yaml
 
-from hardcode_admin import manifests, operator
+from hardcode_admin import manifests, operator, shared
 from hardcode_admin.operator import Operator, _status_only, allowlist_hash, generate_ca, profiles_path
 from hardcode_cli import langs
 
@@ -32,10 +32,16 @@ SECRETS = "/api/v1/namespaces/test/secrets"
 INGRESSES = "/apis/networking.k8s.io/v1/namespaces/test/ingresses"
 STS = f"{STATEFULSETS}/p3-vscode"
 
+SERVICES = "/api/v1/namespaces/test/services"
+NETWORK_POLICIES = "/apis/networking.k8s.io/v1/namespaces/test/networkpolicies"
+
 # The chart's vscodeHostTemplate, and one that makes no host of a 32
 # character name (its first part would be 73 characters).
 HOST_TEMPLATE = "hardcode-{name}.example.com"
 LONG_HOST_TEMPLATE = "{name}-" + "x" * 40 + ".example.com"
+
+# The chart's forwardHostTemplate.
+FORWARD_TEMPLATE = "{forward}-{name}.dev.example.com"
 
 
 def find(objects, kind, name=None):
@@ -1230,6 +1236,449 @@ class HostTemplateTests(unittest.TestCase):
         status = self.k8s.get(f"{PROFILES}/{long_name}")["status"]
         self.assertEqual(status["phase"], "Error")
         self.assertIn("isn't a host name", status["message"])
+
+
+class ForwardTests(unittest.TestCase):
+    """
+    Forwards: a port of a profile's VS Code pod at the host the chart's
+    forwardHostTemplate makes of its name and the profile's, through the
+    profile's forwards Service and an Ingress each. One that can't be served
+    has neither, and the profile's status says why, while the rest of the
+    profile runs.
+    """
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.defaults = chart_defaults(
+            {
+                "image": "img:1",
+                "forwardHostTemplate": FORWARD_TEMPLATE,
+                "ingressClassName": "nginx",
+                "ingressAnnotations": {"auth": "vscode"},
+                "ingressTLSSecret": "vscode-tls",
+            }
+        )
+        self.operator = Operator(self.k8s, self.defaults)
+
+    def forwards(self, name, spec=None, defaults=None):
+        """
+        A profile's forwards, as the operator works them out.
+        """
+        spec = manifests.effective_spec(profile(name, spec), defaults or self.defaults)
+
+        return [(forward["name"], forward["port"], forward["source"], forward["host"]) for forward in spec["forwards"]]
+
+    def make(self, name, forwards, created="2026-12-01T00:00:00Z", **spec):
+        """
+        A profile in the API, made at *created*, with *forwards* of its own
+        (none: no spec.forwards at all).
+        """
+        if forwards:
+            spec["forwards"] = forwards
+
+        self.k8s.create(PROFILES, profile(name, spec))
+        self.k8s.store[f"{PROFILES}/{name}"]["metadata"]["creationTimestamp"] = created
+
+    def reconcile(self, name):
+        """
+        Reconcile a profile at once (the operator would hold an edit a few
+        seconds), and return its status.
+        """
+        return self.operator.reconcile(self.k8s.get(f"{PROFILES}/{name}"))
+
+    def update(self, name, forwards):
+        self.k8s.merge_patch(f"{PROFILES}/{name}", {"spec": {"forwards": forwards}})
+
+    def forward_hosts(self):
+        """
+        Every forward's Ingress there is, by name, with its host.
+        """
+        return {
+            obj["metadata"]["name"]: obj["spec"]["rules"][0]["host"]
+            for path, obj in self.k8s.store.items()
+            if path.startswith(f"{INGRESSES}/")
+            and obj["metadata"]["labels"].get(manifests.LABEL_COMPONENT) == "forward"
+        }
+
+    def rendered(self, spec, defaults=None, taken=None):
+        """
+        What a profile ryan with *spec* renders into.
+        """
+        ctx = {"dnsClusterIP": "10.96.0.5", "caCert": "C", "allowlistHash": "h", "takenHosts": taken or {}}
+        return manifests.render(profile("ryan", spec), defaults or self.defaults, ctx)
+
+    # -- what a forward is -----------------------------------------------------
+
+    def test_the_host_is_made_of_the_forwards_name_and_the_profiles(self):
+        self.assertEqual(
+            self.forwards("ryan", {"forwards": [{"name": "django", "port": 9000}]}),
+            [("django", 9000, "profile", "django-ryan.dev.example.com")],
+        )
+
+    def test_the_charts_then_the_shared_lists_then_the_profiles(self):
+        chart = chart_defaults(
+            {
+                "forwardHostTemplate": FORWARD_TEMPLATE,
+                "forwards": [{"name": "app", "port": 3000}, {"name": "docs", "port": 8080}],
+            }
+        )
+        listed = shared.Shared(forwards=[{"name": "docs", "port": 8088}, {"name": "storybook", "port": 6006}])
+        defaults = shared.with_shared(chart, listed)
+        spec = {"forwards": [{"name": "api", "port": 9000}, {"name": "app", "port": 3001}]}
+
+        self.assertEqual(
+            self.forwards("ryan", spec, defaults),
+            [
+                ("app", 3001, "chart", "app-ryan.dev.example.com"),
+                ("docs", 8088, "shared", "docs-ryan.dev.example.com"),
+                ("storybook", 6006, "shared", "storybook-ryan.dev.example.com"),
+                ("api", 9000, "profile", "api-ryan.dev.example.com"),
+            ],
+            "the chart's first, the shared list's next, each moved by a later entry of its name, then the profile's own",
+        )
+
+        forwards = manifests.effective_forwards(profile("ryan", spec), defaults)
+        self.assertEqual([forward["inheritedPort"] for forward in forwards], [3000, None, None, None])
+
+    def test_a_profile_switches_one_it_inherits_off(self):
+        defaults = shared.with_shared(
+            chart_defaults({"forwardHostTemplate": FORWARD_TEMPLATE, "forwards": [{"name": "app", "port": 3000}]}),
+            shared.Shared(forwards=[{"name": "docs", "port": 8088}]),
+        )
+        spec = {
+            "forwards": [
+                {"name": "app", "enabled": False},
+                {"name": "docs", "enabled": False},
+                {"name": "none", "enabled": False},
+            ]
+        }
+
+        forwards = manifests.effective_forwards(profile("ryan", spec), defaults)
+        self.assertEqual(
+            [(forward["name"], forward["enabled"], forward["host"]) for forward in forwards],
+            [("app", False, ""), ("docs", False, "")],
+            "switched off, and an off for a forward nobody gives it switches nothing",
+        )
+
+        objects = self.rendered(spec, defaults)
+        self.assertFalse(any(obj["metadata"]["name"].startswith("ryan-forward") for obj in objects))
+
+    def test_without_the_template_no_forward_is_served(self):
+        defaults = chart_defaults({"image": "img:1"})
+        spec = {"forwards": [{"name": "django", "port": 9000}]}
+
+        self.assertEqual(self.forwards("ryan", spec, defaults), [("django", 9000, "profile", "")])
+
+        objects = self.rendered(spec, defaults)
+        self.assertFalse(any(obj["metadata"]["name"].startswith("ryan-forward") for obj in objects))
+        policy = find(objects, "NetworkPolicy", "ryan-vscode")
+        self.assertEqual(policy["spec"]["ingress"], [{"ports": [{"port": 8000, "protocol": "TCP"}]}], "as before")
+
+        # The operator says so, without putting the profile in Error.
+        self.k8s.create(PROFILES, profile("ryan", spec))
+        status = Operator(self.k8s, defaults).reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(status["phase"], "Pending")
+        self.assertIn(f"forward django not served: {manifests.FORWARDS_OFF}", status["message"])
+
+    def share(self, *forwards):
+        """
+        The cluster's shared forwards, as the admin writes them.
+        """
+        listed = shared.read(self.k8s, "test")
+        shared.write(self.k8s, "test", shared.Shared(forwards=list(forwards), version=listed.version))
+
+    def test_a_shared_forward_reaches_every_profile_those_made_later_too(self):
+        self.make("old", [])
+        self.reconcile("old")
+        self.assertEqual(self.forward_hosts(), {})
+
+        self.share({"name": "web", "port": 3000})
+        self.reconcile("old")
+        self.make("new", [], created="2026-12-09T00:00:00Z")
+        self.reconcile("new")
+
+        self.assertEqual(
+            self.forward_hosts(),
+            {"old-forward.web": "web-old.dev.example.com", "new-forward.web": "web-new.dev.example.com"},
+        )
+        self.assertNotIn("forwards", self.k8s.get(f"{PROFILES}/new")["spec"], "nothing is copied into it")
+
+        # Switched off on one profile, it goes there alone.
+        self.update("old", [{"name": "web", "enabled": False}])
+        self.reconcile("old")
+        self.assertEqual(self.forward_hosts(), {"new-forward.web": "web-new.dev.example.com"})
+
+        # Taken off the list, it goes everywhere.
+        self.share()
+        self.reconcile("new")
+        self.assertEqual(self.forward_hosts(), {})
+
+    def test_a_shared_forward_that_collides_is_refused_on_that_profile_alone(self):
+        # Shared forward web of b-c is web-b-c; profile c's own forward web-b is too.
+        self.make("c", [{"name": "web-b", "port": 4000}], created="2026-12-01T00:00:00Z")
+        self.make("b-c", [], created="2026-12-02T00:00:00Z")
+        self.make("d", [], created="2026-12-03T00:00:00Z")
+        self.share({"name": "web", "port": 3000})
+
+        later = self.reconcile("b-c")
+        self.assertEqual(later["phase"], "Error")
+        self.assertIn(
+            "forward web not served: web-b-c.dev.example.com is already the host of profile c's", later["message"]
+        )
+
+        self.assertNotEqual(self.reconcile("d")["phase"], "Error")
+        self.assertIn("d-forward.web", self.forward_hosts())
+
+    def test_a_shared_list_nobody_can_read_serves_nothing_and_says_so(self):
+        self.make("ryan", [])
+        self.k8s.create(
+            CONFIGMAPS,
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": shared.NAME},
+                "data": {shared.FORWARDS: "{"},
+            },
+        )
+
+        status = self.reconcile("ryan")
+        self.assertIn(f"the ConfigMap {shared.NAME}'s {shared.FORWARDS} isn't a JSON list", status["message"])
+        self.assertEqual(self.forward_hosts(), {})
+
+    # -- what it renders into --------------------------------------------------
+
+    def test_the_service_ingress_and_policy_carry_the_forward_ports(self):
+        spec = {
+            "forwards": [
+                {"name": "django", "port": 9000},
+                {"name": "storybook", "port": 6006},
+                {"name": "api", "port": 9000},
+            ]
+        }
+        objects = self.rendered(spec)
+
+        # One Service for them all, each port once, to the VS Code pod.
+        service = find(objects, "Service", "ryan-forwards")
+        self.assertEqual(service["spec"]["selector"], manifests.selector(profile("ryan"), "vscode"))
+        self.assertEqual(
+            service["spec"]["ports"],
+            [
+                {"name": "forward-9000", "port": 9000, "targetPort": 9000, "protocol": "TCP"},
+                {"name": "forward-6006", "port": 6006, "targetPort": 6006, "protocol": "TCP"},
+            ],
+        )
+        self.assertEqual(
+            find(objects, "Service", "ryan-vscode")["spec"]["ports"],
+            [{"name": "vscode", "port": 8000, "targetPort": "vscode"}],
+            "VS Code's Service stays as it is",
+        )
+
+        # An Ingress each, with the chart's class, and the VS Code Ingress's
+        # annotations and TLS Secret while the chart gives forwards none.
+        ingresses = {obj["metadata"]["name"]: obj for obj in objects if obj["kind"] == "Ingress"}
+        self.assertEqual(sorted(ingresses), ["ryan-forward.api", "ryan-forward.django", "ryan-forward.storybook"])
+
+        django = ingresses["ryan-forward.django"]
+        rule = django["spec"]["rules"][0]
+        self.assertEqual(rule["host"], "django-ryan.dev.example.com")
+        self.assertEqual(
+            rule["http"]["paths"][0]["backend"],
+            {"service": {"name": "ryan-forwards", "port": {"number": 9000}}},
+        )
+        self.assertEqual(django["spec"]["ingressClassName"], "nginx")
+        self.assertEqual(
+            django["spec"]["tls"], [{"secretName": "vscode-tls", "hosts": ["django-ryan.dev.example.com"]}]
+        )
+        self.assertEqual(django["metadata"]["annotations"], {"auth": "vscode"})
+        self.assertEqual(django["metadata"]["labels"][manifests.LABEL_FORWARD], "django")
+        self.assertEqual(django["metadata"]["ownerReferences"][0]["uid"], "u1")
+
+        # The VS Code pod may be reached on them, from anywhere by default.
+        policy = find(objects, "NetworkPolicy", "ryan-vscode")
+        self.assertEqual(
+            policy["spec"]["ingress"],
+            [{"ports": [{"port": port, "protocol": "TCP"} for port in (8000, 9000, 6006)]}],
+        )
+
+        # The pod itself doesn't change.
+        without = self.rendered({})
+        self.assertEqual(find(objects, "StatefulSet"), find(without, "StatefulSet"), "a forward restarts nothing")
+        self.assertEqual(manifests.restarts(profile("ryan"), profile("ryan", spec), self.defaults), [])
+
+    def test_forwards_have_annotations_and_a_certificate_of_their_own(self):
+        defaults = {
+            **self.defaults,
+            "forwardIngressAnnotations": {"auth": "forwards"},
+            "forwardIngressTLSSecret": "forwards-tls",
+        }
+        objects = self.rendered(
+            {"vscodeHost": "ryan.example.com", "forwards": [{"name": "web", "port": 3000}]}, defaults
+        )
+
+        vscode = find(objects, "Ingress", "ryan-vscode")
+        forward = find(objects, "Ingress", "ryan-forward.web")
+        self.assertEqual(
+            (vscode["metadata"]["annotations"], vscode["spec"]["tls"][0]["secretName"]),
+            ({"auth": "vscode"}, "vscode-tls"),
+        )
+        self.assertEqual(
+            (forward["metadata"]["annotations"], forward["spec"]["tls"][0]["secretName"]),
+            ({"auth": "forwards"}, "forwards-tls"),
+        )
+
+    def test_the_charts_peers_alone_reach_the_vscode_pod(self):
+        peers = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}]
+        defaults = chart_defaults({**self.defaults, "networkPolicy": {"ingressFrom": peers}})
+
+        objects = self.rendered({"forwards": [{"name": "web", "port": 3000}]}, defaults)
+
+        rule = find(objects, "NetworkPolicy", "ryan-vscode")["spec"]["ingress"][0]
+        self.assertEqual(rule["from"], peers)
+        self.assertEqual([port["port"] for port in rule["ports"]], [8000, 3000], "VS Code's port and the forward's")
+
+        # A profile's spec can't say otherwise: only the chart decides.
+        spec = {"forwards": [], "networkPolicy": {"ingressFrom": []}}
+        self.assertEqual(
+            manifests.effective_spec(profile("ryan", spec), defaults)["networkPolicy"]["ingressFrom"], peers
+        )
+
+    # -- what can't be served --------------------------------------------------
+
+    def test_a_reserved_port_a_bad_name_or_port_and_an_overlong_host_are_refused(self):
+        long_name = "x" * 60
+        self.make(
+            "ryan",
+            [
+                {"name": "vscode-again", "port": 8000},
+                {"name": "docker-api", "port": 2376},
+                {"name": "9lives", "port": 9000},
+                {"name": "huge", "port": 70000},
+                {"name": long_name, "port": 9001},
+                {"name": "web", "port": 3000},
+            ],
+        )
+
+        status = self.reconcile("ryan")
+
+        self.assertEqual(status["phase"], "Error")
+        for said in (
+            "forward vscode-again not served: port 8000 is VS Code's own",
+            "forward docker-api not served: port 2376 is the Docker daemon's TLS API",
+            "forward 9lives not served: its name isn't a forward's name",
+            "forward huge not served: its port 70000 isn't a number from 1 to 65535",
+            f"forward {long_name} not served: the chart's forwardHostTemplate makes {long_name}-ryan.dev.example.com "
+            "of it, which isn't a host name (a part between dots is over 63 characters)",
+        ):
+            self.assertIn(said, status["message"])
+
+        # The one that can be served is, and the rest of the profile runs.
+        self.assertEqual(self.forward_hosts(), {"ryan-forward.web": "web-ryan.dev.example.com"})
+        self.assertEqual([port["port"] for port in self.k8s.get(f"{SERVICES}/ryan-forwards")["spec"]["ports"]], [3000])
+        self.assertIsNotNone(self.k8s.get(f"{STATEFULSETS}/ryan-vscode"))
+
+    def test_of_two_equal_hosts_the_later_profile_is_refused(self):
+        # Forward a-b of c and forward a of b-c both make a-b-c.
+        self.make("b-c", [{"name": "a", "port": 4000}], created="2026-12-02T00:00:00Z")
+        self.make("c", [{"name": "a-b", "port": 3000}], created="2026-12-01T00:00:00Z")
+
+        # The later one is refused even when it is reconciled first.
+        later = self.reconcile("b-c")
+        self.assertEqual(later["phase"], "Error")
+        self.assertIn(
+            "forward a not served: a-b-c.dev.example.com is already the host of profile c's forward a-b",
+            later["message"],
+        )
+
+        earlier = self.reconcile("c")
+        self.assertNotEqual(earlier["phase"], "Error")
+        self.assertEqual(self.forward_hosts(), {"c-forward.a-b": "a-b-c.dev.example.com"})
+        self.assertIsNone(self.k8s.get(f"{SERVICES}/b-c-forwards"))
+
+    def test_made_at_the_same_moment_the_name_decides(self):
+        self.make("c", [{"name": "a-b", "port": 3000}])
+        self.make("b-c", [{"name": "a", "port": 4000}])
+
+        self.assertNotEqual(self.reconcile("b-c")["phase"], "Error", "b-c comes before c")
+        self.assertIn("is already the host of profile b-c's forward a", self.reconcile("c")["message"])
+
+    def test_a_forward_never_takes_a_vscode_host(self):
+        defaults = {**self.defaults, "vscodeHostTemplate": "hardcode-{name}.dev.example.com"}
+        self.operator = Operator(self.k8s, defaults)
+
+        # Its own, and that of a profile made after it: an Ingress
+        # controller could send VS Code's requests, token and all, to the
+        # forward's server.
+        self.make("old", [{"name": "hardcode", "port": 3000}, {"name": "hardcode-y", "port": 3001}])
+        self.make("y-old", [], created="2026-12-05T00:00:00Z")
+
+        message = self.reconcile("old")["message"]
+        self.assertIn(
+            "forward hardcode not served: hardcode-old.dev.example.com is already this profile's VS Code host",
+            message,
+        )
+        self.assertIn(
+            "forward hardcode-y not served: hardcode-y-old.dev.example.com is already profile y-old's VS Code host",
+            message,
+        )
+        self.assertEqual(self.forward_hosts(), {})
+
+    def test_another_ingress_in_the_namespace_keeps_its_host(self):
+        self.k8s.create(
+            INGRESSES,
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "Ingress",
+                "metadata": {
+                    "name": "hc-hardcode-admin",
+                    "namespace": "test",
+                    "labels": {manifests.MANAGED_BY: "Helm"},
+                },
+                "spec": {"rules": [{"host": "hardcode-admin.dev.example.com"}]},
+            },
+        )
+        self.make("admin", [{"name": "hardcode", "port": 3000}])
+
+        self.assertIn(
+            "forward hardcode not served: hardcode-admin.dev.example.com is already the host of the Ingress "
+            "hc-hardcode-admin",
+            self.reconcile("admin")["message"],
+        )
+        self.assertEqual(self.forward_hosts(), {})
+
+    def test_an_ingress_the_api_refuses_is_said_and_the_others_are_made(self):
+        self.make("ryan", [{"name": "web", "port": 3000}])
+        self.k8s.refuse["Ingress"] = 422
+
+        status = self.reconcile("ryan")
+
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn("forward web not served: its Ingress was refused", status["message"])
+        self.assertIsNotNone(self.k8s.get(f"{SERVICES}/ryan-forwards"), "the Service is applied with the others")
+
+    # -- when a forward goes ---------------------------------------------------
+
+    def test_a_forward_that_goes_takes_its_ingress_and_the_last_its_service(self):
+        self.make("ryan", [{"name": "web", "port": 3000}, {"name": "api", "port": 9000}])
+        self.reconcile("ryan")
+        self.assertEqual(sorted(self.forward_hosts()), ["ryan-forward.api", "ryan-forward.web"])
+
+        self.update("ryan", [{"name": "web", "port": 3000}])
+        self.reconcile("ryan")
+        self.assertEqual(sorted(self.forward_hosts()), ["ryan-forward.web"])
+        self.assertEqual([port["port"] for port in self.k8s.get(f"{SERVICES}/ryan-forwards")["spec"]["ports"]], [3000])
+
+        policy = self.k8s.get(f"{NETWORK_POLICIES}/ryan-vscode")
+        self.assertEqual([port["port"] for port in policy["spec"]["ingress"][0]["ports"]], [8000, 3000])
+
+        self.update("ryan", None)
+        status = self.reconcile("ryan")
+        self.assertEqual(self.forward_hosts(), {})
+        self.assertIsNone(self.k8s.get(f"{SERVICES}/ryan-forwards"), "no forward, no Service")
+        self.assertNotEqual(status["phase"], "Error")
+
+        # The Services every profile has stay.
+        for service in ("ryan-squid", "ryan-dns", "ryan-vscode"):
+            self.assertIsNotNone(self.k8s.get(f"{SERVICES}/{service}"), service)
 
 
 class RestartsTests(unittest.TestCase):

@@ -5,15 +5,16 @@
  * `?view=` drives the page to the state being documented:
  *
  *   login | enrol | totp | profiles | profile-languages | profile-extensions |
- *   profile-allowlist | profile-blocked | profile-access | profile-settings |
- *   bulk | people | person | requests | new-profile | raw-allowlist | delete |
- *   member-allowlist
+ *   profile-allowlist | profile-blocked | profile-forwards | profile-access |
+ *   profile-settings | bulk | shared-forwards | people | person | requests |
+ *   new-profile | raw-allowlist | delete | member-allowlist
  *
  * The member- views are a member's (priya@example.com, who asks for
  * entries); the others an admin's. `requests` is opened as an admin's email
  * links to it, with `#request/<id>` after the address. `&template=` gives
  * the chart's host template (`hardcode-{name}.example.com`), which names
- * every profile's VS Code host.
+ * every profile's VS Code host. The cluster serves forwards, at the hosts
+ * the fixture's forwardHostTemplate makes.
  */
 'use strict';
 
@@ -38,10 +39,11 @@
     const method = (options.method || 'GET').toUpperCase();
 
     if (path === '/api/me') {
+      const forwardHostTemplate = data.forwardHostTemplate;
       if (me && member) {
-        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights: data.member.rights, mail: true, vscodeHostTemplate });
+        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights: data.member.rights, mail: true, vscodeHostTemplate, forwardHostTemplate });
       }
-      return json(me);
+      return json(me && { ...me, forwardHostTemplate });
     }
 
     if (path === '/api/login') {
@@ -70,6 +72,9 @@
     if (path === '/api/languages') return json(data.catalogue);
     if (path.endsWith('/extensions')) return json({ changed: true, message: 'added extension' });
     if (path === '/api/allowlist/bulk') return json({ 'team-a': 'changed', 'team-b': 'changed', research: 'unchanged' });
+    if (path === '/api/shared') return json(data.shared);
+    if (path === '/api/shared/forwards') return json(data.sharedForwardAdded);
+    if (path.endsWith('/forwards')) return json({ changed: true, message: 'added forward' });
     if (path.endsWith('/blocked')) return json(data.blocked);
     if (path.startsWith('/api/profiles/')) return json(data.profile);
     if (path === '/api/users') return json(data.users);
@@ -103,9 +108,22 @@
     $('#lg-code').value = '492817';
   }
 
-  /** All allowlists with an entry added everywhere; People; or People with a member's dialog open. */
+  /**
+   * All allowlists with an entry added everywhere; All forwards with one
+   * added to every profile; People; or People with a member's dialog open.
+   */
   async function navigation() {
-    $(`.nav-item[data-view="${view === 'bulk' ? 'bulk' : 'users'}"]`).click();
+    const pages = { bulk: 'bulk', 'shared-forwards': 'shared-forwards' };
+    $(`.nav-item[data-view="${pages[view] || 'users'}"]`).click();
+
+    if (view === 'shared-forwards') {
+      await waitFor(() => $('#sf-name'));
+      $('#sf-name').value = 'docs';
+      $('#sf-port').value = '8080';
+      $('[data-act="sf-add"]').click();
+      await waitFor(() => $('#sf-result') && $('#sf-result').textContent);
+      return;
+    }
 
     if (view === 'bulk') {
       await waitFor(() => $('#bk-entry'));
@@ -134,6 +152,7 @@
       'profile-languages': 'languages',
       'profile-extensions': 'extensions',
       'profile-blocked': 'blocked',
+      'profile-forwards': 'forwards',
       'profile-access': 'access',
       'profile-settings': 'settings',
       delete: 'settings',
@@ -171,7 +190,7 @@
     await waitFor(() => $('[data-open]'));
     if (view === 'profiles') return;
 
-    if (['bulk', 'people', 'person'].includes(view)) {
+    if (['bulk', 'shared-forwards', 'people', 'person'].includes(view)) {
       await navigation();
       return;
     }

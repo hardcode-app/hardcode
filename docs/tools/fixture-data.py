@@ -19,7 +19,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
 
-from hardcode_admin import auth, manifests, totp  # noqa: E402
+from hardcode_admin import auth, manifests, shared, totp  # noqa: E402
 from hardcode_cli import allowlist, blocked, devices, dockerfile, langs, limits, stack  # noqa: E402
 
 # A few refusals of each kind: repeated URLs, an upload, refused tunnels.
@@ -46,7 +46,15 @@ DEFAULTS = {
     "ingressTLSSecret": "wildcard-code-tls",
     # The cluster takes names on your network, as the chart can say.
     "lan": {"enabled": True, "clusterRanges": ["10.244.0.0/16", "10.96.0.0/12"]},
+    # It serves forwards, and every profile has the chart's app.
+    "forwardHostTemplate": "{forward}-{name}.dev.example.com",
+    "forwards": [{"name": "app", "port": 3000}],
 }
+
+# The cluster's shared list, which every profile has too, and what every
+# profile inherits with it.
+SHARED_FORWARDS = [{"name": "storybook", "port": 6006}, {"name": "docs", "port": 8080}]
+INHERITED = shared.with_shared(DEFAULTS, shared.Shared(forwards=SHARED_FORWARDS))
 
 TOKEN = "k3Zb7Qp1xJ9vL2mN8rT4wY6aC0eF5gH"
 TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
@@ -156,7 +164,7 @@ def summarise(obj: dict) -> dict:
     """
     A profile as the admin's list of profiles shows it.
     """
-    spec = manifests.effective_spec(obj, DEFAULTS)
+    spec = manifests.effective_spec(obj, INHERITED)
     enabled = [entry for entry in allowlist.effective(spec["allowlist"], spec["languages"]) if entry.enabled]
 
     return {
@@ -316,6 +324,8 @@ def main(stage: Path) -> None:
             "vscodeHost": "team-a.code.example.com",
             "home": {"size": "50Gi"},
             "owner": MEMBER,
+            # A forward of its own, and the shared storybook switched off.
+            "forwards": [{"name": "django", "port": 9000}, {"name": "storybook", "enabled": False}],
         },
         "Ready",
         "",
@@ -349,7 +359,7 @@ def main(stage: Path) -> None:
     # The shapes GET /api/profiles/<name> and GET /api/languages answer with.
     # team-a's VS Code container is part of the way through installing its
     # extensions, one of which it couldn't install.
-    effective = manifests.effective_spec(team_a, DEFAULTS)
+    effective = manifests.effective_spec(team_a, INHERITED)
     wanted = langs.wanted_extensions(effective["languages"], effective["extensions"])
     detail = {
         **summarise(team_a),
@@ -377,6 +387,14 @@ def main(stage: Path) -> None:
             "portForward": "kubectl -n sandbox port-forward svc/team-a-vscode 8000:8000",
             "host": "team-a.code.example.com",
         },
+        "forwards": [
+            {
+                **forward,
+                "url": f"https://{forward['host']}/" if forward["host"] else "",
+                "portForward": f"kubectl -n sandbox port-forward pod/team-a-vscode-0 {forward['port']}:{forward['port']}",
+            }
+            for forward in manifests.forward_states(effective["forwards"], {})
+        ],
         "requests": [item for item in REQUESTS if item["state"] == "pending"],
         "builtInResources": manifests.built_in_resources(DEFAULTS),
     }
@@ -400,6 +418,18 @@ def main(stage: Path) -> None:
         "otpauth": otpauth,
         "secret": TOTP_SECRET,
         "qr": qr,
+        "forwardHostTemplate": DEFAULTS["forwardHostTemplate"],
+        "shared": {"forwards": SHARED_FORWARDS, "chartForwards": DEFAULTS["forwards"], "problem": ""},
+        # What adding docs to every profile answers with, where it is served.
+        "sharedForwardAdded": {
+            "changed": True,
+            "message": "added shared forward docs on port 8080",
+            "profiles": {
+                "team-a": "https://docs-team-a.dev.example.com/",
+                "team-b": "https://docs-team-b.dev.example.com/",
+                "research": "https://docs-research.dev.example.com/",
+            },
+        },
     }
     (stage / "admin").mkdir(parents=True, exist_ok=True)
     (stage / "admin" / "fixture-data.json").write_text(json.dumps(admin_data), encoding="utf-8")

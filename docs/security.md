@@ -36,9 +36,12 @@ and CoreDNS the DNS server that answers name lookups.
   On Kubernetes, a namespace-wide policy the chart installs denies all
   traffic to and from every sandbox pod before any profile exists; each
   profile's own policies then allow the VS Code container exactly two
-  destinations, its squid and its CoreDNS. Those policies are applied
-  before the pods they isolate, and an Ingress the API refuses can't keep
-  them from being applied. Sandbox pods carry no service-account token.
+  destinations, its squid and its CoreDNS, and let nothing in but
+  VS Code's port and the ports of its forwards, from the peers the chart
+  names (`profileDefaults.networkPolicy.ingressFrom`; anywhere without
+  them). Those policies are applied before the pods they isolate, and an
+  Ingress the API refuses can't keep them from being applied. Sandbox
+  pods carry no service-account token.
 - **Every HTTP(S) request is checked by URL and method.** Traffic leaves
   only through squid, on ports 80 and 443 (and the port of each `ssh`
   entry, to its host), to host names only (no IP addresses; the allowlist
@@ -344,10 +347,25 @@ languages while the chart's `profileDefaults.languages` is empty.
   Taking something away is never held back.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
   Docker sidecar, the volumes and extra mounts, the environment, the
-  network policy settings and the Ingress host. A member's own profiles,
-  and their copies of them, get the chart's defaults for these, as many as
-  their rights allow; a copy keeps its source's allowlist, read-write
-  entries included.
+  network policy settings, the Ingress host and the forwards. A member's
+  own profiles, and their copies of them, get the chart's defaults for
+  these, as many as their rights allow; a copy keeps its source's
+  allowlist, read-write entries included, but not its forwards.
+- **A forward is an admin's decision.** It publishes a server in the
+  sandbox, with no token, to whoever reaches its address: a way in that
+  the allowlist doesn't cover, through which code in the sandbox can hand
+  data to anyone who reaches the host. Only an admin adds, moves, switches
+  or removes one, on one profile or, through the cluster's shared list,
+  on every profile, those made later and members' included; a member sees
+  their profile's forwards and nothing more.
+- **The chart names every forward's host**
+  (`profileDefaults.forwardHostTemplate`), as it can VS Code's, so that no
+  admin can claim a host another service serves. No two forwards get the
+  same host (the profile made first keeps it), and a forward never gets a
+  VS Code host or another Ingress's in the namespace, whichever came
+  first: an Ingress controller could otherwise send a VS Code's requests,
+  its token in their address, or an admin's sign-in, to a server in a
+  sandbox.
 - **The requests can't crowd each other out.** Each is at most 2 KB as
   stored, a member has at most 20 waiting and everyone 150, so the Secret
   they are kept in stays under Kubernetes' size limit; an approval is
@@ -491,6 +509,16 @@ languages while the chart's `profileDefaults.languages` is empty.
   it off on profiles that don't need Docker (`hardcode docker off`).
 - **The token is the only protection for VS Code behind an Ingress** on
   Kubernetes. Put TLS and your own sign-in in front of it.
+- **A forward has no protection of its own.** Whoever reaches a forward's
+  address reaches the server behind it, which code in the sandbox runs: it
+  can serve anything the sandbox holds (its files, the credentials in it)
+  to anyone who reaches the host, whatever the allowlist says. A forward
+  is as open as its Ingress's annotations make it: put your sign-in in
+  them (`profileDefaults.forwardIngressAnnotations`). And by default any
+  pod in the cluster can reach a VS Code pod's forwarded ports, and
+  VS Code's, directly: `profileDefaults.networkPolicy.ingressFrom` keeps
+  everything but the peers it names (your ingress controller's namespace)
+  out.
 - **Members can open what HardCode provides.** A member may switch
   languages and tools on and off, whatever their allowlist rights, and
   each opens the entries HardCode provides for it: Claude Code's and

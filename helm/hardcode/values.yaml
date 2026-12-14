@@ -184,6 +184,15 @@ profileDefaults:
     # through the proxy; relax for an internal registry (and see
     # internalRanges below, which squid itself enforces by resolved address).
     squidEgressExcept: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+    # Who may reach a VS Code pod, on VS Code's port and its forwards':
+    # NetworkPolicy peers (namespaceSelector, podSelector, ipBlock), such as
+    # your ingress controller's namespace:
+    #   - namespaceSelector:
+    #       matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+    # Empty: anywhere, every pod in the cluster included. A forward's server
+    # has no token, and a dev server seldom has a sign-in of its own.
+    # kubectl port-forward doesn't go through these policies.
+    ingressFrom: []
   # Address ranges an allowlisted name must never resolve to (squid refuses
   # the request); empty means loopback, link-local, private and shared
   # space. For one name on an internal address, see lan below rather than
@@ -219,6 +228,27 @@ profileDefaults:
   ingressClassName: ""
   ingressAnnotations: {}
   ingressTLSSecret: ""
+  # Forwards: a port of a profile's VS Code pod (a dev server, or a port a
+  # Docker container publishes with docker run -p) at an address of its
+  # own, through an Ingress of the same class. Every forward's host, made
+  # from its name and the profile's: {forward} and {name} once each, e.g.
+  # "{forward}-{name}.dev.example.com". Empty: no forwards are served.
+  # As with vscodeHostTemplate, there are no hosts of a profile's own; two
+  # forwards with the same host ({forward}-{name} is "a-b" + "c" and
+  # "a" + "b-c") are refused, the later profile's, and no forward takes a
+  # VS Code host or another Ingress's in the namespace. Give forwards a
+  # domain level of their own (a wildcard certificate covers one level).
+  # A forward has no token: it is as open as its Ingress's annotations make
+  # it, so give them your sign-in, as for VS Code.
+  forwardHostTemplate: ""
+  # The forwards every profile has, e.g. [{name: app, port: 3000}]; a
+  # profile's own (spec.forwards) are added, and one with the same name
+  # gives that forward another port. Not 8000 (VS Code) or 2376 (Docker).
+  forwards: []
+  # The forwards' Ingresses' annotations and TLS Secret; empty: the VS Code
+  # Ingress's (ingressAnnotations, ingressTLSSecret).
+  forwardIngressAnnotations: {}
+  forwardIngressTLSSecret: ""
 
 # Profiles to create with the chart (the admin UI and kubectl can add more).
 # allowlist: the profile's own part (its own entries, and "off <entry>" for
@@ -230,6 +260,9 @@ profileDefaults:
 # extensions: VS Code extensions of the profile's own (publisher.name).
 # packages: Ubuntu packages of the profile's own, which the VS Code container
 # installs as it starts (the image is shared here): each start takes longer.
+# forwards: forwards of the profile's own ({name, port}), besides
+# profileDefaults.forwards; served while profileDefaults.forwardHostTemplate
+# is set.
 profiles: []
 #  - name: default
 #    allowlist: ""
@@ -239,4 +272,5 @@ profiles: []
 #    owner: ""              # an admin UI account's email: the member it belongs to
 #    image: ""
 #    vscodeHost: ""
+#    forwards: []           # e.g. [{name: django, port: 9000}]
 #    suspended: false

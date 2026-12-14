@@ -69,8 +69,13 @@ def build(env: dict | None = None) -> Flask:
         users.add(email, password, ADMIN)
         log.info("created the first admin %s (TOTP enrolment at first sign-in)", email)
 
+    # A change of the cluster's shared list reaches every profile: with the
+    # operator here, the admin has it reconcile them all at once; without,
+    # its own resync does within a minute.
+    operator = None
     if environment.get("OPERATOR", "1") != "0":
-        Operator(k8s, defaults).start()
+        operator = Operator(k8s, defaults)
+        operator.start()
 
     if environment.get("ADMIN", "1") != "0":
         return create_app(
@@ -81,6 +86,7 @@ def build(env: dict | None = None) -> Flask:
             trusted_proxies=environment.get("TRUSTED_PROXIES", "").split(","),
             mailer=Mailer(settings_from(environment)),
             portal_url=portal_url(environment),
+            on_shared_change=operator.resync_all if operator else None,
         )
 
     health_only = Flask("hardcode_admin_operator_only")

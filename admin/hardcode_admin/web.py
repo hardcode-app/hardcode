@@ -7,8 +7,10 @@ allowlist entries HardCode provides for them and bring their VS Code
 extensions), its own extensions and how far its VS Code container has got
 with installing them, its own Ubuntu packages, its allowlist (its own
 entries and the provided ones it switches off, one at a time or across
-every profile), what its proxy refused, and who owns it; manages the
-accounts, admins' and members'; and approves or denies members' requests.
+every profile), what its proxy refused, its forwards (its own, and those
+every profile has: the chart's and the cluster's shared list, which the
+admin keeps), and who owns it; manages the accounts, admins' and members';
+and approves or denies members' requests.
 
 A member sees only the profiles they own (``spec.owner``), and another's is
 404 to them, as if it weren't there. On their own they do the day-to-day
@@ -16,14 +18,17 @@ A member sees only the profiles they own (``spec.owner``), and another's is
 blocked traffic, delete, and create up to their limit), and what their
 rights say with the allowlist: nothing, ask (each change that would let the
 sandbox reach more waits for an admin), or edit. The image, the Docker
-sidecar, the memory limits, the Ingress host, the volumes and the rest of
-the settings, the bulk allowlist and the accounts are an admin's.
+sidecar, the memory limits, the Ingress host, the forwards, the volumes and
+the rest of the settings, the bulk allowlist and the accounts are an
+admin's: a forward publishes a server in the sandbox, with no token, to
+whoever reaches its host.
 """
 
 from __future__ import annotations
 
 import base64
 import copy
+import dataclasses
 import ipaddress
 import json
 import os
@@ -38,12 +43,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
-from flask import Flask, g, jsonify, request, send_file
+from flask import Flask, g, has_request_context, jsonify, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from hardcode_cli import allowlist, blocked, lan, langs, limits, packages
 
-from . import manifests, operator, totp
+from . import manifests, operator, shared, totp
 from .approvals import APPROVED, DENIED, PENDING, ApprovalError, Approvals, NoSuchRequest
 from .auth import (
     MEMBER,
@@ -85,6 +90,14 @@ OPS = ("add", "remove", "enable", "disable")
 EXTENSION_OPS = ("add", "remove")
 PACKAGE_OPS = ("add", "remove")
 LAN_OPS = ("add", "remove")
+FORWARD_OPS = ("add", "remove", "enable", "disable")
+SHARED_FORWARD_OPS = ("add", "remove")
+
+# Where a forward every profile has comes from, in the words of the messages.
+FORWARD_ORIGINS = {
+    "chart": "the chart's profileDefaults.forwards",
+    "shared": "the cluster's shared forwards, on All forwards",
+}
 SINCE = {"10m": 600, "30m": 1800, "2h": 7200, "24h": 86400}
 WRITES = ("POST", "PUT", "PATCH", "DELETE")
 
@@ -96,6 +109,10 @@ MAX_EXTENSIONS = 100
 # A profile's own Ubuntu packages, at most: the CRD's maxItems on
 # spec.packages, checked here first for the same reason.
 MAX_PACKAGES = 200
+
+# A profile's own forwards, at most: the CRD's maxItems on spec.forwards.
+# Each is an Ingress of its own.
+MAX_FORWARDS = 20
 
 # The header the page's background refresh sends: such a request isn't
 # activity, so it doesn't hold off the session's idle timeout.
@@ -443,13 +460,15 @@ class AdminApi:
         mailer: Mailer,
         portal_url: str,
         resolve: lan.Resolver = lan.resolve,
+        on_shared_change: Optional[Callable[[], None]] = None,
     ):
         self.k8s = k8s
         self.users = users
         self.approvals = approvals
         self.mailer = mailer
         self.portal_url = portal_url.rstrip("/")
-        self.defaults = defaults
+        self.chart_defaults = defaults
+        self.on_shared_change = on_shared_change
         self.cookie_secure = cookie_secure
         self.template_allowlist = template_allowlist
         self.sessions = sessions
@@ -514,7 +533,10 @@ class AdminApi:
             ("POST", "/api/profiles/<name>/allowlist", self.edit_allowlist),
             ("POST", "/api/profiles/<name>/lan", self.edit_lan),
             ("POST", "/api/profiles/<name>/lan/check", self.check_lan),
+            ("POST", "/api/profiles/<name>/forwards", self.edit_forwards),
             ("POST", "/api/allowlist/bulk", self.bulk_allowlist),
+            ("GET", "/api/shared", self.shared_view),
+            ("POST", "/api/shared/forwards", self.edit_shared_forwards),
             ("GET", "/api/profiles/<name>/blocked", self.blocked_traffic),
             # Members' requests
             ("GET", "/api/requests", self.list_requests),
@@ -532,6 +554,31 @@ class AdminApi:
             app.add_url_rule(rule, view.__name__, view, methods=[method])
 
     # -- helpers ---------------------------------------------------------------
+
+    @property
+    def defaults(self) -> dict:
+        """
+        What every profile inherits: the chart's profileDefaults, with the
+        cluster's shared list (``shared.with_shared``) as it is now. The
+        list is read once a request, so that a change of it, here or with
+        kubectl, shows at the next; a write of it here forgets the copy
+        (``forget_shared``).
+        """
+        if not has_request_context():
+            return shared.with_shared(self.chart_defaults, shared.read(self.k8s, self.namespace))
+
+        if "inherited" not in g:
+            g.inherited = shared.with_shared(self.chart_defaults, shared.read(self.k8s, self.namespace))
+
+        return g.inherited
+
+    @staticmethod
+    def forget_shared() -> None:
+        """
+        Forget the shared list read for this request, which a write of it
+        has just made stale.
+        """
+        g.pop("inherited", None)
 
     def profile_path(self, name: str) -> str:
         return f"{profiles_path(self.namespace)}/{name}"
@@ -844,6 +891,56 @@ class AdminApi:
 
         return extension_status_from_log(log)
 
+    def taken_hosts(self, profile: dict, all_forwards: bool) -> dict[str, str]:
+        """
+        The hosts *profile*'s forwards can't have (``manifests.taken_hosts``),
+        from the namespace's profiles and Ingresses as they are now. With
+        *all_forwards*, every other profile's forward hosts are taken, as an
+        edit here is refused for a host anybody has; without, only those of
+        the profiles made before it, as the operator decides.
+        """
+        ingress_api = manifests.OPTIONAL_KINDS["Ingress"]
+        profiles = self.k8s.list(profiles_path(self.namespace))
+        ingresses = self.k8s.list(manifests.collection_path(self.namespace, ingress_api, "Ingress"))
+
+        return manifests.taken_hosts(profile, profiles, self.defaults, ingresses, all_forwards)
+
+    def forwards_view(self, profile: dict) -> list[dict]:
+        """
+        A profile's forwards, as its Forwards tab shows them: each one's
+        ``name``, ``port``, ``source`` (``chart``, ``shared``, or ``profile``
+        for one of its own), ``inheritedPort`` (the port an entry of its own
+        replaces), ``enabled`` (false when it switched an inherited one
+        off), ``host``, ``problem`` (why it isn't served, as the operator
+        has it), ``url`` (empty when it isn't served, or the cluster serves
+        no forwards), and ``portForward``: the kubectl command that reaches
+        its port without an Ingress.
+
+        The namespace's profiles and Ingresses are read only when a forward
+        has a host to check.
+        """
+        forwards = manifests.effective_spec(profile, self.defaults)["forwards"]
+
+        taken = {}
+        if any(forward["host"] for forward in forwards):
+            taken = self.taken_hosts(profile, all_forwards=False)
+
+        pod = manifests.Names(profile["metadata"]["name"]).vscode_pod
+        views = []
+
+        for forward in manifests.forward_states(forwards, taken):
+            served = forward["host"] and not forward["problem"]
+            port = manifests.forward_port(forward["port"])
+
+            port_forward = ""
+            if port is not None:
+                port_forward = f"kubectl -n {self.namespace} port-forward pod/{pod} {port}:{port}"
+
+            url = f"https://{forward['host']}/" if served else ""
+            views.append({**forward, "url": url, "portForward": port_forward})
+
+        return views
+
     @staticmethod
     def check_op(data: dict) -> tuple[str, str, str]:
         """
@@ -901,7 +998,14 @@ class AdminApi:
         """
         The chart's profileDefaults.vscodeHostTemplate; empty without one.
         """
-        return str((self.defaults or {}).get("vscodeHostTemplate") or "")
+        return str((self.chart_defaults or {}).get("vscodeHostTemplate") or "")
+
+    def forward_template(self) -> str:
+        """
+        The chart's profileDefaults.forwardHostTemplate; empty while the
+        cluster serves no forwards.
+        """
+        return str((self.chart_defaults or {}).get("forwardHostTemplate") or "")
 
     def own_host(self, value: object) -> str:
         """
@@ -1151,6 +1255,204 @@ class AdminApi:
         The languages and tools a profile has on: its own, or the defaults.
         """
         return manifests.effective_languages(profile.get("spec") or {}, self.defaults)
+
+    @staticmethod
+    def bad_forward_host(profile: str, forward: str, host: str, problem: str) -> HttpError:
+        """
+        The refusal (400) of a forward whose host, as the chart's
+        forwardHostTemplate makes it, isn't a host name.
+        """
+        return HttpError(
+            400,
+            f"name: this cluster's host for forward {forward} of {profile} would be {host}, "
+            f"which isn't a host name ({problem}); choose a shorter name",
+        )
+
+    def check_forward_hosts(self, profile: dict) -> None:
+        """
+        Refuse (400) a new *profile* whose name the chart's
+        forwardHostTemplate makes no host name of, for a forward it would
+        have: the chart's, or an admin's copy's.
+        """
+        template = self.forward_template()
+        if not template:
+            return
+
+        name = profile["metadata"]["name"]
+        for forward in manifests.effective_forwards(profile, self.defaults):
+            if not manifests.FORWARD_NAME.match(forward["name"]):
+                continue
+
+            host, problem = manifests.templated_host(template, name, forward["name"])
+            if problem:
+                raise self.bad_forward_host(name, forward["name"], host, problem)
+
+    def check_forward_op(self, data: dict, ops: tuple[str, ...]) -> tuple[str, str, Optional[int]]:
+        """
+        The operation, the forward's name and its port of a forward edit,
+        validated once up front: one of *ops*, a forward's name, and to add
+        one, a port a forward may have, on a cluster that serves forwards.
+        The port is ``None`` for anything but ``add``.
+        """
+        op = data.get("op")
+        forward = str(data.get("name") or "").strip().lower()
+
+        if op not in ops:
+            listed = ", ".join(ops[:-1])
+            raise HttpError(400, f"op must be {listed} or {ops[-1]}")
+        if not manifests.FORWARD_NAME.match(forward):
+            raise HttpError(400, f"name: {manifests.FORWARD_NAME_RULE}")
+
+        if op != "add":
+            return op, forward, None
+
+        if not self.forward_template():
+            raise HttpError(400, manifests.FORWARDS_OFF)
+
+        port = manifests.forward_port(data.get("port"))
+        if port is None:
+            raise HttpError(400, "port: a number from 1 to 65535")
+        if port in manifests.RESERVED_PORTS:
+            raise HttpError(400, f"port: {port} is {manifests.RESERVED_PORTS[port]}")
+
+        return op, forward, port
+
+    def checked_forward_url(self, profile: dict, forward: str) -> str:
+        """
+        The address the forward called *forward* of *profile* gets, once its
+        host is checked: a host name, and nobody else's (another profile's
+        VS Code host or forward, another Ingress in the namespace). Refused
+        here, where the admin sees it, rather than only in the profile's
+        status.
+        """
+        name = profile["metadata"]["name"]
+
+        host, problem = manifests.templated_host(self.forward_template(), name, forward)
+        if problem:
+            raise self.bad_forward_host(name, forward, host, problem)
+
+        taken = self.taken_hosts(profile, all_forwards=True)
+        if host in taken:
+            raise HttpError(409, f"name: {host} is already {taken[host]}; choose another name")
+
+        return f"https://{host}/"
+
+    def forward_edit(
+        self,
+        op: str,
+        forward: str,
+        port: Optional[int],
+        profile: dict,
+    ) -> tuple[Optional[list[dict]], str]:
+        """
+        A profile's own forwards (``spec.forwards``) after one edit, and what
+        to say about it; ``None`` instead of the list when nothing changes.
+
+        ``add`` gives a forward a port: a new one of the profile's own, or
+        one it inherits (the chart's, or the cluster's shared list's) moved
+        by an entry of the profile's, and back to the inherited port by
+        taking that entry away. ``disable`` switches an inherited one off
+        (``{name, enabled: false}``), and ``enable`` back on. ``remove`` takes
+        one of the profile's own away, or its entry for an inherited one;
+        an inherited one itself is switched off, not removed. Adding or
+        switching one on checks its host (``checked_forward_url``).
+        """
+        spec = profile.get("spec") or {}
+        own = [dict(item) for item in spec.get("forwards") or [] if isinstance(item, dict)]
+        mine = next((item for item in own if item.get("name") == forward), None)
+        others = [item for item in own if item.get("name") != forward]
+
+        effective = manifests.effective_spec(profile, self.defaults)["forwards"]
+        current = next((item for item in effective if item["name"] == forward), None)
+
+        # The forward this profile inherits by the name, if any: its port,
+        # and where it comes from, in words.
+        inherited = next(
+            (item for item in manifests.inherited_forwards(self.defaults) if item["name"] == forward), None
+        )
+        inherited_port = manifests.forward_port(inherited["port"]) if inherited else None
+        origin = FORWARD_ORIGINS[inherited["source"]] if inherited else ""
+        switched_off = bool(mine and mine.get("enabled") is False)
+
+        if op == "remove":
+            if mine is None and inherited:
+                raise HttpError(400, f"{forward} comes with every profile ({origin}): switch it off instead")
+            if mine is None:
+                raise HttpError(400, f"{forward} isn't one of this profile's forwards")
+            if inherited and switched_off:
+                return others, f"switched forward {forward} back on, on port {inherited_port}"
+            if inherited:
+                return others, f"forward {forward} is back on port {inherited_port} ({origin})"
+
+            return others, f"removed forward {forward}"
+
+        if op in ("enable", "disable") and not inherited:
+            if current:
+                raise HttpError(400, f"{forward} is this profile's own: remove it instead")
+            raise HttpError(400, f"{forward} isn't one of this profile's forwards")
+
+        if op == "disable":
+            if switched_off:
+                return None, f"forward {forward} is already switched off"
+
+            updated = [*others, {"name": forward, "enabled": False}]
+            return updated, f"switched forward {forward} off"
+
+        if op == "enable":
+            if not switched_off:
+                return None, f"forward {forward} is already on"
+
+            url = self.checked_forward_url(profile, forward)
+            return others, f"switched forward {forward} back on: {url}"
+
+        if current and current["enabled"] and current["port"] == port:
+            return None, f"forward {forward} is already on port {port}"
+
+        url = self.checked_forward_url(profile, forward)
+
+        if inherited and port == inherited_port:
+            return others, f"forward {forward} is back on port {port} ({origin}): {url}"
+
+        if mine is None and len(own) >= MAX_FORWARDS:
+            raise HttpError(400, f"a profile has at most {MAX_FORWARDS} forwards of its own; remove one first")
+
+        # An entry of its own keeps its place in the list; a new one goes last.
+        entry = {"name": forward, "port": port}
+        if mine is None:
+            updated = [*own, entry]
+        else:
+            updated = [entry if item.get("name") == forward else item for item in own]
+
+        if current:
+            return updated, f"forward {forward} moved to port {port}: {url}"
+
+        return updated, f"added forward {forward} on port {port}: {url}"
+
+    def patch_forwards(self, name: str, op: str, forward: str, port: Optional[int]) -> tuple[bool, str]:
+        """
+        One forward edit (``forward_edit``) made on a profile: whether
+        anything changed, and what to say about it. Read, edit, and write
+        conditionally on the version read; when another edit landed in
+        between, read again and edit on top of it.
+        """
+        for attempt in range(PATCH_RETRIES):
+            profile = self.get_profile(name)
+
+            updated, message = self.forward_edit(op, forward, port, profile)
+            if updated is None:
+                return False, message
+
+            # None removes the field: a profile with no forwards of its own.
+            patch = {"spec": {"forwards": updated or None}}
+
+            try:
+                self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, patch))
+                return True, message
+            except ApiError as error:
+                if error.status != 409 or attempt == PATCH_RETRIES - 1:
+                    raise
+
+        raise HttpError(409, "the profile changed meanwhile; try again")  # pragma: no cover
 
     def patch_allowlist(self, name: str, data: dict, check: Optional[Callable[[dict], None]] = None) -> bool:
         """
@@ -1486,8 +1788,10 @@ class AdminApi:
         """
         Who is signed in, and as what; ``null`` when nobody is. A member's
         rights come with it, and for everyone whether new requests are
-        emailed to the admins and the chart's vscodeHostTemplate (empty
-        without one), which names every profile's VS Code host.
+        emailed to the admins, the chart's vscodeHostTemplate (empty
+        without one), which names every profile's VS Code host, and its
+        forwardHostTemplate, which names every forward's (empty: the
+        cluster serves none).
         """
         try:
             user = self.require("full")
@@ -1504,6 +1808,7 @@ class AdminApi:
                 "rights": None if admin else rights_of(user),
                 "mail": self.mailer.enabled,
                 "vscodeHostTemplate": self.host_template(),
+                "forwardHostTemplate": self.forward_template(),
             }
         )
 
@@ -1546,6 +1851,10 @@ class AdminApi:
         their own, and only as many as their rights allow; they copy only
         their own profiles, and only what they may set themselves
         (``MEMBER_COPIED``), and can't give it an image, a host or an owner.
+
+        With the chart's host templates, a name they make no host name of is
+        refused: its VS Code host, or a forward's it would have (the chart's,
+        or an admin's copy's).
         """
         user = self.require("full")
         admin = is_admin(user)
@@ -1621,6 +1930,7 @@ class AdminApi:
                 "metadata": {"name": name, "namespace": self.namespace},
                 "spec": spec,
             }
+            self.check_forward_hosts(profile)
             created = self.k8s.create(profiles_path(self.namespace), profile)
 
         return self.respond(self.summarise(created), 201)
@@ -1644,7 +1954,7 @@ class AdminApi:
         one to an admin, a member's own to them. ``builtInResources`` says
         whether the chart gives every container a memory limit
         (``profileDefaults.builtInResources``): only without, a container
-        may have none.
+        may have none. Its ``forwards`` are ``forwards_view``'s.
         """
         user = self.require("full")
         profile = self.own_profile(user, name)
@@ -1673,6 +1983,7 @@ class AdminApi:
                 "allowlist": entries,
                 "lan": self.lan_view(profile),
                 "access": self.vscode_access(profile),
+                "forwards": self.forwards_view(profile),
                 "requests": requests,
                 "builtInResources": manifests.built_in_resources(self.defaults),
                 "version": profile["metadata"].get("generation"),
@@ -2121,6 +2432,31 @@ class AdminApi:
 
         raise HttpError(409, "the profile changed meanwhile; try again")  # pragma: no cover
 
+    def edit_forwards(self, name: str):
+        """
+        One edit of a profile's forwards (``forward_edit``): ``add`` one
+        with its ``name`` and ``port`` (one it has already is moved to the
+        port), ``remove`` one of its own, or switch one every profile has
+        ``disable`` (off) or ``enable`` (back on).
+
+        A forward is an admin's to give: it publishes a server in the
+        sandbox, with no token, to whoever reaches its host, a way in that
+        the allowlist doesn't cover. A member is refused (403), even on a
+        profile of theirs; they see its forwards on its page.
+
+        The edit goes into the profile's ``spec.forwards``. The operator
+        makes the forward's Ingress, at the host the chart's
+        forwardHostTemplate makes of its name and the profile's; nothing
+        restarts.
+        """
+        self.require_admin()
+        self.get_profile(name)
+
+        op, forward, port = self.check_forward_op(self.body(), FORWARD_OPS)
+        changed, message = self.patch_forwards(name, op, forward, port)
+
+        return self.respond({"changed": changed, "message": message})
+
     def bulk_allowlist(self):
         """
         One allowlist edit applied to every profile, reported per profile.
@@ -2138,6 +2474,147 @@ class AdminApi:
                 results[name] = f"error: {error}"
 
         return self.respond(results)
+
+    def shared_view(self):
+        """
+        The cluster's shared list, as the All forwards page shows it: its
+        ``forwards`` (``{name, port}``, in their order), the chart's
+        (``chartForwards``), which come before them, and ``problem``: what
+        keeps a part of the ConfigMap from being read (``""`` when nothing
+        does). Admins only, as only they change it.
+        """
+        self.require_admin()
+        listed = shared.read(self.k8s, self.namespace)
+
+        def entries(value: object) -> list[dict]:
+            return [{"name": item["name"], "port": item["port"]} for item in manifests.forward_entries(value)]
+
+        return self.respond(
+            {
+                "forwards": entries(listed.forwards),
+                "chartForwards": entries(self.chart_defaults.get("forwards")),
+                "problem": listed.problem,
+            }
+        )
+
+    def edit_shared_forwards(self):
+        """
+        Add a forward to the cluster's shared list (``op`` add, with its
+        ``name`` and ``port``; one it has is moved to the port), or take one
+        away (``op`` remove): every profile has it, those made later too,
+        unless it switches it off. Admins only.
+
+        The forward itself is checked first: its name, its port, and its
+        host for the shortest name a profile can have. Whether a profile's
+        host for it is a host name, and nobody else's, is that profile's:
+        one it isn't served on says why in its status, and in the answer's
+        ``profiles``, which says for each profile where it is served. Every
+        profile is reconciled at once (``on_shared_change``).
+        """
+        self.require_admin()
+        op, forward, port = self.check_forward_op(self.body(), SHARED_FORWARD_OPS)
+
+        if op == "add":
+            host, problem = manifests.templated_host(self.forward_template(), "a", forward)
+            if problem:
+                raise HttpError(
+                    400,
+                    f"name: this cluster's host for forward {forward} would be {host} even for a profile called a, "
+                    f"which isn't a host name ({problem}); choose a shorter name",
+                )
+
+        for attempt in range(PATCH_RETRIES):
+            listed = shared.read(self.k8s, self.namespace)
+
+            updated, message = self.shared_forward_edit(op, forward, port, listed.forwards)
+            if updated is None:
+                return self.respond({"changed": False, "message": message})
+
+            try:
+                shared.write(self.k8s, self.namespace, dataclasses.replace(listed, forwards=updated))
+                break
+            except ApiError as error:
+                if not shared.is_conflict(error) or attempt == PATCH_RETRIES - 1:
+                    raise
+
+        self.forget_shared()
+        if self.on_shared_change:
+            self.on_shared_change()
+
+        served = self.shared_forward_results(forward) if op == "add" else {}
+        return self.respond({"changed": True, "message": message, "profiles": served})
+
+    @staticmethod
+    def shared_forward_edit(
+        op: str,
+        forward: str,
+        port: Optional[int],
+        forwards: list[dict],
+    ) -> tuple[Optional[list[dict]], str]:
+        """
+        The cluster's shared forwards after one edit, and what to say about
+        it; ``None`` instead of the list when nothing changes.
+        """
+        listed = manifests.forward_entries(forwards)
+        existing = next((item for item in listed if item["name"] == forward), None)
+        others = [{"name": item["name"], "port": item["port"]} for item in listed if item["name"] != forward]
+
+        if op == "remove":
+            if existing is None:
+                raise HttpError(400, f"{forward} isn't one of the shared forwards")
+
+            return others, f"removed shared forward {forward}"
+
+        if existing and manifests.forward_port(existing["port"]) == port:
+            return None, f"shared forward {forward} is already on port {port}"
+
+        # One that is there keeps its place in the list; a new one goes last.
+        entry = {"name": forward, "port": port}
+        if existing:
+            updated = [
+                entry if item["name"] == forward else {"name": item["name"], "port": item["port"]} for item in listed
+            ]
+            return updated, f"shared forward {forward} moved to port {port}"
+
+        if len(listed) >= MAX_FORWARDS:
+            raise HttpError(400, f"the cluster has at most {MAX_FORWARDS} shared forwards; remove one first")
+
+        return [*others, entry], f"added shared forward {forward} on port {port}"
+
+    def shared_forward_results(self, forward: str) -> dict[str, str]:
+        """
+        Where the shared forward called *forward* is served now, by profile,
+        as the operator decides it: its address, ``on its own port …`` for a
+        profile that gives it another port, ``switched off``, or ``not
+        served: …`` and why.
+        """
+        profiles = self.k8s.list(profiles_path(self.namespace))
+        ingress_api = manifests.OPTIONAL_KINDS["Ingress"]
+        ingresses = self.k8s.list(manifests.collection_path(self.namespace, ingress_api, "Ingress"))
+        results = {}
+
+        for profile in profiles:
+            forwards = manifests.effective_forwards(profile, self.defaults)
+            state = next((item for item in forwards if item["name"] == forward), None)
+            if state is None:
+                continue
+
+            name = profile["metadata"]["name"]
+            if not state["enabled"]:
+                results[name] = "switched off on this profile"
+                continue
+
+            taken = manifests.taken_hosts(profile, profiles, self.defaults, ingresses)
+            state = manifests.forward_states([state], taken)[0]
+
+            if state["problem"]:
+                results[name] = f"not served: {state['problem']}"
+            elif state["inheritedPort"] is not None:
+                results[name] = f"https://{state['host']}/ (on its own port {state['port']})"
+            else:
+                results[name] = f"https://{state['host']}/"
+
+        return results
 
     def blocked_traffic(self, name: str):
         """
@@ -2383,6 +2860,7 @@ def create_app(
     approvals: Optional[Approvals] = None,
     mailer: Optional[Mailer] = None,
     portal_url: str = "",
+    on_shared_change: Optional[Callable[[], None]] = None,
 ) -> Flask:
     """
     The admin's Flask app.
@@ -2396,6 +2874,10 @@ def create_app(
     *approvals* says otherwise; *mailer* emails the admins about new ones
     (none without), with links into the portal at *portal_url* (its address
     as the admins open it, ``https://admin.example.com``).
+    *on_shared_change* is called after a write of the cluster's shared list,
+    which reaches every profile: the operator, in the same process,
+    reconciles all of them (``Operator.resync_all``); without it, its next
+    resync does.
     """
     api = AdminApi(
         k8s,
@@ -2410,5 +2892,6 @@ def create_app(
         mailer=mailer or Mailer(None),
         portal_url=portal_url,
         resolve=resolve,
+        on_shared_change=on_shared_change,
     )
     return api.app

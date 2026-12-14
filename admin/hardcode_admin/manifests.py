@@ -4,7 +4,9 @@ The Kubernetes objects one Profile turns into.
 They have the same shape as the Compose stack: a VS Code container pod (VS Code, with a
 rootless Docker daemon beside it), squid, the filtering CoreDNS, and
 NetworkPolicies that leave the VS Code container no way out but through that squid and
-that DNS.
+that DNS. In place of the gateway: an Ingress for VS Code, and one for each
+of the profile's forwards (a port of the VS Code pod), through a Service of
+their own.
 """
 
 from __future__ import annotations
@@ -25,6 +27,13 @@ VERSION = "v1alpha1"
 API_VERSION = f"{GROUP}/{VERSION}"
 LABEL_PROFILE = f"{GROUP}/profile"
 LABEL_COMPONENT = f"{GROUP}/component"
+
+# On a forward's Ingress: the forward's name.
+LABEL_FORWARD = f"{GROUP}/forward"
+
+# Who made an object, as the label every one of the operator's carries says.
+MANAGED_BY = "app.kubernetes.io/managed-by"
+OPERATOR = "hardcode-operator"
 
 # On a pod template: the policy or token it was made with, so that a change
 # rolls the pods.
@@ -73,9 +82,14 @@ PLURALS = {
     "PersistentVolumeClaim": "persistentvolumeclaims",
 }
 
-# Kinds a profile may or may not have, depending on its spec. The operator
-# removes the ones that are no longer wanted.
-OPTIONAL_KINDS = ("Ingress", "NetworkPolicy")
+# Kinds a profile may or may not have, depending on its spec, by their API
+# version. The operator removes the ones that are no longer wanted. Of the
+# Services, only the forwards' ever is: the others are always wanted.
+OPTIONAL_KINDS = {
+    "Ingress": "networking.k8s.io/v1",
+    "NetworkPolicy": "networking.k8s.io/v1",
+    "Service": "v1",
+}
 
 CLAIMS = ("home", "shared", "docker-data")
 
@@ -86,9 +100,29 @@ HOST_PATTERN = re.compile(rf"^{HOST_LABEL}(\.{HOST_LABEL})+$")
 HOST_LABEL_MAX = 63
 HOST_MAX = 253
 
-# The one placeholder of the chart's profileDefaults.vscodeHostTemplate: the
-# profile's name.
+# The placeholders of the chart's host templates: the profile's name, in
+# profileDefaults.vscodeHostTemplate and .forwardHostTemplate, and the
+# forward's, in the second.
 HOST_TEMPLATE_NAME = "{name}"
+HOST_TEMPLATE_FORWARD = "{forward}"
+
+# A forward's name: a DNS label that starts with a letter, so that it keeps
+# clear of the hosts other tools make of port numbers. The CRD has the same
+# pattern for spec.forwards, and the chart for profileDefaults.forwards.
+FORWARD_NAME = re.compile(r"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
+FORWARD_NAME_RULE = "a-z, 0-9 and -, up to 63 characters, starting with a letter and not ending in -"
+
+# The ports of the VS Code pod that are its own already, and whose they are:
+# no forward may have one.
+RESERVED_PORTS = {8000: "VS Code's own", 2376: "the Docker daemon's TLS API"}
+
+# Why a profile's forwards aren't served: the cluster serves none.
+FORWARDS_OFF = "this cluster serves no forwards (the chart's profileDefaults.forwardHostTemplate is empty)"
+
+# Where the chart's profileDefaults, as the operator and the admin pass them
+# around, carry the cluster's shared list (shared.with_shared): what every
+# profile inherits besides the chart's.
+SHARED = "shared"
 
 # Squid's private networks to stay out of, unless the chart says otherwise:
 # RFC 1918, shared address space, link-local (cloud metadata) and loopback.
@@ -240,6 +274,24 @@ class Names:
         """
         return f"{self.vscode}-0"
 
+    @property
+    def forwards(self) -> str:
+        """
+        The Service the forwards' Ingresses send to: the forward ports of
+        the VS Code pod.
+        """
+        return f"{self.profile}-forwards"
+
+    def forward(self, name: str) -> str:
+        """
+        One forward's Ingress. The dot keeps the names apart: no profile or
+        forward name has one, so ``a-forward.vscode`` is only ever profile
+        a's forward vscode. With a dash, ``a-forward-vscode`` would also be
+        profile ``a-forward``'s VS Code Ingress, and ``a-forward-forward-b``
+        both a's forward ``forward-b`` and ``a-forward``'s forward ``b``.
+        """
+        return f"{self.profile}-forward.{name}"
+
     def pvc(self, claim: str) -> str:
         """
         The PVC a StatefulSet's claim template becomes for its one pod.
@@ -356,13 +408,14 @@ def host_problem(host: str) -> str:
     return ""
 
 
-def templated_host(template: str, name: str) -> tuple[str, str]:
+def templated_host(template: str, name: str, forward: str = "") -> tuple[str, str]:
     """
-    The host the chart's vscodeHostTemplate gives a profile called *name*,
-    and what keeps it from being a host name (``host_problem``; empty when
-    nothing does).
+    The host one of the chart's host templates gives a profile called
+    *name* (vscodeHostTemplate), or its forward called *forward*
+    (forwardHostTemplate), and what keeps it from being a host name
+    (``host_problem``; empty when nothing does).
     """
-    host = template.replace(HOST_TEMPLATE_NAME, name)
+    host = template.replace(HOST_TEMPLATE_NAME, name).replace(HOST_TEMPLATE_FORWARD, forward)
 
     return host, host_problem(host)
 
@@ -400,6 +453,260 @@ def vscode_host(profile: dict, defaults: Optional[dict] = None) -> tuple[str, st
         return host, f"its own vscodeHost {own} is ignored: the chart's vscodeHostTemplate gives it {host}"
 
     return host, ""
+
+
+def forward_port(value: Any) -> Optional[int]:
+    """
+    A forward's port as a number, from a spec (an integer, or a whole
+    number as JSON may carry one) or a request (digits too); ``None`` for
+    anything that isn't a port from 1 to 65535.
+    """
+    port = None
+
+    if isinstance(value, bool):
+        port = None
+    elif isinstance(value, int):
+        port = value
+    elif isinstance(value, float) and value.is_integer():
+        port = int(value)
+    elif isinstance(value, str) and value.strip().isdigit():
+        port = int(value.strip())
+
+    if port is None or not 1 <= port <= 65535:
+        return None
+
+    return port
+
+
+def forward_entries(value: Any) -> list[dict]:
+    """
+    The entries of a list of forwards (the chart's, the cluster's shared
+    list, or a profile's spec), the first of each name: ``{name, port,
+    off}``, ``off`` being true for a profile's ``{name, enabled: false}``,
+    which switches an inherited forward off. (Not ``off: true``: YAML 1.1,
+    which kubectl and Helm read, takes an unquoted ``off`` key for
+    ``false``.) Anything that isn't an entry is left out. The port is as
+    given, for the status to quote.
+    """
+    entries: dict[str, dict] = {}
+
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+
+        name = str(item.get("name") or "")
+        entry = {"name": name, "port": item.get("port"), "off": item.get("enabled") is False}
+        entries.setdefault(name, entry)
+
+    return list(entries.values())
+
+
+def inherited_forwards(defaults: Optional[dict] = None) -> list[dict]:
+    """
+    The forwards every profile has, before its own: the chart's
+    (``profileDefaults.forwards``), then the cluster's shared list
+    (``SHARED``), whose entry for a name the chart has too gives that
+    forward its port, where the chart's has it in the list. Each is
+    ``{name, port, source}``, ``source`` being ``chart`` or ``shared``:
+    whichever gave it its port.
+    """
+    defaults = defaults or {}
+    shared = defaults.get(SHARED) or {}
+    inherited: dict[str, dict] = {}
+
+    for source, entries in (("chart", defaults.get("forwards")), ("shared", shared.get("forwards"))):
+        for entry in forward_entries(entries):
+            inherited[entry["name"]] = {"name": entry["name"], "port": entry["port"], "source": source}
+
+    return list(inherited.values())
+
+
+def _forward_problem(name: str, port: Any) -> str:
+    """
+    What keeps a forward from being served, whatever the cluster's hosts:
+    its name, or its port; empty when nothing does.
+    """
+    if not FORWARD_NAME.match(name):
+        return f"its name isn't a forward's name ({FORWARD_NAME_RULE})"
+
+    number = forward_port(port)
+    if number is None:
+        return f"its port {port} isn't a number from 1 to 65535"
+    if number in RESERVED_PORTS:
+        return f"port {number} is {RESERVED_PORTS[number]}"
+
+    return ""
+
+
+def effective_forwards(profile: dict, defaults: Optional[dict] = None) -> list[dict]:
+    """
+    A profile's forwards: those every profile has (``inherited_forwards``:
+    the chart's, then the cluster's shared list), each on the port of the
+    profile's own entry of the same name when it has one, or switched off
+    by its ``{name, enabled: false}``; then the profile's others
+    (``spec.forwards``), in their order. A later entry with the same name
+    gives the forward its port.
+
+    Each has its ``name``, ``port``, ``source`` (``chart``, ``shared``, or
+    ``profile`` for one of the profile's own), ``inheritedPort`` (the port
+    the profile's entry replaces; ``None`` when it replaces none),
+    ``enabled`` (false when the profile switched it off), ``host`` (what
+    the chart's forwardHostTemplate makes of it; empty while the cluster
+    has none, or for a forward that isn't served) and ``problem``: why it
+    can't be served (its name, its port, or a host that isn't a host
+    name), empty when nothing keeps it from it. Whether another profile has
+    its host already is ``taken_hosts``' to say.
+    """
+    defaults = defaults or {}
+    name = (profile.get("metadata") or {}).get("name", "")
+    template = str(defaults.get("forwardHostTemplate") or "")
+
+    inherited = inherited_forwards(defaults)
+    inherited_names = {entry["name"] for entry in inherited}
+    own = forward_entries((profile.get("spec") or {}).get("forwards"))
+    own_by_name = {entry["name"]: entry for entry in own}
+
+    # Those every profile has first, each moved or switched off by the
+    # profile's entry of its name, then the profile's others. A profile's
+    # "enabled: false" for a forward nobody gives it switches nothing off.
+    merged = []
+    for entry in inherited:
+        mine = own_by_name.get(entry["name"])
+
+        if mine and mine["off"]:
+            merged.append({**entry, "inheritedPort": None, "enabled": False})
+        elif mine:
+            merged.append({**entry, "port": mine["port"], "inheritedPort": entry["port"], "enabled": True})
+        else:
+            merged.append({**entry, "inheritedPort": None, "enabled": True})
+
+    for entry in own:
+        if entry["name"] not in inherited_names and not entry["off"]:
+            merged.append(
+                {
+                    "name": entry["name"],
+                    "port": entry["port"],
+                    "source": "profile",
+                    "inheritedPort": None,
+                    "enabled": True,
+                }
+            )
+
+    forwards = []
+    for entry in merged:
+        problem = ""
+        host = ""
+
+        if entry["enabled"]:
+            problem = _forward_problem(entry["name"], entry["port"])
+
+        if entry["enabled"] and template and not problem:
+            host, wrong = templated_host(template, name, entry["name"])
+            if wrong:
+                problem = f"the chart's forwardHostTemplate makes {host} of it, which isn't a host name ({wrong})"
+
+        port = forward_port(entry["port"])
+        forwards.append({**entry, "port": entry["port"] if port is None else port, "host": host, "problem": problem})
+
+    return forwards
+
+
+def profile_order(profile: dict) -> tuple[str, str]:
+    """
+    Where a profile comes among the namespace's: by when it was made, then
+    by name. Of two forwards with the same host, the earlier profile's has
+    it.
+    """
+    metadata = profile.get("metadata") or {}
+
+    return str(metadata.get("creationTimestamp") or ""), str(metadata.get("name") or "")
+
+
+def taken_hosts(
+    profile: dict,
+    profiles: list[dict],
+    defaults: Optional[dict],
+    ingresses: list[dict],
+    all_forwards: bool = False,
+) -> dict[str, str]:
+    """
+    The hosts *profile*'s forwards can't have, each with whose it is, in
+    words that finish "… is already": the host of every Ingress in the
+    namespace that isn't the operator's (the admin's own, say), every VS
+    Code host (the profile's own included), and the forward hosts of every
+    profile made before it (``profile_order``), or with *all_forwards* of
+    every other profile, as the admin API refuses one someone has.
+
+    A VS Code host is never a forward's, whichever profile is older: an
+    Ingress controller may send the requests for a host to either of two
+    Ingresses that have it, and a VS Code address carries its token. The
+    profiles being deleted (*profiles* is the namespace's, as listed) are
+    left out.
+    """
+    name = profile["metadata"]["name"]
+    here = profile_order(profile)
+    taken: dict[str, str] = {}
+
+    # Somebody else's Ingresses first: the operator's own are the profiles'.
+    for ingress in ingresses:
+        metadata = ingress.get("metadata") or {}
+        if (metadata.get("labels") or {}).get(MANAGED_BY) == OPERATOR:
+            continue
+
+        for rule in (ingress.get("spec") or {}).get("rules") or []:
+            if rule.get("host"):
+                taken.setdefault(rule["host"], f"the host of the Ingress {metadata.get('name', '')}")
+
+    others = [
+        other
+        for other in profiles
+        if other["metadata"]["name"] != name and not other["metadata"].get("deletionTimestamp")
+    ]
+
+    own_host, _ = vscode_host(profile, defaults)
+    if own_host:
+        taken.setdefault(own_host, "this profile's VS Code host")
+
+    for other in others:
+        host, _ = vscode_host(other, defaults)
+        if host:
+            taken.setdefault(host, f"profile {other['metadata']['name']}'s VS Code host")
+
+    for other in sorted(others, key=profile_order):
+        if not all_forwards and profile_order(other) >= here:
+            continue
+
+        for forward in effective_forwards(other, defaults):
+            if forward["host"] and not forward["problem"]:
+                whose = f"the host of profile {other['metadata']['name']}'s forward {forward['name']}"
+                taken.setdefault(forward["host"], whose)
+
+    return taken
+
+
+def forward_states(forwards: list[dict], taken: dict[str, str]) -> list[dict]:
+    """
+    *forwards* (``effective_forwards``) with ``problem`` saying, too, when
+    another has a forward's host already (*taken*, ``taken_hosts``).
+    """
+    states = []
+
+    for forward in forwards:
+        problem = forward["problem"]
+        if not problem and forward["host"] in taken:
+            problem = f"{forward['host']} is already {taken[forward['host']]}"
+
+        states.append({**forward, "problem": problem})
+
+    return states
+
+
+def served_forwards(forwards: list[dict], taken: dict[str, str]) -> list[dict]:
+    """
+    The forwards that get an Ingress: those with a host, nothing keeping
+    them from being served, and a host nobody else has (*taken*).
+    """
+    return [forward for forward in forward_states(forwards, taken) if forward["host"] and not forward["problem"]]
 
 
 def effective_languages(spec: dict, defaults: Optional[dict] = None) -> list[str]:
@@ -522,7 +829,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
 
     ``vscodeHost`` is the host its Ingress gets, from the chart's template
     when there is one (``vscode_host``), and ``vscodeHostNote`` what its
-    status says about that.
+    status says about that. ``forwards`` are its forwards
+    (``effective_forwards``), and ``networkPolicy.ingressFrom`` the peers
+    that may reach its VS Code pod, which only the chart sets (empty:
+    anywhere).
     """
     spec = profile.get("spec") or {}
     own_resources = built_in_resources(defaults)
@@ -551,6 +861,11 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     pins = effective_pins(own_allowlist, internal_ranges, lan_config)
     ignored = {pin["name"]: pin["ignored"] for pin in pins if pin["ignored"]}
     vscode_host_name, vscode_host_note = vscode_host(profile, defaults)
+
+    # Who may reach the VS Code pod is the chart's alone, as the CRD has no
+    # field for it. A list that isn't one is passed on as it is: the API
+    # server refuses the policy, rather than the pod being left open.
+    ingress_from = ((defaults or {}).get("networkPolicy") or {}).get("ingressFrom") or []
 
     return {
         "image": pick("image", fallback="hardcode-vscode:latest"),
@@ -598,10 +913,12 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "vscodeHost": vscode_host_name,
         "vscodeHostNote": vscode_host_note,
         "vscodeToken": spec.get("vscodeToken") or "",
+        "forwards": effective_forwards(profile, defaults),
         "networkPolicy": {
             "enabled": pick("networkPolicy", "enabled", fallback=True),
             "squidEgressCIDR": pick("networkPolicy", "squidEgressCIDR", fallback="0.0.0.0/0"),
             "squidEgressExcept": pick("networkPolicy", "squidEgressExcept", fallback=list(PRIVATE_RANGES)),
+            "ingressFrom": copy.deepcopy(ingress_from),
         },
     }
 
@@ -754,6 +1071,22 @@ class _Build:
     @property
     def dns_ip(self) -> Optional[str]:
         return self.ctx.get("dnsClusterIP")
+
+    @property
+    def forwards(self) -> list[dict]:
+        """
+        The forwards that get an Ingress: those whose host nobody else has
+        (the operator's ``takenHosts``; nobody's without them).
+        """
+        return served_forwards(self.spec["forwards"], self.ctx.get("takenHosts") or {})
+
+    @property
+    def forward_ports(self) -> list[int]:
+        """
+        The ports of the VS Code pod the forwards reach, each once: two
+        forwards may name the same port.
+        """
+        return list(dict.fromkeys(forward["port"] for forward in self.forwards))
 
     def meta(self, name: str, component: str) -> dict:
         return meta(self.profile, name, component)
@@ -995,6 +1328,34 @@ def _vscode_service(build: _Build) -> dict:
             "type": "ClusterIP",
             "selector": build.selector("vscode"),
             "ports": [{"name": "vscode", "port": 8000, "targetPort": "vscode"}],
+        },
+    }
+
+
+def _forwards_service(build: _Build) -> Optional[dict]:
+    """
+    The forwards' Service, while the profile has a forward to serve: each
+    forward port of the VS Code pod, as it is. A server in the VS Code
+    container and a port Docker publishes (``docker run -p``, which
+    rootlesskit's port driver opens in the pod) are both ports of the pod,
+    which its containers share. The ports aren't declared on the
+    containers, so that a forward never changes the pod, nor restarts it.
+    """
+    ports = build.forward_ports
+    if not ports:
+        return None
+
+    # A Service's port names are at most 15 characters: forward-65535 is 13.
+    return {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": build.meta(build.names.forwards, "forwards"),
+        "spec": {
+            "type": "ClusterIP",
+            "selector": build.selector("vscode"),
+            "ports": [
+                {"name": f"forward-{port}", "port": port, "targetPort": port, "protocol": "TCP"} for port in ports
+            ],
         },
     }
 
@@ -1248,6 +1609,53 @@ def _vscode_statefulset(build: _Build) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class _Route:
+    """
+    What one Ingress serves: its name and component, its host, the Service
+    and port it sends to, and the annotations and TLS Secret it gets.
+    """
+
+    name: str
+    component: str
+    host: str
+    service: str
+    port: int
+    annotations: dict
+    tls_secret: str
+
+
+def _ingress_for(build: _Build, route: _Route) -> dict:
+    """
+    An Ingress of the profile's: one host, everything under it to one port
+    of one Service, with the chart's Ingress class.
+    """
+    backend = {"service": {"name": route.service, "port": {"number": route.port}}}
+    spec: dict = {
+        "rules": [
+            {
+                "host": route.host,
+                "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": backend}]},
+            }
+        ]
+    }
+
+    if build.defaults.get("ingressClassName"):
+        spec["ingressClassName"] = build.defaults["ingressClassName"]
+    if route.tls_secret:
+        spec["tls"] = [{"secretName": route.tls_secret, "hosts": [route.host]}]
+
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "Ingress",
+        "metadata": {
+            **build.meta(route.name, route.component),
+            "annotations": copy.deepcopy(route.annotations),
+        },
+        "spec": spec,
+    }
+
+
 def _ingress(build: _Build) -> Optional[dict]:
     """
     The VS Code container's Ingress, when the profile has a host name for it.
@@ -1257,30 +1665,49 @@ def _ingress(build: _Build) -> Optional[dict]:
         return None
 
     defaults = build.defaults
-    backend = {"service": {"name": build.names.vscode, "port": {"number": 8000}}}
-    spec: dict = {
-        "rules": [
-            {
-                "host": host,
-                "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": backend}]},
-            }
-        ]
-    }
+    route = _Route(
+        name=build.names.vscode,
+        component="ingress",
+        host=host,
+        service=build.names.vscode,
+        port=8000,
+        annotations=defaults.get("ingressAnnotations") or {},
+        tls_secret=defaults.get("ingressTLSSecret") or "",
+    )
 
-    if defaults.get("ingressClassName"):
-        spec["ingressClassName"] = defaults["ingressClassName"]
-    if defaults.get("ingressTLSSecret"):
-        spec["tls"] = [{"secretName": defaults["ingressTLSSecret"], "hosts": [host]}]
+    return _ingress_for(build, route)
 
-    return {
-        "apiVersion": "networking.k8s.io/v1",
-        "kind": "Ingress",
-        "metadata": {
-            **build.meta(build.names.vscode, "ingress"),
-            "annotations": defaults.get("ingressAnnotations") or {},
-        },
-        "spec": spec,
-    }
+
+def _forward_ingresses(build: _Build) -> list[dict]:
+    """
+    An Ingress for each forward served: one each, so that one the API
+    server refuses doesn't take the others with it, and each has its host
+    alone in its TLS block. Forwards often sit under another wildcard
+    certificate than the VS Code hosts, and may be meant to have other
+    annotations: the chart's forwardIngressAnnotations and
+    forwardIngressTLSSecret, or, without them, the VS Code Ingress's.
+    """
+    defaults = build.defaults
+    annotations = defaults.get("forwardIngressAnnotations") or defaults.get("ingressAnnotations") or {}
+    tls_secret = defaults.get("forwardIngressTLSSecret") or defaults.get("ingressTLSSecret") or ""
+
+    ingresses = []
+    for forward in build.forwards:
+        route = _Route(
+            name=build.names.forward(forward["name"]),
+            component="forward",
+            host=forward["host"],
+            service=build.names.forwards,
+            port=forward["port"],
+            annotations=annotations,
+            tls_secret=tls_secret,
+        )
+
+        ingress = _ingress_for(build, route)
+        ingress["metadata"]["labels"][LABEL_FORWARD] = forward["name"]
+        ingresses.append(ingress)
+
+    return ingresses
 
 
 def _network_policies(build: _Build) -> list[dict]:
@@ -1288,13 +1715,27 @@ def _network_policies(build: _Build) -> list[dict]:
     The isolation: the VS Code container may talk to its squid and its DNS and nothing
     else; squid may reach the internet but not private networks; the DNS
     filter may talk to the cluster's DNS.
+
+    The VS Code pod may be reached on VS Code's port and on the ports its
+    forwards serve, from the chart's ``networkPolicy.ingressFrom`` peers
+    (the ingress controller's namespace, say), or from anywhere without
+    them. A forward's server has no token of its own, and a dev server
+    seldom has any sign-in: without peers, every pod in the cluster can
+    reach it.
     """
     if not build.spec["networkPolicy"]["enabled"]:
         return []
 
-    egress_settings = build.spec["networkPolicy"]
+    settings = build.spec["networkPolicy"]
     dns_ports = [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]
     proxy_port = [{"port": 3128, "protocol": "TCP"}]
+
+    # What reaches the VS Code pod: VS Code, and the forwards served, from
+    # the chart's peers when it names any (no "from" is anywhere).
+    served_ports = [8000, *build.forward_ports]
+    reaching_vscode: dict = {"ports": [{"port": port, "protocol": "TCP"} for port in served_ports]}
+    if settings["ingressFrom"]:
+        reaching_vscode["from"] = copy.deepcopy(settings["ingressFrom"])
 
     def policy(name: str, component: str, rules: dict) -> dict:
         return {
@@ -1312,7 +1753,7 @@ def _network_policies(build: _Build) -> list[dict]:
         build.names.vscode,
         "vscode",
         {
-            "ingress": [{"ports": [{"port": 8000, "protocol": "TCP"}]}],
+            "ingress": [reaching_vscode],
             "egress": [
                 {"to": [build.pods_of("squid")], "ports": proxy_port},
                 {"to": [build.pods_of("coredns")], "ports": dns_ports},
@@ -1320,7 +1761,7 @@ def _network_policies(build: _Build) -> list[dict]:
         },
     )
 
-    internet = {"cidr": egress_settings["squidEgressCIDR"], "except": egress_settings["squidEgressExcept"]}
+    internet = {"cidr": settings["squidEgressCIDR"], "except": settings["squidEgressExcept"]}
     cluster_dns = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}
     squid = policy(
         build.names.squid,
@@ -1432,7 +1873,8 @@ def render(profile: dict, defaults: Optional[dict], ctx: dict) -> list[dict]:
     (absent the first time, so Kubernetes allocates one), ``caCert``,
     ``allowlistHash`` and ``tokenHash`` (changes roll the pods), and
     ``existingClaims`` (the current StatefulSet's claim templates, which are
-    immutable, when there is one).
+    immutable, when there is one), and ``takenHosts``: the hosts its
+    forwards can't have (``taken_hosts``; none without).
     """
     build = _Build(
         profile=profile,
@@ -1448,10 +1890,14 @@ def render(profile: dict, defaults: Optional[dict], ctx: dict) -> list[dict]:
     policies = _network_policies(build)
     workloads = [_squid_deployment(build), _coredns_deployment(build), _vscode_statefulset(build)]
 
+    forwards_service = _forwards_service(build)
+    if forwards_service:
+        services.append(forwards_service)
+
     ingress = _ingress(build)
-    exposure = [ingress] if ingress else []
+    exposure = ([ingress] if ingress else []) + _forward_ingresses(build)
 
     # Configuration, then services, then the policies that isolate the pods,
-    # and only then the pods themselves. The Ingress, the one thing that can
-    # be refused for reasons of its own, comes last.
+    # and only then the pods themselves. The Ingresses, the one thing that
+    # can be refused for reasons of their own, come last.
     return configs + services + policies + workloads + exposure

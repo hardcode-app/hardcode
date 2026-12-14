@@ -8,6 +8,7 @@ signing out.
 """
 
 import base64
+import dataclasses
 import json
 import threading
 import time
@@ -15,13 +16,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hardcode_admin import manifests, operator, totp, web
-from hardcode_admin.auth import ADMIN, Sessions, StoreConflict, Users
+from hardcode_admin import manifests, operator, shared, totp, web
+from hardcode_admin.auth import ADMIN, MEMBER, Sessions, StoreConflict, Users
 from hardcode_admin.web import (
     ACCOUNT_CODE_ATTEMPTS,
     MAX_BODY_BYTES,
     MAX_CODE_ATTEMPTS,
     MAX_EXTENSIONS,
+    MAX_FORWARDS,
     MAX_PACKAGES,
     SecretStore,
     create_app,
@@ -48,6 +50,9 @@ ROOT = "root@example.com"
 ROOT_PASSWORD = "bootstrap-password"
 SECOND = "second@example.com"
 SECOND_PASSWORD = "a-long-enough-password"
+
+# The chart's forwardHostTemplate.
+FORWARD_TEMPLATE = "{forward}-{name}.dev.example.com"
 
 
 class WebTests(unittest.TestCase):
@@ -162,6 +167,7 @@ class WebTests(unittest.TestCase):
                 "rights": None,
                 "mail": False,
                 "vscodeHostTemplate": "",
+                "forwardHostTemplate": "",
             },
         )
 
@@ -1045,6 +1051,304 @@ class WebTests(unittest.TestCase):
         """
         return self.client.patch("/api/profiles/team-a", json={"memoryLimit": asked})
 
+    # -- forwards --------------------------------------------------------------
+
+    def forward(self, name, op, forward, port=None, client=None):
+        """
+        One forward edit of a profile's.
+        """
+        return (client or self.client).post(
+            f"/api/profiles/{name}/forwards", json={"op": op, "name": forward, "port": port}
+        )
+
+    def shown_forwards(self, name, client=None):
+        """
+        A profile's forwards, as its page shows them: name, port, source and URL.
+        """
+        forwards = (client or self.client).get(f"/api/profiles/{name}").json["forwards"]
+
+        return [(forward["name"], forward["port"], forward["source"], forward["url"]) for forward in forwards]
+
+    def test_forwards_are_added_moved_and_removed(self):
+        self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE, forwards=[{"name": "app", "port": 3000}])
+        self.assertEqual(self.client.get("/api/me").json["forwardHostTemplate"], FORWARD_TEMPLATE)
+
+        added = self.forward("team-a", "add", "django", 9000)
+        self.assertEqual(
+            added.json,
+            {"changed": True, "message": "added forward django on port 9000: https://django-team-a.dev.example.com/"},
+        )
+        self.assertEqual(self.stored_spec("team-a")["forwards"], [{"name": "django", "port": 9000}])
+        self.assertEqual(
+            self.shown_forwards("team-a"),
+            [
+                ("app", 3000, "chart", "https://app-team-a.dev.example.com/"),
+                ("django", 9000, "profile", "https://django-team-a.dev.example.com/"),
+            ],
+        )
+
+        shown = self.client.get("/api/profiles/team-a").json["forwards"][1]
+        self.assertEqual(shown["portForward"], "kubectl -n test port-forward pod/team-a-vscode-0 9000:9000")
+        self.assertEqual(shown["problem"], "")
+
+        # The same again changes nothing; another port moves it.
+        self.assertEqual(self.forward("team-a", "add", "django", 9000).json["changed"], False)
+        self.assertEqual(self.forward("team-a", "add", "django", "9001").json["changed"], True, "digits will do")
+        self.assertEqual(self.stored_spec("team-a")["forwards"], [{"name": "django", "port": 9001}])
+
+        # The chart's forward is moved by an entry of the profile's own, and
+        # back by taking it away; it can't be removed, but it can be
+        # switched off, and back on.
+        self.forward("team-a", "add", "app", 3001)
+        self.assertEqual(
+            self.shown_forwards("team-a")[0], ("app", 3001, "chart", "https://app-team-a.dev.example.com/")
+        )
+        back = self.forward("team-a", "remove", "app")
+        self.assertEqual(
+            back.json["message"], "forward app is back on port 3000 (the chart's profileDefaults.forwards)"
+        )
+        self.assertEqual(self.stored_spec("team-a")["forwards"], [{"name": "django", "port": 9001}])
+
+        refused = self.forward("team-a", "remove", "app")
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn(
+            "app comes with every profile (the chart's profileDefaults.forwards): switch it off", refused.json["error"]
+        )
+
+        self.assertEqual(self.forward("team-a", "disable", "app").json["message"], "switched forward app off")
+        self.assertEqual(self.stored_spec("team-a")["forwards"][-1], {"name": "app", "enabled": False})
+        self.assertEqual(self.shown_forwards("team-a")[0], ("app", 3000, "chart", ""), "not served")
+        self.assertEqual(self.forward("team-a", "disable", "app").json["changed"], False)
+        self.assertEqual(self.forward("team-a", "enable", "app").json["changed"], True)
+        self.assertEqual(
+            self.shown_forwards("team-a")[0], ("app", 3000, "chart", "https://app-team-a.dev.example.com/")
+        )
+
+        own = self.forward("team-a", "disable", "django")
+        self.assertEqual((own.status_code, own.json["error"]), (400, "django is this profile's own: remove it instead"))
+
+        self.assertEqual(self.forward("team-a", "remove", "django").json["changed"], True)
+        self.assertNotIn("forwards", self.stored_spec("team-a"), "no forwards of its own")
+        self.assertEqual(self.forward("team-a", "remove", "django").status_code, 400)
+
+        # Nothing a forward changes restarts anything.
+        self.assertNotIn("restarts", self.forward("team-a", "add", "web", 3000).json)
+
+    def test_forwards_are_checked(self):
+        self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE, vscodeHostTemplate="hardcode-{name}.dev.example.com")
+
+        refusals = {
+            ("add", "django", 8000): "port: 8000 is VS Code's own",
+            ("add", "django", 2376): "port: 2376 is the Docker daemon's TLS API",
+            ("add", "django", 0): "port: a number from 1 to 65535",
+            ("add", "django", 70000): "port: a number from 1 to 65535",
+            ("add", "django", "http"): "port: a number from 1 to 65535",
+            ("add", "9lives", 9000): f"name: {manifests.FORWARD_NAME_RULE}",
+            ("add", "web_app", 9000): f"name: {manifests.FORWARD_NAME_RULE}",
+            ("bogus", "django", 9000): "op must be add, remove, enable or disable",
+        }
+        for (op, name, port), error in refusals.items():
+            response = self.forward("team-a", op, name, port)
+            self.assertEqual((response.status_code, response.json["error"]), (400, error), (op, name, port))
+
+        # A host that isn't one: its first part would be 64 characters.
+        too_long = self.forward("team-a", "add", "x" * 57, 9000)
+        self.assertEqual(too_long.status_code, 400)
+        self.assertIn(f"would be {'x' * 57}-team-a.dev.example.com, which isn't a host name", too_long.json["error"])
+
+        # A host that is somebody's: a VS Code host, this profile's own or
+        # another's, or another profile's forward, whichever is older.
+        self.assertIn(
+            "hardcode-team-a.dev.example.com is already this profile's VS Code host",
+            self.forward("team-a", "add", "hardcode", 9000).json["error"],
+        )
+
+        self.client.post("/api/profiles", json={"name": "b-c"})
+        self.client.post("/api/profiles", json={"name": "c"})
+        self.assertEqual(self.forward("b-c", "add", "a", 3000).status_code, 200)
+
+        taken = self.forward("c", "add", "a-b", 4000)
+        self.assertEqual(taken.status_code, 409)
+        self.assertEqual(
+            taken.json["error"],
+            "name: a-b-c.dev.example.com is already the host of profile b-c's forward a; choose another name",
+        )
+
+        self.assertEqual(self.stored_spec("team-a").get("forwards"), None, "nothing refused was written")
+
+    def test_a_profile_has_only_so_many_forwards_of_its_own(self):
+        self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE)
+        own = [{"name": f"web{number}", "port": 3000 + number} for number in range(MAX_FORWARDS)]
+        self.k8s.merge_patch(f"{PROFILE_PATH}/team-a", {"spec": {"forwards": own}})
+
+        refused = self.forward("team-a", "add", "one-more", 9000)
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn(f"at most {MAX_FORWARDS} forwards", refused.json["error"])
+        self.assertEqual(self.forward("team-a", "add", "web0", 4000).status_code, 200, "moving one is fine")
+
+    def test_without_the_template_no_forward_is_added(self):
+        self.with_chart()
+        self.k8s.merge_patch(f"{PROFILE_PATH}/team-a", {"spec": {"forwards": [{"name": "django", "port": 9000}]}})
+
+        refused = self.forward("team-a", "add", "web", 3000)
+        self.assertEqual((refused.status_code, refused.json["error"]), (400, manifests.FORWARDS_OFF))
+
+        self.assertEqual(self.shown_forwards("team-a"), [("django", 9000, "profile", "")], "shown, not served")
+        self.assertEqual(
+            self.forward("team-a", "remove", "django").json["changed"], True, "taking one away still works"
+        )
+        self.assertEqual(self.client.get("/api/me").json["forwardHostTemplate"], "")
+
+    def shared_forward(self, op, name, port=None):
+        """
+        One edit of the cluster's shared forwards.
+        """
+        return self.client.post("/api/shared/forwards", json={"op": op, "name": name, "port": port})
+
+    def test_a_shared_forward_reaches_every_profile_those_made_later_too(self):
+        reconciles = []
+        app = create_app(
+            self.k8s,
+            self.users,
+            chart_defaults({"image": "img:1", "forwardHostTemplate": FORWARD_TEMPLATE}),
+            cookie_secure="never",
+            template_allowlist=TEMPLATE,
+            clock=lambda: self.now[0],
+            on_shared_change=lambda: reconciles.append("all"),
+        )
+        app.testing = True
+        self.client = app.test_client()
+        self.sign_in()
+        self.client.post("/api/profiles", json={"name": "team-a"})
+        self.client.post("/api/profiles", json={"name": "team-b"})
+        self.forward("team-b", "add", "web", 3001)
+
+        added = self.shared_forward("add", "web", 3000)
+        self.assertEqual(
+            added.json,
+            {
+                "changed": True,
+                "message": "added shared forward web on port 3000",
+                "profiles": {
+                    "team-a": "https://web-team-a.dev.example.com/",
+                    "team-b": "https://web-team-b.dev.example.com/ (on its own port 3001)",
+                },
+            },
+        )
+        self.assertEqual(reconciles, ["all"], "every profile is reconciled at once")
+
+        # Kept in the cluster's ConfigMap, not copied into the profiles.
+        config_map = self.k8s.get(f"/api/v1/namespaces/test/configmaps/{shared.NAME}")
+        self.assertEqual(json.loads(config_map["data"][shared.FORWARDS]), [{"name": "web", "port": 3000}])
+        self.assertNotIn("forwards", self.stored_spec("team-a"))
+        self.assertEqual(self.client.get("/api/shared").json["forwards"], [{"name": "web", "port": 3000}])
+
+        # A profile made afterwards has it.
+        self.client.post("/api/profiles", json={"name": "team-c"})
+        self.assertEqual(
+            self.shown_forwards("team-c"),
+            [("web", 3000, "shared", "https://web-team-c.dev.example.com/")],
+        )
+
+        # One profile switches it off; the others keep it.
+        self.assertEqual(self.forward("team-c", "disable", "web").json["changed"], True)
+        self.assertEqual(self.shown_forwards("team-c"), [("web", 3000, "shared", "")])
+        self.assertEqual(
+            self.shown_forwards("team-a"), [("web", 3000, "shared", "https://web-team-a.dev.example.com/")]
+        )
+
+        # Moved, and taken away.
+        self.assertEqual(self.shared_forward("add", "web", 3000).json["changed"], False)
+        self.assertEqual(
+            self.shared_forward("add", "web", 3002).json["message"], "shared forward web moved to port 3002"
+        )
+        self.assertEqual(
+            self.shared_forward("remove", "web").json,
+            {"changed": True, "message": "removed shared forward web", "profiles": {}},
+        )
+        self.assertEqual(self.shown_forwards("team-a"), [])
+        self.assertEqual(self.shared_forward("remove", "web").status_code, 400)
+        self.assertEqual(len(reconciles), 3)
+
+    def test_shared_forwards_are_checked(self):
+        self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE)
+
+        for body, error in (
+            ({"op": "add", "name": "web", "port": 8000}, "port: 8000 is VS Code's own"),
+            ({"op": "add", "name": "Web!", "port": 3000}, f"name: {manifests.FORWARD_NAME_RULE}"),
+            ({"op": "disable", "name": "web"}, "op must be add or remove"),
+        ):
+            response = self.client.post("/api/shared/forwards", json=body)
+            self.assertEqual((response.status_code, response.json["error"]), (400, error), body)
+
+        # A name no profile could have a host for: 62 characters and "-a".
+        too_long = self.shared_forward("add", "x" * 62, 3000)
+        self.assertEqual(too_long.status_code, 400)
+        self.assertIn("even for a profile called a", too_long.json["error"])
+
+        self.assertIsNone(self.k8s.get(f"/api/v1/namespaces/test/configmaps/{shared.NAME}"), "nothing was written")
+
+    def test_a_shared_edit_made_on_a_stale_list_is_made_again(self):
+        self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE)
+        self.shared_forward("add", "web", 3000)
+
+        def someone_else_adds_first(patched_path, patch):
+            if patched_path.endswith(f"/configmaps/{shared.NAME}"):
+                self.k8s.before_patch = None
+                listed = shared.read(self.k8s, "test")
+                shared.write(
+                    self.k8s,
+                    "test",
+                    dataclasses.replace(listed, forwards=[*listed.forwards, {"name": "api", "port": 9000}]),
+                )
+
+        self.k8s.before_patch = someone_else_adds_first
+        self.assertEqual(self.shared_forward("add", "docs", 8080).status_code, 200)
+        self.assertEqual(
+            [item["name"] for item in self.client.get("/api/shared").json["forwards"]],
+            ["web", "api", "docs"],
+            "both edits survive",
+        )
+
+    def test_forwards_are_an_admins_and_their_members_see_them(self):
+        self.with_chart(forwardHostTemplate=FORWARD_TEMPLATE)
+        self.forward("team-a", "add", "django", 9000)
+
+        self.users.add("member@example.com", SECOND_PASSWORD, MEMBER, must_enrol=False)
+        self.client.patch("/api/profiles/team-a", json={"owner": "member@example.com"})
+        member = self.client.application.test_client()
+        self.sign_in(member, "member@example.com", SECOND_PASSWORD)
+
+        self.assertEqual(
+            self.shown_forwards("team-a", member),
+            [("django", 9000, "profile", "https://django-team-a.dev.example.com/")],
+            "a member sees their profile's forwards and addresses",
+        )
+
+        attempts = [
+            self.forward("team-a", "add", "web", 3000, client=member),
+            self.forward("team-a", "remove", "django", client=member),
+            self.forward("team-a", "disable", "django", client=member),
+            member.post("/api/shared/forwards", json={"op": "add", "name": "web", "port": 3000}),
+            member.get("/api/shared"),
+        ]
+        self.assertEqual([attempt.status_code for attempt in attempts], [403] * 5)
+        self.assertEqual(self.stored_spec("team-a")["forwards"], [{"name": "django", "port": 9000}])
+
+    def test_a_name_too_long_for_a_forwards_host_is_refused(self):
+        # A chart's forward web: a 32 character name's first part would be 64.
+        self.with_chart(
+            forwardHostTemplate="{forward}-{name}-" + "x" * 27 + ".example.com",
+            forwards=[{"name": "web", "port": 3000}],
+        )
+        name = "a" * 32
+
+        refused = self.client.post("/api/profiles", json={"name": name})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn(f"this cluster's host for forward web of {name} would be", refused.json["error"])
+        self.assertIn("choose a shorter name", refused.json["error"])
+        self.assertIsNone(self.k8s.get(f"{PROFILE_PATH}/{name}"))
+
     def test_a_memory_limit_keeps_the_rest_of_the_containers_resources(self):
         self.with_chart()
         shown = self.client.get("/api/profiles/team-a").json
@@ -1241,6 +1545,24 @@ class WebTests(unittest.TestCase):
         self.assertEqual(spec["extensions"]["maxItems"], MAX_EXTENSIONS)
         self.assertEqual(spec["packages"]["items"]["pattern"], packages.PACKAGE_NAME.pattern, "Debian's rule")
         self.assertEqual(spec["packages"]["maxItems"], MAX_PACKAGES)
+
+    @unittest.skipUnless(yaml, "needs PyYAML")
+    def test_the_crd_knows_the_forwards(self):
+        crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+        forwards = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"][
+            "forwards"
+        ]
+        item = forwards["items"]["properties"]
+
+        self.assertEqual(item["name"]["pattern"], manifests.FORWARD_NAME.pattern)
+        self.assertEqual((item["port"]["minimum"], item["port"]["maximum"]), (1, 65535))
+        self.assertEqual(forwards["maxItems"], MAX_FORWARDS)
+        self.assertEqual(forwards["x-kubernetes-list-map-keys"], ["name"], "a name once in a profile's list")
+        self.assertEqual(
+            (forwards["items"]["required"], item["enabled"]["type"]),
+            (["name"], "boolean"),
+            "a port, or enabled: false for one every profile has",
+        )
 
     @unittest.skipUnless(yaml, "needs PyYAML")
     def test_the_crd_is_the_group_the_operator_uses(self):

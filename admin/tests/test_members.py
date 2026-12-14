@@ -254,6 +254,8 @@ class OwnProfilesTests(MemberTestCase):
 
         attempts = [
             member.post("/api/allowlist/bulk", json={"op": "add", "entry": "example.com"}),
+            member.post("/api/shared/forwards", json={"op": "add", "name": "web", "port": 3000}),
+            member.get("/api/shared"),
             member.get("/api/users"),
             member.post("/api/users", json={"email": "x@example.com", "password": PASSWORD}),
             member.patch("/api/users/member%40example.com", json={"role": ADMIN}),

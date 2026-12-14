@@ -30,7 +30,7 @@ from typing import Callable, Optional
 
 from hardcode_cli import allowlist
 
-from . import manifests
+from . import manifests, shared
 from .k8s import ApiError, K8s
 
 log = logging.getLogger("hardcode.operator")
@@ -325,7 +325,7 @@ class Operator:
         name = profile["metadata"]["name"]
         namespace = profile["metadata"]["namespace"]
         names = manifests.Names(name)
-        spec = manifests.effective_spec(profile, self.defaults)
+        spec = manifests.effective_spec(profile, self.inherited(namespace))
 
         wanted = spec["proxyAllowlist"]
         current = self.k8s.get(f"/api/v1/namespaces/{namespace}/configmaps/{names.allowlist}")
@@ -487,9 +487,22 @@ class Operator:
         name = profile["metadata"]["name"]
         namespace = profile["metadata"]["namespace"]
         names = manifests.Names(name)
-        spec = manifests.effective_spec(profile, self.defaults)
-        notes: list[str] = []
+
+        # What every profile has, the cluster's shared list included, as it
+        # is now: a change of the list reaches every profile this way.
+        listed = shared.read(self.k8s, namespace)
+        defaults = shared.with_shared(self.defaults, listed)
+
+        spec = manifests.effective_spec(profile, defaults)
         self._reconciled[name] = spec
+
+        # What the status says besides the pods: notes, and errors, which
+        # are what the profile asked for that couldn't be made (and put it
+        # in Error, though the rest of it runs).
+        notes: list[str] = []
+        errors: list[str] = []
+        if listed.problem:
+            notes.append(listed.problem)
 
         ca_cert = self._proxy_ca(profile, names)
         token = self._vscode_token(profile, names, spec)
@@ -509,8 +522,9 @@ class Operator:
             "allowlistHash": allowlist_hash(spec["proxyAllowlist"]),
             "tokenHash": allowlist_hash(token),
             "existingClaims": (statefulset or {}).get("spec", {}).get("volumeClaimTemplates"),
+            "takenHosts": self.taken_hosts(profile, spec, defaults),
         }
-        objects = manifests.render(profile, self.defaults, ctx)
+        objects = manifests.render(profile, defaults, ctx)
 
         # The first time, create the DNS Service on its own to learn the
         # address Kubernetes gives it, then render again with that address.
@@ -518,35 +532,100 @@ class Operator:
             service = next(obj for obj in objects if obj["kind"] == "Service" and obj["metadata"]["name"] == names.dns)
             self.k8s.apply(dns_path, service)
             ctx["dnsClusterIP"] = self.k8s.get(dns_path)["spec"]["clusterIP"]
-            objects = manifests.render(profile, self.defaults, ctx)
+            objects = manifests.render(profile, defaults, ctx)
 
         for obj in objects:
             if obj["kind"] != "Ingress":
                 self.k8s.apply(manifests.path_for(obj), obj)
 
-        # The Ingress last, and on its own: the API may refuse it for reasons
-        # of its own (a host name it doesn't like), and that mustn't stop the
-        # policies and pods above from being applied.
+        # The Ingresses last, and each on its own: the API may refuse one for
+        # reasons of its own (a host name it doesn't like), and that mustn't
+        # stop the policies and pods above, or the other Ingresses, from
+        # being applied.
         for obj in objects:
-            if obj["kind"] == "Ingress":
-                try:
-                    self.k8s.apply(manifests.path_for(obj), obj)
-                except ApiError as error:
-                    notes.append(f"Ingress not applied: {error}")
+            if obj["kind"] != "Ingress":
+                continue
+
+            try:
+                self.k8s.apply(manifests.path_for(obj), obj)
+            except ApiError as error:
+                forward = obj["metadata"]["labels"].get(manifests.LABEL_FORWARD)
+                if forward:
+                    errors.append(f"forward {forward} not served: its Ingress was refused: {error}")
+                else:
+                    errors.append(f"Ingress not applied: {error}")
 
         self.prune(profile, objects)
         notes += self.resize_claims(profile, names, spec)
 
-        # With the chart's host template, the profile's own host is ignored,
-        # or its name makes no host at all (and it has no Ingress): its
-        # status says so.
-        if spec["vscodeHostNote"]:
+        # With the chart's host template, the profile's own host is ignored
+        # (a note), or its name makes no host at all, and it has no Ingress
+        # (an error): its status says so.
+        if spec["vscodeHostNote"] and spec["vscodeHost"]:
             notes.append(spec["vscodeHostNote"])
+        elif spec["vscodeHostNote"]:
+            errors.append(spec["vscodeHostNote"])
 
-        status = self.observe(profile, names, ctx, notes)
+        forward_notes, forward_errors = self.forward_report(spec, ctx["takenHosts"])
+        notes += forward_notes
+        errors += forward_errors
+
+        status = self.observe(profile, names, ctx, notes, errors)
         self.set_status(name, status, previous=profile.get("status"))
 
         return status
+
+    def inherited(self, namespace: str) -> dict:
+        """
+        What every profile in *namespace* inherits: the chart's
+        profileDefaults, with the cluster's shared list as it is now
+        (``shared.with_shared``).
+        """
+        return shared.with_shared(self.defaults, shared.read(self.k8s, namespace))
+
+    def taken_hosts(self, profile: dict, spec: dict, defaults: dict) -> dict[str, str]:
+        """
+        The hosts the profile's forwards can't have (``manifests.taken_hosts``),
+        from the namespace's profiles and Ingresses as they are now, and what
+        every profile inherits (*defaults*, which gives the other profiles
+        the shared forwards too); nothing is looked up for a profile with no
+        forward to serve.
+        """
+        if not any(forward["host"] for forward in spec["forwards"]):
+            return {}
+
+        namespace = profile["metadata"]["namespace"]
+        profiles = self.k8s.list(profiles_path(namespace))
+        ingresses = self.k8s.list(manifests.collection_path(namespace, manifests.OPTIONAL_KINDS["Ingress"], "Ingress"))
+
+        return manifests.taken_hosts(profile, profiles, defaults, ingresses)
+
+    def forward_report(self, spec: dict, taken: dict[str, str]) -> tuple[list[str], list[str]]:
+        """
+        What the profile's status says of its forwards: notes, and errors.
+
+        While the cluster serves none (no forwardHostTemplate), a note names
+        the profile's. Otherwise, each forward that can't be served is an
+        error that says why: its name, its port, a host that isn't one, or
+        one somebody else has (*taken*). It has no Ingress, and the rest of
+        the profile runs. One the profile switched off is neither.
+        """
+        forwards = [forward for forward in spec["forwards"] if forward["enabled"]]
+        if not forwards:
+            return [], []
+
+        if not self.defaults.get("forwardHostTemplate"):
+            words = "forward" if len(forwards) == 1 else "forwards"
+            listed = ", ".join(str(forward["name"]) for forward in forwards)
+            return [f"{words} {listed} not served: {manifests.FORWARDS_OFF}"], []
+
+        errors = [
+            f"forward {forward['name']} not served: {forward['problem']}"
+            for forward in manifests.forward_states(forwards, taken)
+            if forward["problem"]
+        ]
+
+        return [], errors
 
     def _log_allowlist_changes(self, name: str, namespace: str, names: manifests.Names, proxy_allowlist: str) -> None:
         """
@@ -565,16 +644,17 @@ class Operator:
     def prune(self, profile: dict, desired: list[dict]) -> None:
         """
         Remove the optional objects this profile owns but no longer wants: an
-        Ingress after its host name was cleared, policies after they were
-        switched off.
+        Ingress after its host name was cleared, a forward's Ingress after
+        the forward went, the forwards' Service after the last of them,
+        policies after they were switched off.
         """
         name = profile["metadata"]["name"]
         namespace = profile["metadata"]["namespace"]
         uid = profile["metadata"].get("uid")
         wanted = {(obj["kind"], obj["metadata"]["name"]) for obj in desired}
 
-        for kind in manifests.OPTIONAL_KINDS:
-            collection = manifests.collection_path(namespace, "networking.k8s.io/v1", kind)
+        for kind, api_version in manifests.OPTIONAL_KINDS.items():
+            collection = manifests.collection_path(namespace, api_version, kind)
             found = self.k8s.list(collection, {"labelSelector": f"{manifests.LABEL_PROFILE}={name}"})
 
             for obj in found:
@@ -583,7 +663,7 @@ class Operator:
 
                 if owned and (kind, obj["metadata"]["name"]) not in wanted:
                     log.info("profile %s: removing %s %s", name, kind, obj["metadata"]["name"])
-                    stub = {"apiVersion": "networking.k8s.io/v1", "kind": kind, "metadata": obj["metadata"]}
+                    stub = {"apiVersion": api_version, "kind": kind, "metadata": obj["metadata"]}
                     self.k8s.delete(manifests.path_for(stub))
 
     def resize_claims(self, profile: dict, names: manifests.Names, spec: dict) -> list[str]:
@@ -622,10 +702,18 @@ class Operator:
 
         return notes
 
-    def observe(self, profile: dict, names: manifests.Names, ctx: dict, notes: Optional[list[str]] = None) -> dict:
+    def observe(
+        self,
+        profile: dict,
+        names: manifests.Names,
+        ctx: dict,
+        notes: Optional[list[str]] = None,
+        errors: Optional[list[str]] = None,
+    ) -> dict:
         """
         The profile's status, from its pods: Ready, Pending (and on what),
-        Suspended, or Error when something it asked for couldn't be applied.
+        Suspended, or Error when something it asked for couldn't be applied
+        (*errors*). Its message ends with the *notes* and the *errors*.
         """
         namespace = profile["metadata"]["namespace"]
         selector = f"{manifests.LABEL_PROFILE}={profile['metadata']['name']}"
@@ -692,10 +780,11 @@ class Operator:
             if stale:
                 message += f"; {', '.join(stale)} still on the previous policy"
 
-        if notes:
-            message = "; ".join(([message] if message else []) + notes)
-            if any(note.startswith("Ingress not applied") for note in notes):
-                phase = "Error"
+        said = (notes or []) + (errors or [])
+        if said:
+            message = "; ".join(([message] if message else []) + said)
+        if errors:
+            phase = "Error"
 
         return {
             "observedGeneration": profile["metadata"].get("generation"),

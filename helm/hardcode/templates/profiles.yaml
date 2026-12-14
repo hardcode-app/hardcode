@@ -31,6 +31,9 @@ spec:
   {{- with .vscodeHost }}
   vscodeHost: {{ . | quote }}
   {{- end }}
+  {{- with .forwards }}
+  forwards: {{ toYaml . | nindent 4 }}
+  {{- end }}
   {{- if .suspended }}
   suspended: true
   {{- end }}

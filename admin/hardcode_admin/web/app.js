@@ -1,10 +1,11 @@
 /**
  * The admin UI's page.
  *
- * It talks to the admin API (web.py) with fetch, and shows five views: the
+ * It talks to the admin API (web.py) with fetch, and shows six views: the
  * profiles, one profile (its languages and tools first, then its
- * extensions, allowlist, blocked traffic, access and settings), the
- * members' requests, every profile's allowlist at once, and the people.
+ * extensions, allowlist, blocked traffic, forwards, access and settings),
+ * the members' requests, every profile's allowlist at once, the forwards
+ * every profile has (the cluster's shared list), and the people.
  * Each view is a function returning its HTML and the buttons for the
  * header; `render()` puts the current one on the page and `bind()` wires
  * up its controls.
@@ -53,6 +54,12 @@ const state = {
   bulkEntry: '',
   bulkFlag: '',
   bulkResult: '',
+  // The cluster's shared list (GET /api/shared), for the All forwards page,
+  // and that page's form and its last result.
+  shared: { forwards: [], chartForwards: [], problem: '' },
+  sharedForwardName: '',
+  sharedForwardPort: '',
+  sharedForwardResult: '',
   prefill: '', // the allowlist form's entry, from Blocked traffic
   prefillFlag: '', // and its access: ssh for a refused SSH tunnel
   lanPrefill: { name: '', address: '' }, // the On your network form, from Blocked traffic or a moved name
@@ -64,7 +71,14 @@ const state = {
   poller: null,
 };
 
-const TITLES = { profiles: 'Profiles', requests: 'Requests', bulk: 'All allowlists', users: 'People', profile: 'Profile' };
+const TITLES = {
+  profiles: 'Profiles',
+  requests: 'Requests',
+  bulk: 'All allowlists',
+  'shared-forwards': 'All forwards',
+  users: 'People',
+  profile: 'Profile',
+};
 
 // A member's allowlist rights, in the People page's words.
 const ALLOWLIST_RIGHTS = {
@@ -82,8 +96,15 @@ const TAB_TITLES = {
   extensions: 'Extensions',
   allowlist: 'Allowlist',
   blocked: 'Blocked traffic',
+  forwards: 'Forwards',
   access: 'Access',
   settings: 'Settings',
+};
+
+// Where a forward every profile has comes from: its badge, and what the badge says.
+const FORWARD_ORIGINS = {
+  chart: { badge: 'chart', why: "Every profile has it: the chart's profileDefaults.forwards" },
+  shared: { badge: 'shared', why: "Every profile has it: this cluster's shared forwards (All forwards)" },
 };
 
 // The containers whose memory limit the settings change: the key the API
@@ -339,7 +360,14 @@ function render() {
 
   showRequestCount();
 
-  const views = { profiles: profilesView, requests: requestsView, bulk: bulkView, users: peopleView, profile: profileView };
+  const views = {
+    profiles: profilesView,
+    requests: requestsView,
+    bulk: bulkView,
+    'shared-forwards': sharedForwardsView,
+    users: peopleView,
+    profile: profileView,
+  };
   const { html, actions } = views[state.view]();
   $('#view').innerHTML = html;
   $('#top-actions').innerHTML = actions || '';
@@ -1028,6 +1056,114 @@ function maskedUrl(url) {
   return String(url || '').replace(/([?&]tkn=)[^&#]+/, '$1••••••••');
 }
 
+/** The chart's template for every forward's host ({forward} and {name} in it); '' while the cluster serves none. */
+function forwardTemplate() {
+  return (state.me && state.me.forwardHostTemplate) || '';
+}
+
+/** The address the chart's template gives the forward *forward* of a profile called *name*. */
+function forwardAddress(name, forward) {
+  const host = forwardTemplate().split('{name}').join(name).split('{forward}').join(forward);
+  return `https://${host}/`;
+}
+
+/**
+ * Where a forward is reached, in its row: its address, or why it has none
+ * (switched off, or the operator's reason), or, while the cluster serves no
+ * forwards, the port-forward that reaches it.
+ */
+function forwardReach(forward) {
+  if (forward.url) {
+    return `<a class="mono small" href="${esc(forward.url)}" target="_blank" rel="noopener">${esc(forward.url)}</a>`;
+  }
+  if (!forward.enabled) {
+    return '<span class="muted small">switched off on this profile</span>';
+  }
+  if (forward.problem) {
+    return `<span class="badge bad">not served</span> <span class="muted small">${esc(forward.problem)}</span>`;
+  }
+
+  return `<code class="small">${esc(forward.portForward)}</code>`;
+}
+
+/**
+ * One forward's row: an inherited one (the chart's, or the cluster's shared
+ * list's) with its switch and its badge, and a ✕ that puts it back on its
+ * port when the profile gave it another; one of the profile's own with ✕.
+ * A member sees them without the switch and the buttons.
+ */
+function forwardRow(forward) {
+  const admin = isAdmin();
+  const name = esc(forward.name);
+  const origin = FORWARD_ORIGINS[forward.source];
+
+  let toggle = '';
+  if (origin) {
+    toggle = `<label class="switch"><input type="checkbox" data-fw-toggle="${name}" ${forward.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}><span></span></label>`;
+  }
+
+  let port = esc(forward.port);
+  if (forward.inheritedPort !== null) {
+    port += ` <span class="muted small">(moved from ${esc(forward.inheritedPort)})</span>`;
+  }
+
+  let actions = '';
+  if (origin) {
+    actions = `<span class="badge language" title="${esc(origin.why)}">${esc(origin.badge)}</span>`;
+  }
+  if (admin && forward.source === 'profile') {
+    actions = `<button class="btn ghost small icon" data-fw-remove="${name}" title="Remove">✕</button>`;
+  }
+  if (admin && forward.inheritedPort !== null) {
+    actions += ` <button class="btn ghost small icon" data-fw-remove="${name}" title="Back to port ${esc(forward.inheritedPort)}">✕</button>`;
+  }
+
+  return (
+    `<tr class="${forward.enabled ? '' : 'disabled'}"><td style="width:48px">${toggle}</td>` +
+    `<td class="entry mono">${name}</td><td class="nowrap">${port}</td>` +
+    `<td>${forwardReach(forward)}</td><td class="actions nowrap">${actions}</td></tr>`
+  );
+}
+
+/**
+ * The forwards tab's form, an admin's: a name and a port, with the address
+ * the name makes as it is typed. A member has a note in its place.
+ */
+function forwardForm(profile) {
+  if (!isAdmin()) {
+    return '<div class="callout info">An admin adds forwards, and switches them on and off: a forward publishes a server in the sandbox to whoever reaches its address.</div>';
+  }
+
+  const preview = forwardTemplate() ? esc(forwardAddress(profile.name, 'name')) : '';
+
+  return `<div class="card" style="margin-bottom:14px"><div class="form-row">
+        <div class="field grow"><label>Name</label><input type="text" class="mono" id="fw-name" placeholder="django"></div>
+        <div class="field"><label>Port</label><input type="number" class="mono" id="fw-port" min="1" max="65535" placeholder="9000" style="width:110px"></div>
+        <button class="btn primary" data-act="fw-add">Add</button></div>
+        <div class="muted small mono" id="fw-address">${preview}</div>
+        <div class="form-error" id="fw-error"></div>
+        <p class="muted small" style="margin:8px 0 0">A server in the VS Code container, or a port a Docker container publishes (<code>docker run -p</code>), listening on <code>0.0.0.0</code>, not <code>127.0.0.1</code>. A forward has no token: whoever reaches its address reaches the server, unless the cluster's Ingress settings put a sign-in in front of it. A forward every profile has, given another port here, is moved on this profile alone.</p></div>`;
+}
+
+/**
+ * The forwards tab: the servers in the sandbox that are published at an
+ * address of their own, each through the cluster's ingress controller:
+ * those every profile has (the chart's, then the cluster's shared list),
+ * then the profile's own. While the cluster serves none, it says so, and
+ * each row has the port-forward that reaches it instead.
+ */
+function forwardsTab(profile) {
+  const rows = profile.forwards.map((forward) => forwardRow(forward)).join('');
+  const empty = '<tr><td colspan="5" class="empty">No forwards: a server in this sandbox is reached with a port-forward.</td></tr>';
+
+  const off = forwardTemplate()
+    ? ''
+    : '<div class="callout">This cluster serves no forwards: its chart has no <code>forwardHostTemplate</code>. A server in the sandbox is reached with the port-forward each row shows, from a computer with access to the cluster.</div>';
+
+  return `${off}${forwardForm(profile)}
+      <div class="card" style="padding:0"><table><thead><tr><th></th><th>Forward</th><th>Port</th><th>Address</th><th></th></tr></thead><tbody>${rows || empty}</tbody></table></div>`;
+}
+
 /**
  * The settings tab. Empty fields show the inherited value as a placeholder;
  * left empty, the profile keeps inheriting it.
@@ -1148,6 +1284,7 @@ function profileView() {
     extensions: () => extensionsTab(profile),
     allowlist: () => allowlistTab(profile),
     blocked: blockedTab,
+    forwards: () => forwardsTab(profile),
     access: () => accessTab(profile),
     settings: () => settingsTab(profile),
   };
@@ -1210,6 +1347,52 @@ function bulkView() {
         <div class="form-error" id="bk-error"></div>
         <p class="muted small" style="margin:0">"ssh tunnel" also picks the ssh entry to remove, enable or disable: an ssh entry and the HTTPS entry for the same host are separate rules. An entry HardCode provides can be disabled everywhere, not removed.</p>
         <pre class="mono small" id="bk-result">${esc(state.bulkResult)}</pre></div>`,
+  };
+}
+
+/**
+ * The cluster's shared forwards: every profile has them, those made later
+ * too, after the chart's and before its own, unless it switches one off.
+ * The chart's are listed first, as they are, then the shared ones, each
+ * with ✕. The name and port last used are drawn back in, so the form isn't
+ * left holding unsaved input.
+ */
+function sharedForwardsView() {
+  const template = forwardTemplate();
+  const shared = state.shared;
+
+  /** One forward's row: its name, its port, its address on a profile, and ✕ or its badge. */
+  const row = (forward, source) => {
+    const address = template ? forwardAddress('<profile>', forward.name) : '';
+    const action =
+      source === 'shared'
+        ? `<button class="btn ghost small icon" data-sf-remove="${esc(forward.name)}" title="Remove from every profile">✕</button>`
+        : `<span class="badge language" title="${esc(FORWARD_ORIGINS.chart.why)}">chart</span>`;
+
+    return `<tr><td class="entry mono">${esc(forward.name)}</td><td>${esc(forward.port)}</td><td class="mono small">${esc(address)}</td><td class="actions">${action}</td></tr>`;
+  };
+
+  const rows = shared.chartForwards.map((forward) => row(forward, 'chart')).join('') + shared.forwards.map((forward) => row(forward, 'shared')).join('');
+  const empty = '<tr><td colspan="4" class="empty">No forwards every profile has.</td></tr>';
+
+  const callouts = [];
+  if (!template) {
+    callouts.push('<div class="callout">This cluster serves no forwards: its chart has no <code>forwardHostTemplate</code>. Ask whoever runs it.</div>');
+  }
+  if (shared.problem) {
+    callouts.push(`<div class="callout">${esc(shared.problem)}</div>`);
+  }
+
+  return {
+    html: `<div class="callout info">Forwards here are on <b>every profile</b> (${state.profiles.length}), and on those made later, each at an address of its own, unless a profile switches one off on its <b>Forwards</b> tab. They reach the profiles within seconds; nothing restarts. A forward has no token: whoever reaches its address reaches the server, unless the cluster's Ingress settings put a sign-in in front of it.</div>
+      ${callouts.join('')}
+      <div class="card" style="margin-bottom:14px"><div class="form-row">
+        <div class="field grow"><label>Name</label><input type="text" class="mono" id="sf-name" placeholder="storybook" value="${esc(state.sharedForwardName)}"></div>
+        <div class="field"><label>Port</label><input type="number" class="mono" id="sf-port" min="1" max="65535" placeholder="6006" style="width:110px" value="${esc(state.sharedForwardPort)}"></div>
+        <button class="btn primary" data-act="sf-add">Add to every profile</button></div>
+        <div class="form-error" id="sf-error"></div>
+        <pre class="mono small" id="sf-result">${esc(state.sharedForwardResult)}</pre></div>
+      <div class="card" style="padding:0"><table><thead><tr><th>Forward</th><th>Port</th><th>Address</th><th></th></tr></thead><tbody>${rows || empty}</tbody></table></div>`,
   };
 }
 
@@ -1624,7 +1807,7 @@ function rawAllowlistModal() {
  */
 async function loadProfiles(poll = false) {
   state.profiles = await call('GET', '/api/profiles', undefined, { poll });
-  if ((state.view === 'profiles' || state.view === 'bulk') && !formDirty()) {
+  if (['profiles', 'bulk', 'shared-forwards'].includes(state.view) && !formDirty()) {
     render();
   }
 }
@@ -1703,6 +1886,49 @@ async function editPackages(op, names) {
   await openProfile(state.profile.name);
 
   toast(`${answer.message}${restartNote(answer)}`, answer.changed ? 'ok' : '');
+}
+
+/**
+ * One edit of the open profile's forwards (add, remove, enable, disable);
+ * the answer says what happened. Nothing restarts.
+ */
+async function editForwards(op, name, port) {
+  const answer = await api('POST', profilePath('/forwards'), { op, name, port });
+  await openProfile(state.profile.name);
+
+  toast(answer.message, answer.changed ? 'ok' : '');
+}
+
+/** The All forwards page's result: what the edit did, then where the forward is served, a line per profile. */
+function describeSharedForwardResult(answer) {
+  const lines = Object.entries(answer.profiles || {}).map(([profile, outcome]) => `  ${profile.padEnd(24)} ${outcome}`);
+  return [answer.message, ...lines].join('\n');
+}
+
+/**
+ * One edit of the cluster's shared forwards (add or remove), then the page
+ * drawn again with the list as it is now and what the edit did. A refusal
+ * is said beside the form.
+ */
+async function editSharedForwards(op, name, port) {
+  let answer;
+  try {
+    answer = await api('POST', '/api/shared/forwards', { op, name, port });
+  } catch (error) {
+    $('#sf-error').textContent = error.message;
+    return;
+  }
+
+  // An added forward empties the form, which is then clean again for the
+  // refresh; one that changed nothing stays in it.
+  if (op === 'add' && answer.changed) {
+    state.sharedForwardName = '';
+    state.sharedForwardPort = '';
+  }
+
+  state.sharedForwardResult = describeSharedForwardResult(answer);
+  state.shared = await call('GET', '/api/shared');
+  render();
 }
 
 async function reloadUsers() {
@@ -1830,6 +2056,24 @@ const actions = {
   },
 
   'al-raw': rawAllowlistModal,
+
+  async 'fw-add'() {
+    const name = $('#fw-name').value.trim();
+    const port = Number($('#fw-port').value);
+
+    try {
+      await editForwards('add', name, port);
+    } catch (error) {
+      $('#fw-error').textContent = error.message;
+    }
+  },
+
+  'sf-add'() {
+    state.sharedForwardName = $('#sf-name').value.trim();
+    state.sharedForwardPort = $('#sf-port').value.trim();
+
+    return editSharedForwards('add', state.sharedForwardName, Number(state.sharedForwardPort));
+  },
 
   async 'ext-add'() {
     const id = $('#ex-id').value.trim();
@@ -2111,6 +2355,60 @@ function describeBulkResult(op, entry, results) {
   return `${op} ${entry}\n` + lines.join('\n');
 }
 
+/**
+ * The Forwards tab's switches, ✕ buttons and form, with the address its name
+ * makes as it is typed, and the All forwards page's form and ✕ buttons.
+ */
+function bindForwards() {
+  each('[data-fw-toggle]', (toggle) => {
+    toggle.onchange = async () => {
+      try {
+        await editForwards(toggle.checked ? 'enable' : 'disable', toggle.dataset.fwToggle);
+      } catch (error) {
+        // Put the switch back where it was drawn, as the allowlist's are.
+        toast(error.message, 'error');
+        toggle.checked = toggle.defaultChecked;
+      }
+    };
+  });
+
+  each('[data-fw-remove]', (button) => {
+    button.onclick = async () => {
+      try {
+        await editForwards('remove', button.dataset.fwRemove);
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    };
+  });
+
+  each('[data-sf-remove]', (button) => {
+    button.onclick = () => editSharedForwards('remove', button.dataset.sfRemove);
+  });
+
+  const name = $('#fw-name');
+  if (name) {
+    name.oninput = () => {
+      if (forwardTemplate()) {
+        $('#fw-address').textContent = forwardAddress(state.profile.name, name.value.trim().toLowerCase() || 'name');
+      }
+    };
+  }
+
+  // Enter in a form's box adds, as its button does.
+  const enterAdds = { '#fw-name': 'fw-add', '#fw-port': 'fw-add', '#sf-name': 'sf-add', '#sf-port': 'sf-add' };
+  for (const [selector, action] of Object.entries(enterAdds)) {
+    const box = $(selector);
+    if (box) {
+      box.onkeydown = (event) => {
+        if (event.key === 'Enter') {
+          actions[action]();
+        }
+      };
+    }
+  }
+}
+
 /** Wire up the controls of the view just rendered. */
 function bind() {
   const buttons = [...$('#view').querySelectorAll('[data-act]'), ...$('#top-actions').querySelectorAll('[data-act]')];
@@ -2175,6 +2473,8 @@ function bind() {
   each('[data-remove]', (button) => {
     button.onclick = () => editAllowlist('remove', button.dataset.remove, button.dataset.flag);
   });
+
+  bindForwards();
 
   // "no limit" leaves the memory limit's box out; unticked, it is back,
   // with the limit the container had.
@@ -2294,12 +2594,15 @@ document.querySelectorAll('.nav-item').forEach((button) => {
     if (state.view === 'requests') {
       state.requests = await call('GET', '/api/requests');
     }
+    if (state.view === 'shared-forwards') {
+      state.shared = await call('GET', '/api/shared');
+    }
     if (state.view !== 'profile') {
       state.profile = null;
     }
 
     render();
-    if (state.view === 'profiles' || state.view === 'bulk') {
+    if (['profiles', 'bulk', 'shared-forwards'].includes(state.view)) {
       loadProfiles();
     }
   };
@@ -2399,7 +2702,7 @@ async function refreshMe() {
 
   showNavigation();
 
-  const adminsOnly = state.view === 'users' || state.view === 'bulk';
+  const adminsOnly = ['users', 'bulk', 'shared-forwards'].includes(state.view);
   if ((adminsOnly && !isAdmin()) || (state.view === 'requests' && !hasRequests())) {
     state.view = 'profiles';
     state.profile = null;

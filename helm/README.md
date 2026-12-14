@@ -17,7 +17,8 @@ spec:                                 team-a-squid      Deployment + Service: in
     api.anthropic.com   rw            team-a-proxy-ca   Secret (CA key + cert, generated once) + a ConfigMap with the cert
     github.com/team-a                 team-a-vscode-token Secret
   image: reg.example.com/vscode:1.0   three NetworkPolicies: the VS Code pod can reach squid and that DNS, nothing else
-  vscodeHost: a.code.example.com
+  vscodeHost: a.code.example.com      team-a-forwards   Service, and an Ingress per forward (team-a-forward.django)
+  forwards: [{name: django, port: 9000}]
 ```
 
 A profile's **languages and tools** come first: they decide which package
@@ -39,8 +40,8 @@ profiles are isolated from each other and can run different images.
 | `hardcode -p name up` | the operator, as soon as the Profile exists |
 | `hardcode --all allow …` | **All allowlists** in the admin UI, or `POST /api/allowlist/bulk` |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts` (PVCs), applied to vscode and docker |
-| `hardcode forward` | `kubectl port-forward` to the VS Code container pod |
-| the gateway | `vscodeHost` → an Ingress per profile, or `kubectl port-forward` |
+| `hardcode forward` | `spec.forwards` → an Ingress per forward at the chart's `forwardHostTemplate`; **All forwards** for every profile |
+| the gateway | `vscodeHost` → an Ingress per profile, and one per forward, or `kubectl port-forward` |
 
 ## Requirements
 
@@ -92,12 +93,15 @@ live in the `hardcode-admin-users` Secret, members' requests in
 - **A profile**: its languages (what each opens and brings), its extensions
   (the languages' and its own), its allowlist (toggle, add, delete, or edit
   as text), blocked traffic from its squid and CoreDNS pods with one-click
-  allow, the VS Code URL and token, settings (image, host, volume size,
-  Docker sidecar, suspend), delete.
+  allow, its forwards (a server in the sandbox at an address of its own;
+  admins add and switch them), the VS Code URL and token, settings (image,
+  host, volume size, Docker sidecar, suspend), delete.
 - **Requests**: members' requests for allowlist entries, to approve or deny
   (emailed to every admin when `admin.smtp` is set).
 - **All allowlists**: add, remove, enable or disable an entry in every profile
   at once, with a per-profile result.
+- **All forwards**: the forwards every profile has, those made later too
+  (the cluster's shared list, in the ConfigMap `hardcode-shared`).
 - **People**: admins and members; add, change a member's rights, remove,
   reset someone's 2FA. A member signs in too, and sees only the profiles
   they own.
@@ -115,7 +119,9 @@ emails about members' requests), `profileDefaults.*` (images, sizes, docker,
 `docker.pruneHours` to have every Docker sidecar prune what has been
 unused that long, network policy, Ingress class for profiles with a VS
 Code host, `vscodeHostTemplate` to name every profile's host from its
-name), and `profiles[]` to create profiles with the chart.
+name, `forwardHostTemplate` and `forwards` for forwards, and
+`networkPolicy.ingressFrom` for who may reach the VS Code pods), and
+`profiles[]` to create profiles with the chart.
 
 Every container the operator creates has CPU and memory requests and a
 memory limit of the operator's own unless the chart gives it a

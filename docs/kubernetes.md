@@ -20,7 +20,9 @@ spec:                                 team-a-squid              Deployment + Ser
     github.com/team-a                 team-a-vscode-extensions  ConfigMap: the VS Code extensions to keep installed, followed without a restart
   languages: [python, docker]         team-a-proxy-ca           Secret (CA key + certificate, generated once); team-a-proxy-ca-cert ConfigMap (certificate)
   image: reg.example.com/vscode:1.0   team-a-vscode-token       Secret
-  vscodeHost: a.code.example.com      three NetworkPolicies: the VS Code pod can reach its squid and that DNS, nothing else
+  vscodeHost: a.code.example.com      [team-a-forwards          Service, and an Ingress for each forward: team-a-forward.django]
+  forwards:                           three NetworkPolicies: the VS Code pod can reach its squid and that DNS, nothing else
+    - { name: django, port: 9000 }
 ```
 
 ## Before you start
@@ -130,6 +132,99 @@ kubectl -n hardcode get secret team-a-vscode-token -o jsonpath='{.data.token}' |
 
 then open `http://localhost:8000/?tkn=<token>`.
 
+## Forwards
+
+A forward publishes a server in a sandbox at an address of its own: a dev
+server in the VS Code container, or a port a Docker container publishes
+(`docker run -p`). It is what `hardcode forward` is on your own computer,
+with an Ingress for the port the gateway would publish. Forward `django`
+on port 9000 of profile `ryan` is served at `django-ryan.dev.example.com`.
+
+The chart names every forward's host, as it can VS Code's:
+`profileDefaults.forwardHostTemplate`, such as
+`{forward}-{name}.dev.example.com`, with `{forward}` and `{name}` once
+each. Without it, no forward is served (a profile's forwards are still
+listed, each with the `kubectl port-forward` that reaches it). There are
+no hosts of a profile's own, for the same reason as for VS Code. Give the
+forwards a domain level of their own: a wildcard certificate covers one
+level, and they usually sit under another one from the VS Code hosts
+(`profileDefaults.forwardIngressTLSSecret`; without it, the VS Code
+Ingress's `ingressTLSSecret`).
+
+Every profile has the same forwards first, then its own:
+
+1. the chart's, `profileDefaults.forwards` (`[{name: app, port: 3000}]`);
+2. the cluster's shared forwards, which admins keep on the admin UI's
+   **All forwards** page ([admin](admin.md#all-forwards)). They are in the
+   ConfigMap `hardcode-shared`, which the admin makes the first time one is
+   added (`forwards.json`, a JSON list of `{name, port}`), and every
+   profile has them, the ones made later too; nothing is copied into the
+   profiles;
+3. the profile's own, `spec.forwards`.
+
+A later one with the same name gives the forward its port. A profile
+switches a forward of the chart's or the cluster's off with
+`{name: app, enabled: false}` in its `spec.forwards` (the **Forwards** tab's
+switch), and back on by taking that entry away. Only admins add, move,
+switch or remove forwards ([security](security.md#the-admin-ui)); a
+member sees their profile's, with their addresses.
+
+For each forward it serves, the operator gives the profile one Service,
+`<profile>-forwards`, with each forward's port, and an Ingress,
+`<profile>-forward.<forward>`, with the chart's Ingress class and
+`profileDefaults.forwardIngressAnnotations` (without them, the VS Code
+Ingress's `ingressAnnotations`). The VS Code pod's NetworkPolicy lets the
+ports in. Nothing restarts: the pod itself doesn't change. A forward that
+goes takes its Ingress with it, and the last one the Service.
+
+- **The server listens on `0.0.0.0`**, not `127.0.0.1` or `localhost`: the
+  Service reaches it at the pod's address. The VS Code container and the
+  Docker sidecar share the pod's network, and a port a container publishes
+  with `docker run -p` is a port of the pod too.
+- **A forward has no token.** Whoever reaches its address reaches the
+  server: it is as open as its Ingress's annotations make it. Put your
+  sign-in in them, as for VS Code, and narrow who may reach the pods
+  (`profileDefaults.networkPolicy.ingressFrom`, below).
+- **Not 8000 or 2376**: those are the pod's own (VS Code, and the Docker
+  daemon's TLS API). A forward's name is a-z, 0-9 and `-`, up to 63
+  characters, starting with a letter, so that no host of a forward looks
+  like the ones other tools make of port numbers.
+- **No two hosts are the same.** `{forward}-{name}` can be read two ways
+  (forward `a-b` of profile `c`, forward `a` of profile `b-c`), so the
+  operator checks every forward's host against every profile's VS Code
+  host and forwards, and every other Ingress in the namespace (the admin's
+  own, say). Of two forwards with one host, the profile made first keeps
+  it, and the later one isn't served. A forward never takes a VS Code
+  host, whichever profile is older: an Ingress controller could send that
+  VS Code's requests, token and all, to the forward's server. The admin UI
+  refuses a profile's forward whose host is somebody's already; a shared
+  one, or one from `kubectl` or the chart, is refused by the operator on
+  the profiles where it collides, and **All forwards** says where.
+- **What can't be served says why.** A forward with a port or a name it
+  can't have, a host that isn't one (over 63 characters a part, or 253 in
+  all) or one somebody else has, gets no Ingress, and the profile is in
+  `Error`, its message naming the forward and why
+  (`forward django not served: port 8000 is VS Code's own`); the rest of
+  the profile runs.
+
+**Who may reach the VS Code pods.** By default, anything in the cluster
+may reach a VS Code pod on VS Code's port and its forwards', as Kubernetes
+allows any pod to reach another unless a policy says otherwise.
+`profileDefaults.networkPolicy.ingressFrom` lists the NetworkPolicy peers
+that may (`namespaceSelector`, `podSelector`, `ipBlock`), such as your
+ingress controller's namespace:
+
+```yaml
+profileDefaults:
+  networkPolicy:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+```
+
+A dev server seldom has a sign-in of its own: set it. `kubectl
+port-forward` doesn't go through these policies, and keeps working.
+
 ## Running it day to day
 
 | To | In the admin UI | Or |
@@ -139,6 +234,8 @@ then open `http://localhost:8000/?tkn=<token>`.
 | switch a language or tool | the profile's **Languages / Tools** tab | `spec.languages` |
 | add a VS Code extension | the profile's **Extensions** tab | `spec.extensions` |
 | see what a sandbox was refused | the profile's **Blocked traffic** tab | `GET /api/profiles/{name}/blocked` |
+| publish a server in a sandbox | the profile's **Forwards** tab | `spec.forwards`, or `POST /api/profiles/{name}/forwards` |
+| publish one in every sandbox | **All forwards** | `POST /api/shared/forwards` |
 | stop a sandbox, keeping its volumes | **■ Suspend** (and **▶ Resume**) | `spec.suspended: true` |
 | replace VS Code's token | **New token…** on the **Access** tab | `POST /api/profiles/{name}/token` |
 | delete a sandbox and its volumes | **Delete profile** on the **Settings** tab | `kubectl delete profile <name>` |
@@ -182,6 +279,14 @@ On a cluster, also:
   (`profileDefaults.vscodeHostTemplate`) where an ingress controller or
   external-dns acts on every Ingress, so that no admin can claim a host
   another service serves ([Reaching VS Code](#reaching-vs-code)).
+- **Put a sign-in in front of every forward**, in
+  `profileDefaults.forwardIngressAnnotations` (or the VS Code Ingress's,
+  which forwards share without them): a forward has no token, and
+  publishes a server in the sandbox to whoever reaches it
+  ([Forwards](#forwards)).
+- **Let only the ingress controller reach the VS Code pods**
+  (`profileDefaults.networkPolicy.ingressFrom`): by default, every pod in
+  the cluster can reach VS Code and the forwards' servers directly.
 - **Set `admin.trustedProxies`** to your Ingress controller's addresses,
   so the admin's sign-in throttle sees real client addresses. Then let
   only the Ingress controller reach the admin's pod, with a NetworkPolicy
@@ -257,8 +362,12 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.internalRanges`, `.clientRanges` | empty (squid's defaults) | address ranges an allowlisted name must never resolve to (squid refuses the request); who may use a profile's proxy. Space-separated; narrow the first for a registry on an internal address, widen the second for an unusual pod network |
 | `profileDefaults.lan.enabled`, `.lan.clusterRanges` | `false`, empty | whether profiles' *On your network* names are used at all; the cluster's own pod and service ranges, which they may not point into (until they're listed, every pin is ignored) |
 | `profileDefaults.vscodeHostTemplate` | empty | every profile's VS Code host, made from its name: `{name}` exactly once, e.g. `hardcode-{name}.example.com` (anything else fails at `helm` time). Set, every profile gets an Ingress at its host and its own `vscodeHost` is ignored; under a wildcard certificate, keep `{name}` in the first part ([Reaching VS Code](#reaching-vs-code)). Empty: each profile's own `vscodeHost`, or none |
-| `profileDefaults.ingressClassName`, `.ingressAnnotations`, `.ingressTLSSecret` | empty | the Ingress a profile with a VS Code host gets |
-| `profiles[]` | `[]` | profiles to create with the chart: `name`, and optionally `allowlist` (default: the bundled `files/allowlist.txt`; `--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's), `languages` (empty: `profileDefaults.languages`), `extensions`, `owner`, `image`, `vscodeHost`, `suspended`, `home`, `docker`, `resources`, `env`. The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, its own or the default |
+| `profileDefaults.ingressClassName`, `.ingressAnnotations`, `.ingressTLSSecret` | empty | the Ingress a profile with a VS Code host gets, and its forwards (the class always; the annotations and TLS Secret without their own, below) |
+| `profileDefaults.forwardHostTemplate` | empty: no forwards are served | every forward's host, made from its name and the profile's: `{forward}` and `{name}` once each, e.g. `{forward}-{name}.dev.example.com` (anything else fails at `helm` time) ([Forwards](#forwards)) |
+| `profileDefaults.forwards` | `[]` | the forwards every profile has, first: `[{name: app, port: 3000}]`; a name once, a port from 1 to 65535 other than 8000 and 2376 (checked at `helm` time). The cluster's shared forwards and a profile's own come after them |
+| `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
+| `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
+| `profiles[]` | `[]` | profiles to create with the chart: `name`, and optionally `allowlist` (default: the bundled `files/allowlist.txt`; `--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's), `languages` (empty: `profileDefaults.languages`), `extensions`, `owner`, `image`, `vscodeHost`, `forwards`, `suspended`, `home`, `docker`, `resources`, `env`. The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, its own or the default |
 
 ### A cluster without requests or limits
 
@@ -309,6 +418,9 @@ spec:
   extensions: [eamodio.gitlens]
   image: registry.example.com/hardcode/vscode:1.0
   vscodeHost: team-a.code.example.com
+  forwards:
+    - { name: django, port: 9000 }
+    - { name: app, enabled: false } # one of the chart's or the cluster's, switched off here
   home: { size: 50Gi }
 ```
 
@@ -325,6 +437,7 @@ spec:
 | `upstreamDNS`, `internalRanges`, `clientRanges` | `profileDefaults` | |
 | `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only. Ignored while the chart's `profileDefaults.vscodeHostTemplate` names every profile's host: the status's message says so |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
+| `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
 | `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
@@ -341,7 +454,8 @@ with a digit: Compose has no such limit.)
 admin shows `Deleting` while Kubernetes removes a deleted profile),
 `message` (what it is waiting for, such as
 `waiting for vscode (ImagePullBackOff)`, or
-`changes apply a few seconds after the last one`), `observedGeneration`,
+`changes apply a few seconds after the last one`, and what couldn't be
+made, such as `forward django not served: …`), `observedGeneration`,
 `dnsClusterIP`, `proxyURL`, `vscodeService`, `tokenSecret`,
 `tokenRotatedAt` (when the new token VS Code was last given was asked
 for) and `lastReconciled`. `kubectl get profiles` (short name `hcp`) shows the
@@ -413,10 +527,17 @@ allowlist entries of such profiles at their next reconcile.
   **server-side applies** the rest in this order: configuration, Services,
   the **NetworkPolicies**, and only then the pods, with that IP in the VS
   Code pod's `dnsConfig` (`dnsPolicy: None`: CoreDNS is the only
-  nameserver). The Ingress comes last and on its own: a host the API
+  nameserver). The Ingresses come last, each on its own: a host the API
   refuses puts the profile in `Error` with the reason, but leaves the
-  isolated pods in place. It **removes** an Ingress or NetworkPolicies the
-  profile no longer wants (host cleared, policies switched off).
+  isolated pods, and the other Ingresses, in place. It **removes** an
+  Ingress, the forwards' Service or NetworkPolicies the profile no longer
+  wants (host cleared, a forward gone, policies switched off).
+- It reads the cluster's shared list, the ConfigMap `hardcode-shared`, on
+  every pass, so a change of it reaches every profile, those made later
+  too. The admin has every profile reconciled at once after a change it
+  makes; one made with `kubectl` arrives at the next pass, within a
+  minute. A list it can't read serves no shared forward, and every
+  profile's status says so.
 - The proxy's allowlist is **computed on every pass**: `spec.allowlist`
   with the entries this version of HardCode provides to the profile's
   languages, into the `<profile>-allowlist` ConfigMap; when that differs
@@ -521,8 +642,10 @@ build needs the certificate copied in. Moving the sidecar to HardCode's
 image comes next.
 
 NetworkPolicies: the VS Code pod may talk to its squid on 3128 and its
-CoreDNS on 53, and accept 8000; squid may reach `squidEgressCIDR` (minus
-the exceptions) and kube-system DNS; CoreDNS may send DNS anywhere.
+CoreDNS on 53, and accept 8000 and its forwards' ports (from
+`networkPolicy.ingressFrom`'s peers, or anywhere without them); squid may
+reach `squidEgressCIDR` (minus the exceptions) and kube-system DNS;
+CoreDNS may send DNS anywhere.
 
 ### RBAC
 
@@ -548,8 +671,8 @@ one release per namespace.
 | `profiles/<name>/proxy/allowlist.txt` | the `<profile>-allowlist` ConfigMap |
 | `hardcode extension add` / `remove` | `spec.extensions`, on the admin's **Extensions** tab, which also shows how far the installing has got |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts`, applied to vscode and docker |
-| `hardcode forward` | `kubectl port-forward` to the VS Code pod |
-| the gateway | an Ingress per profile (`vscodeHost`), or `kubectl port-forward` |
+| `hardcode forward` | `spec.forwards`, on the admin's **Forwards** tab (or **All forwards**, for every profile): an Ingress per forward, at the host the chart's `forwardHostTemplate` makes; `kubectl port-forward` to the VS Code pod while the chart has none |
+| the gateway | an Ingress per profile (`vscodeHost`) and per forward, or `kubectl port-forward` |
 | `hardcode down -v` / `profile remove` | `suspended: true` / deleting the Profile |
 | the `pki` and `allowlist` one-shots | the CA Secret (once) and the render init container (every pod start) |
 | `allowlist-watch`, which reloads the running proxy in place | none: the operator restarts the proxy and DNS server with each change |

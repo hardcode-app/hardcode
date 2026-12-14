@@ -3,8 +3,8 @@
 The admin UI is where a team's HardCode on [Kubernetes](kubernetes.md) is
 run from: create sandboxes (profiles) for people, choose their languages
 and tools, decide what each may reach, see what they were refused, hand
-out VS Code's address, suspend, resume and delete them, and manage the
-people who sign in. It is served by the same process as the operator, and
+out VS Code's address, publish the servers they run, suspend, resume and
+delete them, and manage the people who sign in. It is served by the same process as the operator, and
 speaks a small JSON API that the page, the end-to-end test and your own
 scripts use ([the API](#the-api)).
 
@@ -77,7 +77,7 @@ filters the list, which refreshes itself every 10 seconds.
 Open a profile from the list. The header shows its phase,
 **■ Suspend** / **▶ Resume** (scales the VS Code container, the proxy and
 the DNS server to zero, keeping their volumes) and **Open VS Code ↗** when
-the profile has a host name. Six tabs follow; a profile opens on its
+the profile has a host name. Seven tabs follow; a profile opens on its
 languages and tools.
 
 #### Languages / Tools
@@ -204,6 +204,38 @@ from the sandbox's own traffic, so it gets a look before it is allowed
 A row that says *resolves to an internal address* points inside the
 network; **Allow on your network** fills in the On your network form.
 
+#### Forwards
+
+![Forwards tab](images/admin-profile-forwards.png)
+
+The servers in the sandbox that are published at an address of their own:
+a dev server in the VS Code container, or a port a Docker container
+publishes (`docker run -p`), each listening on `0.0.0.0`
+([Kubernetes](kubernetes.md#forwards)). Each row has the forward's name,
+its port and its address, which the cluster makes of the forward's name
+and the profile's (`django` of `team-a` is
+`https://django-team-a.dev.example.com/`).
+
+- First come the forwards every profile has: the chart's (*chart*), and
+  the cluster's shared ones from [All forwards](#all-forwards)
+  (*shared*). A switch turns one off on this profile, and back on. Giving
+  one another port here moves it on this profile alone, and **✕** puts it
+  back.
+- Then the profile's own: **Name** and **Port**, then **Add**, with the
+  address the name makes shown as you type; **✕** removes one.
+- A forward that isn't served says why: switched off, or *not served*
+  with the operator's reason (a host somebody else has, a port that is the
+  pod's own). A name whose address another profile, VS Code or another
+  Ingress has already is refused as you add it.
+- Where the cluster serves no forwards (its chart has no
+  `forwardHostTemplate`), the tab says so, and each row has the
+  `kubectl port-forward` that reaches the port instead.
+
+A forward has no token: whoever reaches its address reaches the server,
+unless the cluster's Ingress settings put a sign-in in front of it. Only
+admins add, switch and remove forwards; a member sees their profile's,
+with their addresses. Nothing restarts for a forward.
+
 #### Access
 
 ![Access tab](images/admin-profile-access.png)
@@ -270,6 +302,25 @@ rule the other three act on: *ssh tunnel* removes, enables or disables the
 each profile, whether it changed; an invalid entry is refused before
 anything is touched. A provided entry can be enabled or disabled
 everywhere, but not removed (each profile reports the refusal).
+
+## All forwards
+
+![All forwards](images/admin-shared-forwards.png)
+
+Admins only. The forwards every profile on this cluster has, those made
+later too: the chart's (*chart*, as they are), then the cluster's shared
+ones, which you keep here. **Name** and **Port**, then **Add to every
+profile**, adds one; **✕** removes one from every profile; adding one
+that is there already with another port moves it. The result lists each
+profile's address for it, or why it isn't served there (switched off on
+that profile, a host somebody else has). A profile switches one off on
+its [Forwards](#forwards) tab, and gives one another port there.
+
+The list is kept in the ConfigMap `hardcode-shared`, beside the profiles,
+and isn't copied into them: every profile has it as it is now. A name
+that would make no address even for the shortest profile name is
+refused. The operator applies a change to every profile at once; nothing
+restarts.
 
 ## Requests
 
@@ -350,9 +401,11 @@ isn't there for them at all. On their own profiles they can:
   asks or changes; what they add waits for an admin when they ask. A
   member who asks can say why, which the admins see.
 
-The image, the VS Code host, the volumes, the Docker sidecar, the memory
-limits and the owner are an admin's: a member's Settings tab shows them,
-and has only **Suspended** to change. **All allowlists** and **People**
+The image, the VS Code host, the forwards, the volumes, the Docker
+sidecar, the memory limits and the owner are an admin's: a member's
+Settings tab shows them, and has only **Suspended** to change; their
+**Forwards** tab shows the forwards and their addresses, without the
+switches and buttons. **All allowlists**, **All forwards** and **People**
 aren't there for them.
 
 Switching a language or tool on opens the entries HardCode provides for
@@ -415,7 +468,8 @@ only while that list is empty.
 - **A profile is a member's** when its `spec.owner` is their email. Every
   request about a profile checks it: another's profile is `404` to a
   member, as if it weren't there, and an admin's route (the bulk
-  allowlist, the accounts, approving and denying) is `403`. The account
+  allowlist, the forwards, the shared list, the accounts, approving and
+  denying) is `403`. The account
   is read on every request, so a change of role or rights applies at
   once.
 - **What a member may change**: `PATCH /api/profiles/{name}` with
@@ -500,12 +554,12 @@ operator applies a profile's changes five seconds after its last).
 | `POST /api/login` | `{email, password}` | `{"next": "totp"}` or, when not yet enrolled, `{"next": "enrol", "otpauth", "secret", "qr"}` (an SVG data URL); sets the cookie. `401` wrong, `429` throttled |
 | `POST /api/totp` | `{code}` | `{"ok": true, "email"}`; `401` `wrong code` for a wrong or already-used code (the fifth wrong one ends the challenge: sign in again), any other `401` (`sign in first` once the 5-minute challenge has expired) means the challenge is over |
 | `POST /api/logout` | `{}` | `{"ok": true}` |
-| `GET /api/me` | | `{"email", "namespace", "role": "admin"\|"member", "rights", "mail", "vscodeHostTemplate"}` or `null`; `rights` is a member's (`null` for an admin), `mail` whether new requests are emailed to the admins, `vscodeHostTemplate` the chart's template for every profile's VS Code host (`""` without one) |
+| `GET /api/me` | | `{"email", "namespace", "role": "admin"\|"member", "rights", "mail", "vscodeHostTemplate", "forwardHostTemplate"}` or `null`; `rights` is a member's (`null` for an admin), `mail` whether new requests are emailed to the admins, `vscodeHostTemplate` the chart's template for every profile's VS Code host (`""` without one), `forwardHostTemplate` its template for every forward's (`""`: the cluster serves no forwards) |
 | `GET /api/profiles` | | `[summary…]`: `name`, `createdAt`, `image`, `suspended`, `phase` (the operator's, or `Deleting` while Kubernetes removes the profile), `message`, `languages` (the keys of the languages and tools that are on, in catalogue order), `entries`, `rw`, `ssh`, `vscodeHost`, `owner` (an email, or `""`). A member gets only their own |
 | `GET /api/languages` | | the catalogue, languages first and then tools: `[{key, name, desc, kind: "language"\|"tool", domains, extensions}…]` (`domains`: the allowlist entries it opens; `extensions`: the VS Code extensions it brings) |
-| `POST /api/profiles` | `{name, from?, languages?, image?, vscodeHost?, owner?}` | `201` summary, with the name as stored (lowercased). With `languages` (keys or the CLI's aliases, such as `js`), the profile gets them as `spec.languages`; without, a copy keeps its source's languages, and a profile from the template has none of its own (`profileDefaults.languages`, or all of them). Its `spec.allowlist` is the template's, or the copy's source's, either way; a copy never takes its source's `vscodeHost`, `vscodeToken` or `owner`. `owner` is an account's email. A member's profile is their own; `403` when they give `image`, `vscodeHost` or `owner`, or have as many profiles as their rights allow. `400` bad name (`a-z`, `0-9`, `-`, up to 32 characters, a letter first, not ending in `-`, and one the chart's `vscodeHostTemplate` makes a host name of), host name (any `vscodeHost` while the chart has a template), language or owner, `404` unknown `from` (or a member's copy of another's), `409` exists or is still being deleted |
+| `POST /api/profiles` | `{name, from?, languages?, image?, vscodeHost?, owner?}` | `201` summary, with the name as stored (lowercased). With `languages` (keys or the CLI's aliases, such as `js`), the profile gets them as `spec.languages`; without, a copy keeps its source's languages, and a profile from the template has none of its own (`profileDefaults.languages`, or all of them). Its `spec.allowlist` is the template's, or the copy's source's, either way; a copy never takes its source's `vscodeHost`, `vscodeToken` or `owner`. `owner` is an account's email. A member's profile is their own; `403` when they give `image`, `vscodeHost` or `owner`, or have as many profiles as their rights allow. `400` bad name (`a-z`, `0-9`, `-`, up to 32 characters, a letter first, not ending in `-`, and one the chart's `vscodeHostTemplate` makes a host name of, as its `forwardHostTemplate` must for each forward the profile would have), host name (any `vscodeHost` while the chart has a template), language or owner, `404` unknown `from` (or a member's copy of another's), `409` exists or is still being deleted |
 | `GET /api/template` | | `{"allowlist"}`: what new profiles start from |
-| `GET /api/profiles/{name}` | | summary + `languages` (here the whole catalogue, each entry with `enabled`) + `extensions` (every extension the VS Code container gets and why: `[{id, source: "core"\|<language key>\|"custom", enabled, duplicate?}…]`, those of languages that are off with `enabled: false`; `duplicate` marks one of the profile's own that the catalogue lists too) + `extensionStatus` (how far the running VS Code container has got with them, from the latest progress line in the last 1000 lines of its log: `{state: "installing"\|"done", installed, total, refused, failed, reasons}`, `installed` of the `total` wanted extensions in place, `refused` turned away for an unverified publisher, `failed` to be tried again, `reasons` why each of those failed, by its id (the reason the log last gave for it, at most 1000 characters, or `null` when that is further back than the lines read); while installing, `refused`, `failed` and `reasons` count this pass so far; `null` when there is no pod or no such line yet) + `spec` (with `effective`, the defaults filled in) + `status` + `allowlist` (every entry, provided and the profile's own, as in the CLI's `hardcode --json allowlist`) + `access` (`token`, `url`, `portForward`, `host`) + `requests` (those waiting for this profile: every one to an admin, a member's own to them) + `builtInResources` (whether the chart gives every container a memory limit, `profileDefaults.builtInResources`: only without, `memoryLimit` may take one away) + `version` (the spec's `generation`, for an editing precondition) |
+| `GET /api/profiles/{name}` | | summary + `languages` (here the whole catalogue, each entry with `enabled`) + `extensions` (every extension the VS Code container gets and why: `[{id, source: "core"\|<language key>\|"custom", enabled, duplicate?}…]`, those of languages that are off with `enabled: false`; `duplicate` marks one of the profile's own that the catalogue lists too) + `extensionStatus` (how far the running VS Code container has got with them, from the latest progress line in the last 1000 lines of its log: `{state: "installing"\|"done", installed, total, refused, failed, reasons}`, `installed` of the `total` wanted extensions in place, `refused` turned away for an unverified publisher, `failed` to be tried again, `reasons` why each of those failed, by its id (the reason the log last gave for it, at most 1000 characters, or `null` when that is further back than the lines read); while installing, `refused`, `failed` and `reasons` count this pass so far; `null` when there is no pod or no such line yet) + `spec` (with `effective`, the defaults filled in) + `status` + `allowlist` (every entry, provided and the profile's own, as in the CLI's `hardcode --json allowlist`) + `access` (`token`, `url`, `portForward`, `host`) + `forwards` (every forward it has, the chart's and the cluster's shared ones first: `[{name, port, source: "chart"\|"shared"\|"profile", inheritedPort, enabled, host, problem, url, portForward}…]`; `inheritedPort` is the port an entry of its own replaces, `enabled` false for one it switched off, `problem` why one isn't served, as the operator has it, `url` empty for one that isn't, and `portForward` the `kubectl` command that reaches its port without an Ingress) + `requests` (those waiting for this profile: every one to an admin, a member's own to them) + `builtInResources` (whether the chart gives every container a memory limit, `profileDefaults.builtInResources`: only without, `memoryLimit` may take one away) + `version` (the spec's `generation`, for an editing precondition) |
 | `PATCH /api/profiles/{name}` | any of `image`, `suspended`, `home`, `shared`, `docker`, `resources`, `env`, `vscodeHost`, `networkPolicy`, `upstreamDNS`, `extraVolumes`, `extraVolumeMounts`, `allowlist` (an empty `image`/`vscodeHost` removes the field; a text `allowlist` gets its final newline), `owner` (an account's email; empty: nobody's), `languages` (the whole list of languages and tools to have on; the provided allowlist entries follow it), `memoryLimit` (`{"vscode": "16Gi", "docker": null}`: a container's new memory limit, or `null` for none; only the limit changes, merged into the profile's `resources` or `dockerResources` when it has them, else given the block the container has now with the new limit; a container that has it already is left alone), plus an optional `version` (the `version` a `GET` returned: the edit is refused if the spec changed since; status updates don't count) | summary, with `restarts` and `due` when pods restart; `400` for an allowlist with an invalid entry, a `vscodeHost` that isn't a host name (or any but an empty one while the chart's `vscodeHostTemplate` names every profile's), a `home`/`shared`/`docker` `size` that isn't a Kubernetes quantity (`20Gi`, `500Mi`), or `languages` that aren't a list of known languages, or an `owner` with no account, a `memoryLimit` that isn't a quantity, is under `512Mi` or under the container's memory request, is `null` while the chart's `builtInResources` is on, or comes with the block it changes (`resources` and `memoryLimit.vscode`); `403` for a member changing anything but `suspended` and `languages`; `409` if the spec changed since the `version` given, or the profile since it was read (a `languages` change is first redone on top of a concurrent edit, a few times) |
 | `DELETE /api/profiles/{name}` | | `{"ok": true}`; the requests waiting for it are forgotten |
 | `POST /api/profiles/{name}/token` | | `{"message", "restarts", "due"}`: a new VS Code token in the profile's token Secret; the operator restarts VS Code with it a few seconds later. `400` when the spec fixes the token (`vscodeToken`), `409` before the operator has made one |
@@ -513,6 +567,9 @@ operator applies a profile's changes five seconds after its last).
 | `POST /api/profiles/{name}/allowlist` | `{op: "add"\|"remove"\|"enable"\|"disable", entry, flag?, reason?}` | `{"changed": bool}`, with the CLI's rules: a provided entry is switched off and on with an `off` line, and `add` of one switches it back on. A member's edit goes by their rights: `403` without them (or without the tick for a read-write or ssh entry it would open); one that would open something, under *ask*, is `202` `{"changed": false, "requested": true, "request"}`, with `reason` for the admins (`400` when the request would be too long, or too many are waiting). `400` invalid op, entry or flag, or `remove` of a provided entry |
 | `POST /api/profiles/{name}/lan` | `{op: "add"\|"remove", name, address?, reason?}` | `{"changed": bool, "message"}`; a member's goes as an allowlist edit does, a new name or address needing the network tick |
 | `POST /api/profiles/{name}/lan/check` | `{}` | the On your network card, every name looked up from the admin |
+| `POST /api/profiles/{name}/forwards` | `{op: "add"\|"remove"\|"enable"\|"disable", name, port?}` | `{"changed": bool, "message"}`: `add` a forward with its `name` and `port` (one it has is moved to the port; one it inherits gets an entry of its own, and its own port back when it is given it), `remove` one of its own (or its entry for an inherited one), `disable` or `enable` one the chart or the shared list gives it (`spec.forwards`' `{name, enabled: false}`). `400` for a name that isn't a-z, 0-9 and `-` with a letter first, a port that isn't 1 to 65535 or is 8000 or 2376, an address that isn't a host name, any `add` while the cluster serves no forwards, removing an inherited one (switch it off), switching one of its own, or more than 20 of its own; `409` for an address another profile's VS Code or forward, or another Ingress in the namespace, has. Admins only |
+| `GET /api/shared` | | the cluster's shared list: `{"forwards": [{name, port}…], "chartForwards", "problem"}`; `chartForwards` are the chart's, which come first, and `problem` what keeps the ConfigMap `hardcode-shared` from being read (`""`). Admins only |
+| `POST /api/shared/forwards` | `{op: "add"\|"remove", name, port?}` | `{"changed": bool, "message", "profiles"}`: a forward added to the shared list (moved, when it is there with another port) or removed from it; `profiles` says, for an added one, each profile's address for it, `switched off on this profile`, or `not served: …`. Every profile is reconciled at once. `400` as for one profile's, for a name that makes no host name even for a profile called `a`, more than 20, or removing one that isn't there. Admins only |
 | `POST /api/allowlist/bulk` | the same as `…/allowlist` | `{"<profile>": "changed"\|"unchanged"\|"error: …"}`; `400` invalid op or entry. Admins only |
 | `GET /api/requests` | | `[request…]`: waiting first (newest first), then decided (the latest decision first). Each has `id`, `profile`, `by`, `kind` (`entry` or `lan`), `op`, `entry`, `flag`, `access` (what it would open: `""`, `rw` or `ssh`), `address`, `reason`, `createdAt`, `state` (`pending`, `approved`, `denied`), `decidedBy`, `decidedAt`, `profileGone` and `notTheirs` (its profile now belongs to someone else). A member gets their own |
 | `POST /api/requests/{id}/approve` | `{}` | `{"request", "changed"}`: the change is made; `404` no such request or its profile has gone, `409` decided already or the profile no longer the asker's. Admins only |
@@ -574,6 +631,7 @@ cd admin && K8S_API=http://127.0.0.1:8001 K8S_NAMESPACE=sandbox ADMIN_EMAIL=you@
 admin/hardcode_admin/web.py        the API and the page's routes (Flask)
 admin/hardcode_admin/operator.py   watch, reconcile, status
 admin/hardcode_admin/manifests.py  the objects one Profile turns into
+admin/hardcode_admin/shared.py     the cluster's shared list, in the ConfigMap hardcode-shared
 admin/hardcode_admin/k8s.py        a urllib client for the Kubernetes API: get, list, server-side apply, merge patch, create, delete, logs, watch
 admin/hardcode_admin/auth.py       scrypt passwords, the accounts (roles and rights), sessions, the login throttle
 admin/hardcode_admin/approvals.py  members' requests: asked for, approved, denied

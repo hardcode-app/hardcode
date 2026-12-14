@@ -654,6 +654,135 @@ def check_prune_hours(suite: Suite) -> None:
         )
 
 
+def check_forwards(suite: Suite) -> None:
+    """
+    The forwards: profileDefaults.forwardHostTemplate and .forwards handed
+    to the operator as they are, and refused at helm's time unless the
+    template names {forward} and {name} once each and makes a host name of
+    them, and each forward has a name and a port a forward may have; a
+    chart profile's own forwards on its Profile.
+    """
+
+    def with_json(key: str, value: object) -> tuple[harness.Output, list[dict]]:
+        """
+        The admin rendered with *value* at profileDefaults.*key*, given as
+        JSON: --set would read a value starting with { as a list.
+        """
+        return render_admin(options=("--set-json", f"profileDefaults.{key}={json.dumps(value)}"))
+
+    template = "{forward}-{name}.dev.example.com"
+    forwards = [{"name": "app", "port": 3000}]
+
+    rendered, documents = render_admin(
+        options=(
+            "--set-json",
+            f"profileDefaults.forwardHostTemplate={json.dumps(template)}",
+            "--set-json",
+            f"profileDefaults.forwards={json.dumps(forwards)}",
+        )
+    )
+    suite.require("the admin renders with forwards", rendered.ok, rendered.text)
+
+    defaults = profile_defaults(documents)
+    suite.check(
+        "the template and the forwards reach the operator as they are",
+        defaults["forwardHostTemplate"] == template and defaults["forwards"] == forwards,
+        json.dumps(defaults, indent=2),
+    )
+
+    rendered, documents = render_admin()
+    defaults = profile_defaults(documents)
+    suite.check(
+        "without them, no forwards are served",
+        defaults["forwardHostTemplate"] == "" and defaults["forwards"] == [],
+        json.dumps(defaults, indent=2),
+    )
+
+    for case, refused in {
+        "without {forward}": "{name}.dev.example.com",
+        "without {name}": "{forward}.dev.example.com",
+        "with {forward} twice": "{forward}-{forward}-{name}.dev.example.com",
+    }.items():
+        rendered, _ = with_json("forwardHostTemplate", refused)
+        suite.check(
+            f"a forward template {case} is refused",
+            not rendered.ok and "names {forward} and {name} exactly once each" in rendered.text,
+            rendered.text,
+        )
+
+    rendered, _ = with_json("forwardHostTemplate", "{forward}-{name}")
+    suite.check(
+        "a forward template that makes no host name is refused",
+        not rendered.ok and "which isn't a host name" in rendered.text,
+        rendered.text,
+    )
+
+    for case, (refused, said) in {
+        "VS Code's port": ([{"name": "app", "port": 8000}], "the VS Code pod's own"),
+        "the Docker daemon's port": ([{"name": "app", "port": 2376}], "the VS Code pod's own"),
+        "a name starting with a digit": ([{"name": "9lives", "port": 3000}], "isn't a forward's name"),
+        "a port out of range": ([{"name": "app", "port": 70000}], "a number from 1 to 65535"),
+        "a port that isn't a number": ([{"name": "app", "port": "http"}], "a number from 1 to 65535"),
+        "a name twice": ([{"name": "app", "port": 3000}, {"name": "app", "port": 3001}], "names app twice"),
+    }.items():
+        rendered, _ = with_json("forwards", refused)
+        suite.check(f"a forward with {case} is refused", not rendered.ok and said in rendered.text, rendered.text)
+
+    # A chart profile's own forwards are on its Profile.
+    profiles = render_profiles(
+        suite,
+        "profiles[0].name=team-a",
+        "profiles[0].forwards[0].name=django",
+        "profiles[0].forwards[0].port=9000",
+    )
+    suite.check(
+        "a chart profile carries its own forwards",
+        profiles[0]["spec"].get("forwards") == [{"name": "django", "port": 9000}],
+        json.dumps(profiles[0]["spec"].get("forwards")),
+    )
+
+
+def check_ingress_from(suite: Suite) -> None:
+    """
+    profileDefaults.networkPolicy.ingressFrom: NetworkPolicy peers, handed
+    to the operator as they are; anything else refused at helm's time.
+    """
+
+    def with_peers(peers: object) -> tuple[harness.Output, list[dict]]:
+        return render_admin(options=("--set-json", f"profileDefaults.networkPolicy.ingressFrom={json.dumps(peers)}"))
+
+    rendered, documents = render_admin()
+    suite.check(
+        "by default, the VS Code pods may be reached from anywhere, as before",
+        profile_defaults(documents)["networkPolicy"]["ingressFrom"] == [],
+        rendered.text[-2000:],
+    )
+
+    peers = [
+        {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}},
+        {"ipBlock": {"cidr": "10.1.0.0/16"}},
+    ]
+    rendered, documents = with_peers(peers)
+    suite.require("the admin renders with peers", rendered.ok, rendered.text)
+    suite.check(
+        "the peers reach the operator as they are",
+        profile_defaults(documents)["networkPolicy"]["ingressFrom"] == peers,
+        json.dumps(profile_defaults(documents)["networkPolicy"], indent=2),
+    )
+
+    for case, refused in {
+        "a peer that isn't a list": {"podSelector": {}},
+        "a peer of another kind": [{"namespace": "ingress-nginx"}],
+        "an empty peer": [{}],
+    }.items():
+        rendered, _ = with_peers(refused)
+        suite.check(
+            f"{case} is refused",
+            not rendered.ok and "profileDefaults.networkPolicy.ingressFrom" in rendered.text,
+            rendered.text,
+        )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -684,6 +813,12 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the Docker sidecar's prune")
     check_prune_hours(suite)
+
+    suite.section("forwards")
+    check_forwards(suite)
+
+    suite.section("who may reach a VS Code pod")
+    check_ingress_from(suite)
 
 
 if __name__ == "__main__":

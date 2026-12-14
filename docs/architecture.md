@@ -155,7 +155,8 @@ takes every change written. `hardcode apply` makes the batch at once.
 The [operator](kubernetes.md) builds the same thing per `Profile` object: a
 StatefulSet with the VS Code container and the docker sidecar in one pod, a Deployment and
 Service each for squid and CoreDNS, the allowlist rendered by the same init
-container, and NetworkPolicies in place of the internal network. The
+container, NetworkPolicies in place of the internal network, and
+Ingresses in place of the gateway (one for VS Code, one for each forward). The
 [Helm docs](kubernetes.md#how-it-maps-to-compose) map one to the other.
 
 ## Code layout

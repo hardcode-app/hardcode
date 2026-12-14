@@ -198,6 +198,70 @@ spec:
             {{- fail (printf "profileDefaults.vscodeHostTemplate makes %s of a profile called team-a, which isn't a host name: dot-separated parts of a-z, 0-9 and -, each up to 63 characters" $sample) }}
             {{- end }}
             {{- end }}
+            {{- /*
+              The forwards' host template names {forward} and {name}
+              exactly once each, and with a forward's name and a profile's
+              in it is a host name, by the same rule.
+            */}}
+            {{- with .Values.profileDefaults.forwardHostTemplate }}
+            {{- if or (ne (len (splitList "{forward}" .)) 2) (ne (len (splitList "{name}" .)) 2) }}
+            {{- fail "profileDefaults.forwardHostTemplate names {forward} and {name} exactly once each, e.g. {forward}-{name}.dev.example.com" }}
+            {{- end }}
+            {{- $sample := replace "{name}" "team-a" . | replace "{forward}" "web" }}
+            {{- if or (gt (len $sample) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $sample)) }}
+            {{- fail (printf "profileDefaults.forwardHostTemplate makes %s of a forward called web of a profile called team-a, which isn't a host name: dot-separated parts of a-z, 0-9 and -, each up to 63 characters" $sample) }}
+            {{- end }}
+            {{- end }}
+            {{- /*
+              The forwards every profile has: {name, port} entries, each
+              name once and a DNS label that starts with a letter, each port
+              a whole number from 1 to 65535 that isn't the VS Code pod's
+              own (8000, VS Code; 2376, the Docker daemon's TLS API).
+            */}}
+            {{- $forwardNames := list }}
+            {{- range .Values.profileDefaults.forwards }}
+            {{- if not (kindIs "map" .) }}
+            {{- fail "profileDefaults.forwards lists {name, port} entries, e.g. [{name: app, port: 3000}]" }}
+            {{- end }}
+            {{- $forwardName := toString .name }}
+            {{- if not (regexMatch "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" $forwardName) }}
+            {{- fail (printf "profileDefaults.forwards: %q isn't a forward's name: a-z, 0-9 and -, up to 63 characters, starting with a letter and not ending in -" $forwardName) }}
+            {{- end }}
+            {{- if has $forwardName $forwardNames }}
+            {{- fail (printf "profileDefaults.forwards names %s twice" $forwardName) }}
+            {{- end }}
+            {{- $forwardNames = append $forwardNames $forwardName }}
+            {{- if not (or (kindIs "float64" .port) (kindIs "int64" .port) (kindIs "int" .port)) }}
+            {{- fail (printf "profileDefaults.forwards: %s's port is a number from 1 to 65535" $forwardName) }}
+            {{- end }}
+            {{- $port := int .port }}
+            {{- if or (lt $port 1) (gt $port 65535) (ne (float64 $port) (float64 .port)) }}
+            {{- fail (printf "profileDefaults.forwards: %s's port is a number from 1 to 65535" $forwardName) }}
+            {{- end }}
+            {{- if or (eq $port 8000) (eq $port 2376) }}
+            {{- fail (printf "profileDefaults.forwards: %s can't have port %d, the VS Code pod's own (8000 is VS Code, 2376 the Docker daemon's TLS API)" $forwardName $port) }}
+            {{- end }}
+            {{- end }}
+            {{- /*
+              Who may reach a VS Code pod: a list of NetworkPolicy peers,
+              each with namespaceSelector, podSelector or ipBlock and
+              nothing else. A list the API server would refuse fails here,
+              where it is said, rather than in every profile's status.
+            */}}
+            {{- $ingressFrom := default (list) .Values.profileDefaults.networkPolicy.ingressFrom }}
+            {{- if not (kindIs "slice" $ingressFrom) }}
+            {{- fail "profileDefaults.networkPolicy.ingressFrom lists NetworkPolicy peers (namespaceSelector, podSelector, ipBlock)" }}
+            {{- end }}
+            {{- range $ingressFrom }}
+            {{- if or (not (kindIs "map" .)) (empty .) }}
+            {{- fail "profileDefaults.networkPolicy.ingressFrom: each peer has a namespaceSelector, a podSelector or an ipBlock" }}
+            {{- end }}
+            {{- range $key, $_ := . }}
+            {{- if not (has $key (list "namespaceSelector" "podSelector" "ipBlock")) }}
+            {{- fail (printf "profileDefaults.networkPolicy.ingressFrom: a peer has namespaceSelector, podSelector or ipBlock, not %s" $key) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: PROFILE_DEFAULTS_JSON
               value: {{ .Values.profileDefaults | toJson | quote }}
             {{- with .Values.admin.url }}
