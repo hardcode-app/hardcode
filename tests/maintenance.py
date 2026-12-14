@@ -9,7 +9,9 @@ themselves (against a fake GitHub). Nothing here reaches the network.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import subprocess
@@ -236,7 +238,9 @@ def check_ages(suite: Suite) -> None:
                 "tag_last_pushed": days_ago(20),
             },
             "https://api.github.com/repos/helm/helm/releases/tags/v4.3.1": {"published_at": days_ago(17)},
-            pins.CLOUD_IMAGE.listing: cloud_listing({"20261001": 31, "20261015": 17}),
+            # 20261029's folder is listed as 20 days old, but its serial
+            # names a date three and a half days ago.
+            pins.CLOUD_IMAGE.listing: cloud_listing({"20261001": 31, "20261015": 17, "20261029": 20}),
             "https://api.github.com/repos/kubernetes-sigs/kind/releases/tags/v0.34.0": {
                 "published_at": days_ago(30),
                 "assets": [
@@ -274,6 +278,11 @@ def check_ages(suite: Suite) -> None:
         "a cloud image's build is as old as the listing says its folder is; one it doesn't list can't be dated",
         published(pins.Pin("cloud-image", cloud, "20261015")) == NOW - timedelta(days=17)
         and "lists no release-00000000" in published(pins.Pin("cloud-image", cloud, "00000000")),
+    )
+    suite.check(
+        "...nor older than its serial's own date, whatever the listing says",
+        published(pins.Pin("cloud-image", cloud, "20261029")) == datetime(2026, 10, 29, tzinfo=timezone.utc),
+        str(published(pins.Pin("cloud-image", cloud, "20261029"))),
     )
     suite.check(
         "a digest the tag has moved on from can't be dated",
@@ -802,7 +811,9 @@ def check_vendor(suite: Suite) -> None:
 
     # The VM's cloud image, beside binaries that are as new as they get: its
     # newest build a week old, with the checksum its SHA256SUMS gives.
-    answers[pins.CLOUD_IMAGE.listing] = cloud_listing({"20260901": 60, "20261015": 17, "20261029": 3})
+    # 20261028's folder is listed as a month old, but its serial is four
+    # days old: not taken.
+    answers[pins.CLOUD_IMAGE.listing] = cloud_listing({"20260901": 60, "20261015": 17, "20261028": 30, "20261029": 3})
     answers[pins.CLOUD_IMAGE.checksums("20261015")] = (
         "d" * 64
         + " *ubuntu-26.04-server-cloudimg-amd64-disk-kvm.img\n"
@@ -840,6 +851,34 @@ def check_vendor(suite: Suite) -> None:
             and merge.needs_a_person(pins_pull(), [commit_of(written, "github-actions[bot]")]) == ""
             and pins.VM_DOCKERFILE in merge.PINS_FILES["pins/vendor-binaries"],
             written,
+        )
+
+    # cloud-images.ubuntu.com down: the cloud image is left as it is, and
+    # said, and the binaries move all the same.
+    outage = FakeRegistries({url: answer for url, answer in answers.items() if "cloud-images" not in url})
+    with tempfile.TemporaryDirectory(prefix="hc-vendor-") as temporary:
+        root = Path(temporary)
+        (root / "images/build").mkdir(parents=True)
+        (root / "images/vm").mkdir(parents=True)
+        (root / pins.BUILD_DOCKERFILE).write_text(
+            text.replace("ARG HELM_VERSION=4.3.1", "ARG HELM_VERSION=4.3.0"), encoding="utf-8"
+        )
+        before = "FROM ubuntu AS cloud-image\nARG CLOUD_IMAGE_SERIAL=20260901\nARG CLOUD_IMAGE_SHA256_AMD64=old\n"
+        (root / pins.VM_DOCKERFILE).write_text(before, encoding="utf-8")
+        message = root / "message.txt"
+
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            code = pins.vendor(True, message, root, outage, NOW)
+
+        suite.check(
+            "a cloud-images outage holds back the cloud image alone, saying so; the binaries move all the same",
+            code == 0
+            and "ARG HELM_VERSION=4.3.1\n" in (root / pins.BUILD_DOCKERFILE).read_text(encoding="utf-8")
+            and (root / pins.VM_DOCKERFILE).read_text(encoding="utf-8") == before
+            and "the VM's cloud image is left as it is" in said.getvalue()
+            and message.read_text(encoding="utf-8").startswith("build(deps): bump the build image's helm\n"),
+            said.getvalue() + message.read_text(encoding="utf-8"),
         )
 
     both = [

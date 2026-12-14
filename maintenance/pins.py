@@ -23,8 +23,9 @@ Beside the vendor binaries, the build image pins the AppImage's tools at
 the release tags the Tauri CLI names; they aren't moved here, but aged
 like any release. A GitHub release is as old as its newest file: an asset
 uploaded again after the release was published counts from then. A
-cloud image's release is as old as cloud-images.ubuntu.com's listing says
-its folder is: the time a file was last added to it.
+cloud image's build is as old as the later of its serial's date and the
+time cloud-images.ubuntu.com's listing gives its folder (when a file was
+last added to it).
 
 The actions the workflows use aren't aged here: Dependabot's cooldown holds
 them back a week, and each one waits for a person before it is merged.
@@ -572,22 +573,40 @@ def published(pin: Pin, fetch: Fetch) -> datetime:
 
 def cloud_image_releases(image: CloudImage, fetch: Fetch) -> dict[str, datetime]:
     """
-    Each build of *image*'s release the listing has, by serial, with the
-    time the listing gives its folder (UTC, as cloud-images.ubuntu.com
-    writes it).
+    Each build of *image*'s release the listing has, by serial, with when
+    it was published: the later of the time the listing gives its folder
+    (UTC, as cloud-images.ubuntu.com writes it) and its serial's own date,
+    so that neither a folder's old time nor a serial dated ahead passes off
+    a young build as a week old.
     """
     text = fetch(image.listing, {}).decode("utf-8", "replace")
     releases = {}
 
     for match in CLOUD_RELEASE.finditer(text):
         when = LISTED_TIME.search(match.group(2))
-        if when is not None:
-            releases[match.group(1)] = datetime.fromisoformat(f"{when.group(1)}T{when.group(2)}:00+00:00")
+        if when is None:
+            continue
+
+        try:
+            listed = datetime.fromisoformat(f"{when.group(1)}T{when.group(2)}:00+00:00")
+            dated = serial_date(match.group(1))
+        except ValueError as error:
+            raise PinError(f"{image.listing}: release-{match.group(1)}'s time can't be read ({error})") from error
+
+        releases[match.group(1)] = max(listed, dated)
 
     if not releases:
         raise PinError(f"{image.listing} lists no release-YYYYMMDD folders with their times")
 
     return releases
+
+
+def serial_date(serial: str) -> datetime:
+    """
+    A cloud image build's serial ("20261201", or "20261201.1") as the date
+    it names, at its start, UTC.
+    """
+    return datetime.strptime(serial[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
 
 
 def _image_published(pin: Pin, fetch: Fetch) -> datetime:
@@ -930,9 +949,17 @@ def vendor(
 
     updates = vendor_updates(dockerfiles[BUILD_DOCKERFILE], fetch, now)
 
+    # cloud-images.ubuntu.com not answering, or answering with what can't
+    # be read, holds back the cloud image alone: said, and the binaries'
+    # updates go on.
     if (root / VM_DOCKERFILE).exists():
         dockerfiles[VM_DOCKERFILE] = (root / VM_DOCKERFILE).read_text(encoding="utf-8")
-        update = cloud_image_update(dockerfiles[VM_DOCKERFILE], fetch, now)
+        try:
+            update = cloud_image_update(dockerfiles[VM_DOCKERFILE], fetch, now)
+        except PinError as error:
+            print(f"the VM's cloud image is left as it is: {error}", file=sys.stderr)
+            update = None
+
         if update is not None:
             updates.append(update)
 
