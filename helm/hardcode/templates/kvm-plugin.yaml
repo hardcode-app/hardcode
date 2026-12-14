@@ -1,0 +1,176 @@
+{{- /*
+  HardCode's KVM device plugin (images/kvm-plugin), on every node the
+  DaemonSet reaches: it registers hardcode-app.github.io/kvm with the
+  kubelet and gives /dev/kvm, read-write, to the containers that ask for it,
+  while the node's /dev/kvm exists, belongs to kvm.group and is read-write
+  for that group (values.yaml's kvm block; docs/security.md).
+
+  Nothing in it is privileged. Its two containers each have only what
+  their part needs:
+
+  - plugin: the gRPC service the kubelet talks to, over a socket in the
+    kubelet's device-plugin directory. That directory and the kubelet's
+    socket in it belong to root, mode 0750 and 0755: the process runs as
+    root to make its socket there and connect to the kubelet's, with every
+    capability dropped, so root's ownership of those two is all it has.
+    It never sees the node's /dev.
+  - probe: looks at the node's /dev/kvm every ten seconds and writes what it
+    saw to a file the two share. It needs the node's /dev, read-only: a
+    hostPath of /dev/kvm itself can't be had on a node without one (typed
+    CharDevice, the pod would never start there; untyped, the kubelet would
+    make a directory at /dev/kvm on the node, which KVM's device could
+    never take again). /dev always exists. The probe sees it as an
+    unprivileged user with no capabilities, and the container runtime's
+    device rules let no container open the node's devices beyond its usual
+    few (null, zero, random, a terminal): it sees the devices, and opens
+    none. It doesn't run as root, which owns most of /dev, so that root's
+    terminals on the node (/dev/pts, which those rules allow) stay out of
+    its reach.
+*/}}
+{{- $kvm := .Values.kvm }}
+{{- $plugin := $kvm.devicePlugin }}
+{{- /*
+  kvm.group: null (or empty), or a whole number from 1 up; not 0, root's
+  group, which every pod using KVM would get as a supplementary group. A
+  number from a values file is a float to Helm, from --set an int; a quoted
+  "108" is refused.
+*/}}
+{{- $group := $kvm.group }}
+{{- $groupSet := and (not (kindIs "invalid" $group)) (ne (toString $group) "") }}
+{{- if $groupSet }}
+{{- if not (or (kindIs "int64" $group) (kindIs "float64" $group)) }}
+{{- fail "kvm.group is the gid that owns /dev/kvm on the nodes: a whole number from 1, e.g. 108 (stat -c %g /dev/kvm on a node says it), or null" }}
+{{- end }}
+{{- if or (ne (float64 $group) (floor $group)) (lt (float64 $group) 1.0) (gt (float64 $group) 4294967294.0) }}
+{{- fail "kvm.group is the gid that owns /dev/kvm on the nodes: a whole number from 1 (not 0, root's group), e.g. 108 (stat -c %g /dev/kvm on a node says it), or null" }}
+{{- end }}
+{{- end }}
+{{- if not (kindIs "bool" $plugin.enabled) }}
+{{- fail "kvm.devicePlugin.enabled is true or false" }}
+{{- end }}
+{{- if $plugin.enabled }}
+{{- if not $groupSet }}
+{{- fail "kvm.group is required with kvm.devicePlugin.enabled: the gid that owns /dev/kvm on the nodes, e.g. 108 (stat -c %g /dev/kvm on a node says it)" }}
+{{- end }}
+{{- $count := $plugin.count }}
+{{- if not (or (kindIs "int64" $count) (kindIs "float64" $count)) }}
+{{- fail "kvm.devicePlugin.count is how many containers per node may have /dev/kvm: a whole number from 1 to 1000" }}
+{{- end }}
+{{- if or (ne (float64 $count) (floor $count)) (lt (float64 $count) 1.0) (gt (float64 $count) 1000.0) }}
+{{- fail "kvm.devicePlugin.count is how many containers per node may have /dev/kvm: a whole number from 1 to 1000" }}
+{{- end }}
+{{- /*
+  The kubelet's device-plugin directory: an absolute path whose last part
+  is device-plugins, with no . or .. in it. The plugin is root in it, so
+  a mistake such as /var/lib/kubelet (every pod's volumes) or / is refused.
+*/}}
+{{- $kubeletDir := $plugin.kubeletDir }}
+{{- if or (not (kindIs "string" $kubeletDir)) (not (regexMatch "^/(.+/)?device-plugins/?$" $kubeletDir)) (regexMatch "(^|/)\\.\\.?(/|$)" $kubeletDir) }}
+{{- fail "kvm.devicePlugin.kubeletDir is the kubelet's device-plugin directory on the nodes: an absolute path ending in /device-plugins, e.g. /var/lib/kubelet/device-plugins (MicroK8s: /var/snap/microk8s/common/var/lib/kubelet/device-plugins)" }}
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "hardcode.fullname" . }}-kvm-plugin
+  labels:
+    {{- include "hardcode.labels" . | nindent 4 }}
+    app.kubernetes.io/component: kvm-plugin
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "hardcode.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: kvm-plugin
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "hardcode.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: kvm-plugin
+    spec:
+      # It talks to the kubelet alone, over Unix sockets: no API token.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $plugin.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $plugin.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: plugin
+          image: {{ required "kvm.devicePlugin.image is the plugin's image" $plugin.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --group
+            - {{ $group | int64 | quote }}
+            - --count
+            - {{ $count | int64 | quote }}
+            - --directory
+            - /var/lib/kubelet/device-plugins
+            - --report
+            - /run/hardcode-kvm/node.json
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: device-plugins
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: report
+              mountPath: /run/hardcode-kvm
+              readOnly: true
+          resources:
+            requests: { cpu: 10m, memory: 48Mi }
+            limits: { memory: 128Mi }
+        - name: probe
+          image: {{ $plugin.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - probe
+            - --device
+            - /host/dev/kvm
+            - --report
+            - /run/hardcode-kvm/node.json
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: dev
+              mountPath: /host/dev
+              readOnly: true
+            - name: report
+              mountPath: /run/hardcode-kvm
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { memory: 48Mi }
+      volumes:
+        - name: device-plugins
+          hostPath:
+            path: {{ $kubeletDir | quote }}
+            type: Directory
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: report
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+{{- end }}

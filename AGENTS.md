@@ -30,6 +30,10 @@ A change is complete when all of these are true:
   The Docker sidecar's runc wrapper has unit tests beside it
   (`images/docker/test_hardcode_runc.py`); `tests/docker.py` runs it with
   the real runc on real images, then runs the daemon where Docker allows.
+  So do the KVM device plugin and the VM's entrypoint
+  (`images/kvm-plugin/test_hardcode_kvm.py`, `images/vm/test_hardcode_vm.py`);
+  `tests/vm.py` runs them in their images, the plugin against a kubelet
+  (`tests/fixtures/fake_kubelet.py`) and the entrypoint with a fake qemu.
   Run the suite for what you touched (`tests/run_all.py` runs everything)
   and **report the real result**, including failures and skips.
 - **Docs** in `docs/` say what the code now does: the page for the part you
@@ -91,6 +95,12 @@ A change is complete when all of these are true:
   changes nothing else in a container's spec, reads an image's files only
   inside the image's root (`RESOLVE_IN_ROOT`), and passes every other runc
   command through unchanged.
+- The KVM device plugin (`images/kvm-plugin`) gives a container that asks
+  for it `/dev/kvm`, read-write, and nothing else, and only on nodes whose
+  `/dev/kvm` is KVM's, of `kvm.group` and read-write for it. Nothing in
+  its DaemonSet is privileged: the plugin is root with no capabilities and
+  the kubelet's directory alone, the probe unprivileged with the node's
+  `/dev` read-only ([docs/security.md](docs/security.md)).
 - The repository's settings are part of the model: the rulesets on `main`
   and on `v*` tags, immutable releases, actions pinned by commit, approval
   for outside contributors, secret push protection
@@ -121,7 +131,9 @@ A change is complete when all of these are true:
   (`images/build/run.sh uv lock --project images/admin`).
 - The CLI stays standard-library Python 3.9+; the admin stays Flask,
   gunicorn and qrcode; the Docker sidecar's runc wrapper stays
-  standard-library Python, on the Python of Docker's image; the app's page
+  standard-library Python, on the Python of Docker's image; the KVM device
+  plugin stays grpcio and protobuf (grpcio-tools only to build it); the
+  VM's entrypoint stays standard-library Python; the app's page
   stays plain JS; Rust stays the thin shell it is. A new runtime
   dependency anywhere is a discussion, not a
   commit.

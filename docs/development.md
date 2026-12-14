@@ -12,14 +12,18 @@ images/gateway/             publishes ports from the internal network to the hos
 images/docker/              the Docker sidecar: Docker's docker:dind-rootless image with hardcode_runc.py on top, the runc wrapper
                             that gives containers and build steps the proxy CA; test_hardcode_runc.py, its unit tests
 images/admin/               the Kubernetes operator + admin UI image; pyproject.toml and uv.lock, its Python packages
+images/kvm-plugin/          the KVM device plugin (hardcode_kvm), which gives pods /dev/kvm; proto/, the kubelet's device-plugin API,
+                            vendored with its licence; pyproject.toml and uv.lock, its Python packages; test_hardcode_kvm.py, its unit tests
+images/vm/                  the VM sidecar: qemu and Ubuntu 26.04's cloud image; hardcode_vm.py, its entrypoint; test_hardcode_vm.py,
+                            its unit tests
 images/build/               the build image: the Ubuntu 26.04 environment everything is built and tested in (run.sh runs a command there);
                             pyproject.toml and uv.lock, its Python packages; uv/requirements.txt, uv itself
 cli/hardcode                the command, runnable from the checkout (with the checkout's stack)
 cli/hardcode_cli/           the Python package; cli/tests/ its unit tests; cli/pyproject.toml, and cli/setup.py, which puts the stack into the package
 app/src/                    the desktop app's page; app/src-tauri/ the Rust shell
 admin/hardcode_admin/       the operator and admin API (Flask); admin/tests/
-helm/hardcode/              the chart: CRD, operator, profiles
-tests/                      the test suites, in Python (commits.py, lint.py, cli.py, app.py, admin.py, proxy.py, images.py, docker.py, helm.py, release.py, maintenance.py, e2e_kind.py, run_all.py), their shared harness.py and their fixtures/
+helm/hardcode/              the chart: CRD, operator, profiles, the KVM device plugin
+tests/                      the test suites, in Python (commits.py, lint.py, cli.py, app.py, admin.py, proxy.py, images.py, docker.py, vm.py, helm.py, release.py, maintenance.py, e2e_kind.py, run_all.py), their shared harness.py and their fixtures/
 release/                    a release's steps (release.py), its known vulnerabilities (scan.py, scan.sh), its notes (notes.md, dev-notes.md), and the updater's public key (updater.pub, once there is one)
 maintenance/                what keeps dependencies moving: what is pinned and how old (pins.py), and which updates merge themselves (merge.py)
 docs/                       this documentation; docs/images/ the screenshots; docs/tools/ how they are made
@@ -200,12 +204,16 @@ its workflow starts CI by hand on its branch, and the job runs there too.
 The actions aren't aged there: Dependabot's cooldown holds them, and a
 person merges them.
 
-**Python packages through uv, by hash.** The admin image and the build
-image take their Python libraries from PyPI, never from the archive's
-`python3-*` packages, so the two never mix. Each image's `pyproject.toml`
+**Python packages through uv, by hash.** The admin image, the KVM device
+plugin's and the build image take their Python libraries from PyPI, never
+from the archive's `python3-*` packages, so the two never mix. Each image's `pyproject.toml`
 lists what it needs, and `uv.lock` beside it locks that and everything it
 pulls in, with every file's hash: the build image's for Linux, macOS and
-Windows, since the release's macOS and Windows builds install it too. The
+Windows, since the release's macOS and Windows builds install it too; the
+plugin's has grpcio-tools besides, in a group of its own (`generate`),
+which makes the kubelet API's Python code from the vendored
+`proto/api.proto` while the image is built, from the same lock as the
+grpcio and protobuf it is for, and isn't in the image. The
 archive's pip installs uv itself, pinned by hash in
 `images/build/uv/requirements.txt`; uv then installs a lock with
 `uv sync --locked --no-build`: every file checked against its hash, wheels
@@ -215,7 +223,7 @@ project's `exclude-newer = "1 week"` keeps everything it locks, the
 packages pulled in included, a week old, as Dependabot's cooldown does.
 After changing a `pyproject.toml`, lock again in the build image:
 `images/build/run.sh uv lock --project images/admin` (or
-`images/build`); `uv lock --upgrade` moves everything to its newest
+`images/build`, `images/kvm-plugin`); `uv lock --upgrade` moves everything to its newest
 week-old version.
 
 **Merged without anyone, when nothing needs anyone.** After every CI run,

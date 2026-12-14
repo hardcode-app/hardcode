@@ -41,7 +41,8 @@ spec:                                 team-a-squid              Deployment + Ser
   provisioners leave it: the pod gives it to its user as it starts.
 - **Images the cluster can pull.** A released chart points at the images
   that release published on GHCR
-  (`ghcr.io/hardcode-app/hardcode-{vscode,squid,gateway,admin}`).
+  (`ghcr.io/hardcode-app/hardcode-{vscode,squid,gateway,admin}`, and
+  `hardcode-kvm-plugin` with [KVM on the nodes](#kvm-on-the-nodes)).
   Development builds publish `edge` and `sha-<commit>` tags. To use your
   own, build them from this repository and push them to your registry.
 
@@ -498,6 +499,10 @@ On a cluster, also:
   throttle sees (when the list is the pod network, that is every pod in
   the cluster). `admin.podLabels` gives the pod a label for your policy
   to select it by.
+- **Keep the KVM device plugin to the nodes meant for virtual machines**
+  (`kvm.devicePlugin.nodeSelector`), when it is on: on each node it runs,
+  one of its containers is root, with no capabilities, beside the kubelet
+  ([KVM on the nodes](#kvm-on-the-nodes)).
 - **Mind the nodes.** Kubernetes lets a pod reach the node it runs on
   whatever the policies say, so node-local services (a metadata endpoint,
   a node-level DNS cache, the kubelet) need a node firewall or a CNI with
@@ -527,6 +532,67 @@ On a cluster, also:
   card says. Pins into those ranges are refused.
 
 The [security model](security.md#not-covered) lists every limit.
+
+## KVM on the nodes
+
+HardCode's KVM device plugin lets pods use KVM, the hardware
+virtualisation that runs virtual machines at full speed, without making
+any container privileged. It runs on the nodes as a DaemonSet
+(`hardcode-kvm-plugin`), tells each node's kubelet that it can give out
+`hardcode-app.github.io/kvm`, and gives each container that asks for it
+`/dev/kvm`, read-write, and nothing else. `/dev/kvm` is shared: a node
+offers `kvm.devicePlugin.count` of them (100), so that many containers
+there can have it at once. A pod asks for it in a container's resource
+limits: `hardcode-app.github.io/kvm: 1`.
+
+It is off by default. To switch it on:
+
+1. **Find the group that owns `/dev/kvm` on your nodes.** On a node:
+
+   ```sh
+   stat -c '%G %g %a' /dev/kvm     # e.g. "kvm 108 660"
+   ```
+
+   The number (108 here) must be the same on every node that should run
+   virtual machines, and `/dev/kvm` must be read-write for that group:
+   660, as the udev rules of Ubuntu and most distributions make it.
+
+2. **Give the chart that group, and switch the plugin on:**
+
+   ```sh
+   helm upgrade hardcode hardcode/hardcode --reuse-values \
+     --set kvm.devicePlugin.enabled=true --set kvm.group=108
+   ```
+
+   On MicroK8s, add
+   `--set kvm.devicePlugin.kubeletDir=/var/snap/microk8s/common/var/lib/kubelet/device-plugins`,
+   where it keeps the kubelet's device plugins. `kvm.devicePlugin.nodeSelector`
+   and `.tolerations` keep the plugin to the nodes you choose. From a
+   checkout, build its image yourself
+   (`docker build -f images/kvm-plugin/Dockerfile -t <registry>/hardcode-kvm-plugin .`),
+   push it, and name it in `kvm.devicePlugin.image`.
+
+3. **See what each node offers:**
+
+   ```sh
+   kubectl get nodes -o custom-columns='NODE:.metadata.name,KVM:.status.allocatable.hardcode-app\.github\.io/kvm'
+   kubectl -n hardcode logs ds/hardcode-kvm-plugin -c plugin
+   ```
+
+   A node whose `/dev/kvm` is missing, belongs to another group or isn't
+   read-write for it offers none, and the plugin's log says which (one
+   line each time that changes). A pod that needs KVM is placed only on a
+   node that offers it, and waits (*Pending*) while none does.
+
+The plugin isn't privileged
+([security model](security.md#kvm-on-kubernetes-the-device-plugin)),
+but it mounts two folders of each node's (the kubelet's device-plugin
+directory, and `/dev`, read-only, to see `/dev/kvm`), and one of its
+containers runs as root: the release's namespace must allow that, as the
+Docker sidecar's privileged container already needs (Pod Security's
+*privileged* level). Nodes that enforce SELinux may refuse an
+unprivileged container the kubelet's directory; the chart has no setting
+for that.
 
 ## Reference
 
@@ -573,6 +639,12 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
 | `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (when it has none, its `ingressAnnotations`; `{}`: nothing) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
 | `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
+| `kvm.devicePlugin.enabled` | `false` | HardCode's KVM device plugin on the nodes ([KVM on the nodes](#kvm-on-the-nodes)) |
+| `kvm.devicePlugin.image` | `hardcode-kvm-plugin:latest` (a released chart: the release's image on GHCR) | the plugin's image |
+| `kvm.devicePlugin.kubeletDir` | `/var/lib/kubelet/device-plugins` | the kubelet's device-plugin directory on the nodes; MicroK8s: `/var/snap/microk8s/common/var/lib/kubelet/device-plugins`. An absolute path ending in `/device-plugins` (anything else fails at `helm` time) |
+| `kvm.devicePlugin.count` | `100` | how many containers on a node may have `/dev/kvm` at once: a whole number from 1 to 1000 |
+| `kvm.devicePlugin.nodeSelector`, `.tolerations` | `{}`, `[]` | the nodes the plugin runs on |
+| `kvm.group` | `null` | the gid that owns `/dev/kvm` on the nodes (`stat -c %g /dev/kvm`); a node whose `/dev/kvm` has another group, or isn't read-write for it, offers no KVM. Required with the plugin: a whole number, not 0 (root's group), checked at `helm` time |
 | `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists' |
 
 ### A cluster without requests or limits
@@ -933,6 +1005,7 @@ helm/hardcode/values.yaml
 helm/hardcode/crds/profiles.hardcode-app.github.io.yaml   the CRD (installed by helm on first install; upgrade it with kubectl apply: the operator checks it keeps spec.access)
 helm/hardcode/templates/operator.yaml           ServiceAccount, Role, RoleBinding, bootstrap Secret, Deployment, Service, Ingress
 helm/hardcode/templates/profiles.yaml           the profiles from values
+helm/hardcode/templates/kvm-plugin.yaml         the KVM device plugin's DaemonSet, with kvm.devicePlugin.enabled
 helm/hardcode/templates/NOTES.txt               what helm install prints: how to reach the admin UI and the profiles
 helm/hardcode/files/allowlist.txt               the bundled allowlist new profiles start with: their own part (the template's)
 ```

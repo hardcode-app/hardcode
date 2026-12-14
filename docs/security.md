@@ -207,6 +207,58 @@ and CoreDNS the DNS server that answers name lookups.
   is no `docker` inside. That is the harder sandbox, for profiles that
   don't need containers.
 
+### KVM on Kubernetes: the device plugin
+
+HardCode's KVM device plugin (`images/kvm-plugin`, the chart's
+`kvm.devicePlugin`, off by default) gives pods `/dev/kvm` without making
+any container privileged. A device plugin is part of the node's trusted
+base: the kubelet gives a container whatever the plugin's answer to
+`Allocate` names, devices and mounts alike, and the plugin shares the
+kubelet's device-plugin directory with every other plugin on the node.
+HardCode's answer is `/dev/kvm`, read-write, and nothing else (no mounts,
+environment, annotations or CDI devices, and never `m`, which would let a
+container make device files), which `tests/vm.py` checks against a
+kubelet over the real API.
+
+- **Nothing is privileged.** Both of the DaemonSet's containers drop every
+  capability, can't gain privileges, have a read-only root, a memory limit
+  and the runtime's default seccomp profile. The pod has no API token and
+  no host network, PIDs or IPC.
+- **The plugin runs as root, for two files.** The kubelet's device-plugin
+  directory is root's (mode 0750), and so is the kubelet's socket in it
+  (0755): connecting to that socket, and making the plugin's own beside
+  it, take root's ownership, and with every capability dropped that
+  ownership is all root has. The plugin mounts that directory and nothing
+  else of the node's; it never sees the node's `/dev`. The chart refuses
+  a `kubeletDir` that doesn't end in `/device-plugins`, so that a typo
+  can't give it `/var/lib/kubelet` (every pod's volumes) or `/`.
+- **A second container sees the node's `/dev`, as an unprivileged user.**
+  Whether `/dev/kvm` exists, and its owner and mode, can only be read
+  where it is. A hostPath of `/dev/kvm` itself won't do: typed as a
+  character device, the pod would never start on a node without one;
+  untyped, the kubelet would make a directory at `/dev/kvm` on such a
+  node, which KVM's device could then never take. So the probe mounts the
+  node's `/dev`, read-only, runs as uid 65532 with no capabilities, looks
+  at `/dev/kvm` with `lstat` every ten seconds, and writes what it saw to
+  a file in memory that the plugin reads. The container runtime's device
+  rules let it open none of the node's devices beyond the few every
+  container has (`null`, `zero`, `random`, terminals): it sees the device
+  files, and opens none. It isn't root, which owns most of `/dev`, so
+  that the node's terminals those rules do allow (`/dev/pts`), which
+  belong to whoever is logged in there, stay out of its reach. The
+  read-only mount leaves the filesystems mounted under `/dev`
+  (`/dev/shm`, `/dev/mqueue`) as they are on the node: what the probe
+  could write there, as any unprivileged user can, counts against its
+  48 MiB memory limit.
+- **KVM is advertised only where an unprivileged qemu can use it**:
+  KVM's own device (10:232, not a link), owned by `kvm.group` and
+  read-write for that group. On any other node, or when the probe hasn't
+  reported for half a minute, the plugin advertises nothing and refuses
+  `Allocate`, and its log says why.
+- **`kvm.group` is never 0.** Pods that use KVM get it as a
+  supplementary group, and root's group would give them every file it
+  may write; the chart refuses it, and so does the plugin.
+
 ### The coding agents
 
 - **Claude Code's telemetry and error reporting are off**, and their hosts

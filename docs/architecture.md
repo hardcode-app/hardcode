@@ -166,8 +166,8 @@ Ingresses in place of the gateway (one for VS Code, one for each forward). The
 | `cli/hardcode_cli` | Python 3.9+, standard library | `docker compose`; edits the profile's files |
 | `app/` | Rust (Tauri 2) + plain HTML/JS | the CLI, as `hardcode --json …` subprocesses |
 | `admin/hardcode_admin` | Python, Flask | the Kubernetes API; imports `hardcode_cli` for the catalogue, the allowlist (its edits, and what the proxy is given) and log parsing |
-| `images/*` | Dockerfiles and bash | — |
-| `helm/hardcode` | Helm | installs the CRD, the operator/admin Deployment and `Profile` objects |
+| `images/*` | Dockerfiles, bash, and Python for the Docker sidecar's runc wrapper, the KVM device plugin (gRPC) and the VM's entrypoint | the KVM device plugin: the kubelet, over its device-plugin socket |
+| `helm/hardcode` | Helm | installs the CRD, the operator/admin Deployment, `Profile` objects and the KVM device plugin's DaemonSet |
 
 The CLI is the single source of behaviour for the Compose stack; the app has
 no logic of its own, and the admin shares the parsers, so the three never

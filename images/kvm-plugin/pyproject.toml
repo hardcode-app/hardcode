@@ -1,0 +1,30 @@
+# The KVM device plugin's Python packages (images/kvm-plugin/Dockerfile):
+# grpcio and protobuf, which the kubelet's device-plugin API is spoken in.
+# grpcio-tools, in the generate group, makes the API's Python code from
+# proto/api.proto while the image is built, from the same lock, so the code
+# always matches the grpcio and protobuf beside it; it isn't in the image.
+# uv.lock beside this locks them, and all they pull in, by hash; uv
+# installs them from it onto the archive's Python, beside none of the
+# archive's Python libraries.
+#
+# After changing the list, lock again in the build image:
+#   images/build/run.sh uv lock --project images/kvm-plugin
+# Dependabot moves the lock after that.
+
+[project]
+name = "hardcode-kvm-plugin-image"
+version = "0"
+requires-python = ">=3.14"
+dependencies = ["grpcio", "protobuf"]
+
+[dependency-groups]
+generate = ["grpcio-tools"]
+
+[tool.uv]
+# An environment, not a package to build.
+package = false
+# Only what was published a week ago or earlier, as the age gate
+# (maintenance/pins.py ages) and Dependabot's cooldown have it.
+exclude-newer = "1 week"
+# The image is Linux only.
+environments = ["sys_platform == 'linux'"]

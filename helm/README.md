@@ -152,8 +152,10 @@ Code host, `vscodeHostTemplate` to name every profile's host from its
 name, `forwardHostTemplate` and `forwards` for forwards,
 `networkPolicy.ingressFrom` for who may reach the VS Code pods,
 `sharedAllowlist` for entries every profile has, and `access` for access
-options), `admin.declarative`, and `profiles[]` to create profiles with
-the chart: every key of an entry but `name` goes into the Profile's spec
+options), `admin.declarative`, `kvm.devicePlugin` and `kvm.group` for
+HardCode's KVM device plugin on the nodes
+([KVM on the nodes](../docs/kubernetes.md#kvm-on-the-nodes)), and
+`profiles[]` to create profiles with the chart: every key of an entry but `name` goes into the Profile's spec
 as it is given (any field of the CRD), and an empty or missing
 `allowlist` is the bundled one.
 

@@ -360,3 +360,31 @@ profiles: []
 #    access: ""             # e.g. developers, from profileDefaults.access.options
 #    forwards: []           # e.g. [{name: django, port: 9000}]
 #    suspended: false
+
+# KVM on the nodes, for the profiles that run a virtual machine.
+kvm:
+  # HardCode's KVM device plugin: a DaemonSet that registers the resource
+  # hardcode-app.github.io/kvm with each node's kubelet, and gives /dev/kvm,
+  # read-write and nothing else, to each container that asks for it. It
+  # advertises KVM only on nodes whose /dev/kvm exists, belongs to
+  # kvm.group and is read-write for that group; on any other node it says
+  # why in its log and advertises nothing, so the scheduler places pods
+  # that need KVM only where they can run. It isn't privileged: it needs
+  # the kubelet's device-plugin directory and the node's /dev, read-only,
+  # to see /dev/kvm (docs/security.md).
+  devicePlugin:
+    enabled: false
+    image: hardcode-kvm-plugin:latest
+    # The kubelet's device-plugin directory. MicroK8s keeps it under
+    # /var/snap/microk8s/common/var/lib/kubelet/device-plugins.
+    kubeletDir: /var/lib/kubelet/device-plugins
+    # /dev/kvm is shared: how many containers per node may have it (1 to
+    # 1000).
+    count: 100
+    nodeSelector: {}
+    tolerations: []
+  # The gid that owns /dev/kvm on the nodes (normally root:kvm 0660; stat -c
+  # %g /dev/kvm on a node says it). Pods that use KVM get it as a
+  # supplementary group, so qemu runs as an unprivileged user. Required with
+  # the device plugin; a whole number, not 0 (root's group).
+  group: null

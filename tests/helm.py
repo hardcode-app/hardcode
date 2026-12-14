@@ -1281,6 +1281,153 @@ def check_profile_passthrough(suite: Suite) -> None:
     )
 
 
+def render_kvm_plugin(*settings: str, options: tuple[str, ...] = ()) -> tuple[harness.Output, list[dict]]:
+    """
+    The whole chart rendered with *settings* (``--set`` values) and helm's
+    *options*: the output, and the KVM device plugin's DaemonSets in it.
+    """
+    import yaml
+
+    command = ["helm", "template", "hc", CHART, "--namespace", "sandbox"]
+    for setting in settings:
+        command += ["--set", setting]
+    command += options
+
+    rendered = harness.run(command)
+    documents = [document for document in yaml.safe_load_all(rendered.text) if document] if rendered.ok else []
+
+    return rendered, [document for document in documents if document["kind"] == "DaemonSet"]
+
+
+def check_kvm_plugin(suite: Suite) -> None:
+    """
+    kvm.devicePlugin: off by default; on, a DaemonSet that isn't privileged,
+    whose plugin runs as root with no capabilities and only the kubelet's
+    directory, and whose probe runs unprivileged with the node's /dev
+    read-only; kvm.group, count and kubeletDir checked at helm's time.
+    """
+    rendered, daemonsets = render_kvm_plugin()
+    suite.check("off by default: no DaemonSet", rendered.ok and daemonsets == [], rendered.text[-500:])
+
+    on = ("kvm.devicePlugin.enabled=true", "kvm.group=108")
+    rendered, daemonsets = render_kvm_plugin(
+        *on,
+        "kvm.devicePlugin.count=40",
+        "kvm.devicePlugin.nodeSelector.kvm=yes",
+        "imagePullSecrets[0].name=registry",
+    )
+    suite.require("on, it renders one DaemonSet", rendered.ok and len(daemonsets) == 1, rendered.text[-2000:])
+
+    daemonset = daemonsets[0]
+    pod = daemonset["spec"]["template"]["spec"]
+    containers = {container["name"]: container for container in pod["containers"]}
+    plugin, probe = containers.get("plugin", {}), containers.get("probe", {})
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+
+    def mounts(container: dict) -> dict:
+        return {mount["name"]: mount for mount in container.get("volumeMounts", [])}
+
+    suite.check(
+        "the DaemonSet is the plugin's (hc-hardcode-kvm-plugin), with its image, the pull secrets and the node "
+        "selector",
+        daemonset["metadata"]["name"] == "hc-hardcode-kvm-plugin"
+        and set(containers) == {"plugin", "probe"}
+        and plugin["image"] == probe["image"] == "hardcode-kvm-plugin:latest"
+        and pod.get("imagePullSecrets") == [{"name": "registry"}]
+        and pod.get("nodeSelector") == {"kvm": "yes"},
+        json.dumps(pod, indent=2),
+    )
+    suite.check(
+        "the plugin is given the group and the count",
+        plugin["args"][:5] == ["serve", "--group", "108", "--count", "40"],
+        str(plugin["args"]),
+    )
+
+    for name, container in containers.items():
+        security = container["securityContext"]
+        suite.check(
+            f"{name}: not privileged, no capabilities, no privilege escalation, a read-only root, a memory limit",
+            "privileged" not in security
+            and security["capabilities"] == {"drop": ["ALL"]}
+            and security["allowPrivilegeEscalation"] is False
+            and security["readOnlyRootFilesystem"] is True
+            and "memory" in container["resources"]["limits"],
+            json.dumps(container, indent=2),
+        )
+
+    suite.check(
+        "nothing of the node's but what the two need: no host network, PIDs or IPC, no API token",
+        not any(pod.get(key) for key in ("hostNetwork", "hostPID", "hostIPC"))
+        and pod["automountServiceAccountToken"] is False
+        and set(volumes) == {"device-plugins", "dev", "report"},
+        json.dumps(pod, indent=2),
+    )
+    suite.check(
+        "the plugin: root (owner of the kubelet's directory), the kubelet's directory and the probe's report "
+        "read-only, never the node's /dev",
+        plugin["securityContext"]["runAsUser"] == 0
+        and set(mounts(plugin)) == {"device-plugins", "report"}
+        and mounts(plugin)["report"].get("readOnly") is True
+        and mounts(plugin)["device-plugins"]["mountPath"] == "/var/lib/kubelet/device-plugins"
+        and volumes["device-plugins"]["hostPath"] == {"path": "/var/lib/kubelet/device-plugins", "type": "Directory"},
+        json.dumps({"plugin": plugin, "volumes": volumes}, indent=2),
+    )
+    suite.check(
+        "the probe: unprivileged, the node's /dev read-only (a directory that always exists, never /dev/kvm "
+        "itself), and the report",
+        probe["securityContext"]["runAsUser"] == 65532
+        and probe["securityContext"]["runAsNonRoot"] is True
+        and set(mounts(probe)) == {"dev", "report"}
+        and mounts(probe)["dev"] == {"name": "dev", "mountPath": "/host/dev", "readOnly": True}
+        and volumes["dev"]["hostPath"] == {"path": "/dev", "type": "Directory"}
+        and "emptyDir" in volumes["report"]
+        and probe["args"][:3] == ["probe", "--device", "/host/dev/kvm"],
+        json.dumps({"probe": probe, "volumes": volumes}, indent=2),
+    )
+
+    # A gid from a values file is a float to Helm, from --set an int: the
+    # plugin is given the same whole number either way.
+    rendered, daemonsets = render_kvm_plugin(
+        options=("--set-json", "kvm.group=1000000", "--set", "kvm.devicePlugin.enabled=true")
+    )
+    args = daemonsets[0]["spec"]["template"]["spec"]["containers"][0]["args"] if daemonsets else []
+    suite.check(
+        "a large gid from a values file reaches the plugin as a whole number",
+        rendered.ok and args[1:3] == ["--group", "1000000"],
+        rendered.text[-500:] + str(args),
+    )
+
+    microk8s = "/var/snap/microk8s/common/var/lib/kubelet/device-plugins"
+    rendered, daemonsets = render_kvm_plugin(*on, f"kvm.devicePlugin.kubeletDir={microk8s}")
+    volume = daemonsets[0]["spec"]["template"]["spec"]["volumes"][0] if daemonsets else {}
+    suite.check(
+        "MicroK8s's directory is taken",
+        rendered.ok and volume.get("hostPath", {}).get("path") == microk8s,
+        rendered.text[-500:],
+    )
+
+    # The plugin on, with a group: what the cases below add to.
+    switched_on = ["--set", "kvm.devicePlugin.enabled=true", "--set", "kvm.group=108"]
+    refused = {
+        "no group with the plugin on": (["--set", "kvm.devicePlugin.enabled=true"], "kvm.group is required"),
+        "group 0, root's": (["--set", "kvm.group=0"], "kvm.group is the gid"),
+        "a fraction": (["--set-json", "kvm.group=1.5"], "kvm.group is the gid"),
+        "a quoted gid": (["--set-string", "kvm.group=108"], "kvm.group is the gid"),
+        "a quoted switch": (["--set-string", "kvm.devicePlugin.enabled=true"], "enabled is true or false"),
+        "count 0": (switched_on + ["--set", "kvm.devicePlugin.count=0"], "count is"),
+        "count 1001": (switched_on + ["--set", "kvm.devicePlugin.count=1001"], "count is"),
+    }
+    for directory in ("/", "/var/lib/kubelet", "relative/device-plugins", "/var/lib/../kubelet/device-plugins"):
+        refused[f"kubeletDir {directory}"] = (
+            switched_on + ["--set", f"kvm.devicePlugin.kubeletDir={directory}"],
+            "kubeletDir is the kubelet's device-plugin directory",
+        )
+
+    for case, (options, message) in refused.items():
+        rendered, _ = render_kvm_plugin(options=tuple(options))
+        suite.check(f"refused: {case}", not rendered.ok and message in rendered.text, rendered.text[-500:])
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -1329,6 +1476,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("a chart profile's spec, as given")
     check_profile_passthrough(suite)
+
+    suite.section("the KVM device plugin")
+    check_kvm_plugin(suite)
 
 
 if __name__ == "__main__":
