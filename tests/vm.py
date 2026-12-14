@@ -972,11 +972,14 @@ def check_disk(suite: Suite, world: VmWorld) -> Path:
         ran.text,
     )
 
-    # The operator reads that from the head of the log, as it is written.
+    # The operator reads that from the head of the log, as it is written:
+    # the container's own output, from its first line (docker run's, before
+    # it, aren't in a pod's log).
     sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
     from hardcode_admin.operator import vm_disk_from_log
 
-    said = vm_disk_from_log(ran.text)
+    start = ran.text.find("[vm] ")
+    said = vm_disk_from_log(ran.text[start:] if start >= 0 else "")
     suite.check(
         "the operator reads the disk's size and SIZE from the log: a 0.4 GiB disk of the 10 GiB asked",
         said is not None and said[1] == 10 * GiB and 0.3 * GiB < said[0] < 0.5 * GiB,

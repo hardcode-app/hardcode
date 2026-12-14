@@ -13,6 +13,7 @@ import unittest
 
 from hardcode_admin import manifests
 from hardcode_admin.operator import (
+    VM_DISK_READS,
     Operator,
     profiles_path,
     unschedulable_for_kvm,
@@ -32,8 +33,10 @@ DISK = f"{PVCS}/vmp-vm-disk"
 KEY = "/api/v1/namespaces/test/secrets/vmp-vm-key"
 VM_CONFIG = "/api/v1/namespaces/test/configmaps/vmp-vm"
 
-# The line the VM's sidecar logs about its disk (hardcode_vm.DISK_LINE).
+# The line the VM's sidecar logs about its disk (hardcode_vm.DISK_LINE), and
+# the SIZE a VM of the chart's defaults asks for, in bytes.
 DISK_LOG = "[vm] the guest's disk: {size} bytes (x GiB), SIZE asks for {asked} bytes (y GiB)\n"
+FIFTY_GI = 50 * 1024**3
 
 # The cluster's KVM, as the operator is given it: the device plugin on, and
 # the nodes' kvm group.
@@ -426,6 +429,22 @@ class StateTests(unittest.TestCase):
         self.assertEqual(vm_disk_from_log(head), (1024, 2048))
         self.assertIsNone(vm_disk_from_log("[vm] first start\nthe guest's disk: 1 bytes\n"))
 
+    def test_only_the_entrypoints_first_line_is_the_disk_line(self):
+        own = DISK_LOG.format(size=1024, asked=2048)
+        forged = DISK_LOG.format(size=1, asked=2048)
+        cases = {
+            "the first, not a later one": (own + forged, (1024, 2048)),
+            "none after the guest's console begins": ("[vm] first start\nSeaBIOS\n" + forged, None),
+            "none in a head that is all the guest's": ("login: \n" + forged, None),
+            "not too many digits": (DISK_LOG.format(size="9" * 5000, asked=2048), None),
+            "not 21 digits": (DISK_LOG.format(size="1" * 21, asked=2048), None),
+            "ASCII digits only": (DISK_LOG.format(size="\u0661\u0662", asked=2048), None),
+            "the whole line": ("[vm] " + own, None),
+        }
+        for case, (head, said) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(vm_disk_from_log(head), said)
+
     def test_no_node_offers_kvm(self):
         pending = {
             "status": {
@@ -571,7 +590,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_a_disk_smaller_than_asked_is_said(self):
         self.reconcile(VM_ON)
-        self.vm_pod("containerd://one", True, DISK_LOG.format(size=49816529920, asked=53687091200))
+        self.vm_pod("containerd://one", True, DISK_LOG.format(size=49816529920, asked=FIFTY_GI))
 
         status = self.reconcile(VM_ON)
         self.assertEqual(status["vm"]["disk"], {"size": "46.4Gi", "asked": "50.0Gi"})
@@ -583,7 +602,7 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(self.vm_log_reads(), 1)
 
         # A new container is read again: here with all of its disk.
-        self.vm_pod("containerd://two", True, DISK_LOG.format(size=53687091200, asked=53687091200))
+        self.vm_pod("containerd://two", True, DISK_LOG.format(size=FIFTY_GI, asked=FIFTY_GI))
         status = self.reconcile(VM_ON)
         self.assertNotIn("disk", status["vm"])
         self.assertEqual(self.vm_log_reads(), 2)
@@ -602,15 +621,64 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(self.vm_log_reads(), 3)
         self.assertNotIn("disk", status["vm"])
 
+    def test_a_sidecar_that_never_says_is_read_a_few_times(self):
+        self.reconcile(VM_ON)
+        self.vm_pod("containerd://one", False, "[vm] first start: copying the cloud image\n")
+        for _ in range(VM_DISK_READS + 3):
+            self.reconcile(VM_ON)
+
+        self.assertEqual(self.vm_log_reads(), VM_DISK_READS)
+
+    def test_what_the_guest_writes_is_never_the_disk_line(self):
+        self.reconcile(VM_ON)
+        own = "[vm] first start: copying the cloud image\n"
+        forged = DISK_LOG.format(size=1073741824, asked=FIFTY_GI)
+        heads = {
+            "after the entrypoint's own line": own
+            + DISK_LOG.format(size=FIFTY_GI, asked=FIFTY_GI)
+            + "[vm] starting the VM: qemu\n"
+            + forged
+            + "SeaBIOS (version 1.17)\n"
+            + forged,
+            "in a head that is all the guest's (a rotated log)": "Ubuntu 26.04 LTS vm ttyS0\n" + forged,
+            "with the entrypoint's line missing": own + "[vm] starting the VM: qemu\nSeaBIOS\n" + forged,
+            "with 5000 digits": DISK_LOG.format(size="9" * 5000, asked=FIFTY_GI),
+            "for another SIZE": DISK_LOG.format(size=1073741824, asked=2 * FIFTY_GI),
+        }
+        for number, (case, head) in enumerate(heads.items()):
+            with self.subTest(case=case):
+                self.vm_pod(f"containerd://{number}", True, head)
+                status = self.reconcile(VM_ON)
+                self.assertNotIn("disk", status["vm"])
+                self.assertNotEqual(status["phase"], "Error", status["message"])
+
+    def test_a_gone_profile_is_forgotten(self):
+        self.reconcile(VM_ON)
+        self.vm_pod("containerd://one", True, DISK_LOG.format(size=1073741824, asked=FIFTY_GI))
+        self.reconcile(VM_ON)
+        self.assertIn("vmp", self.operator._vm_disks)
+        self.assertIn("vmp", self.operator._reconciled)
+
+        self.operator._on_event("DELETED", self.k8s.get(f"{PROFILES}/vmp"))
+        self.assertNotIn("vmp", self.operator._vm_disks)
+        self.assertNotIn("vmp", self.operator._reconciled)
+
+        # Found gone by a reconcile, the watch's DELETED missed.
+        self.reconcile(VM_ON)
+        self.assertIn("vmp", self.operator._vm_disks)
+        self.k8s.delete(f"{PROFILES}/vmp")
+        self.operator.reconcile_by_name("vmp")
+        self.assertNotIn("vmp", self.operator._vm_disks)
+
     def test_what_a_status_leaves_out_is_removed(self):
         self.reconcile(VM_ON)
-        self.vm_pod("containerd://one", True, DISK_LOG.format(size=1073741824, asked=2147483648))
+        self.vm_pod("containerd://one", True, DISK_LOG.format(size=1073741824, asked=FIFTY_GI))
         self.reconcile(VM_ON)
         stored = self.k8s.get(f"{PROFILES}/vmp")["status"]
         self.assertEqual((stored["weakened"], stored["vm"]["disk"]["size"]), (["kvm"], "1.0Gi"))
 
         # All of its disk: the disk's report goes, the VM's state stays.
-        self.vm_pod("containerd://two", True, DISK_LOG.format(size=2147483648, asked=2147483648))
+        self.vm_pod("containerd://two", True, DISK_LOG.format(size=FIFTY_GI, asked=FIFTY_GI))
         self.reconcile(VM_ON)
         stored = self.k8s.get(f"{PROFILES}/vmp")["status"]
         self.assertEqual(stored["vm"], {"state": "ready", "message": "the guest's SSH server answers (ssh vm)"})

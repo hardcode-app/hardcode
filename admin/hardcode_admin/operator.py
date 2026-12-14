@@ -196,23 +196,50 @@ def vm_state(pod: Optional[dict]) -> dict:
 
 
 # The line the VM's sidecar logs about its disk at every start, before the
-# guest's console (hardcode_vm.DISK_LINE; keep the two alike), and how much
-# of the head of its log is read to find it.
-VM_DISK_LINE = re.compile(r"^\[vm\] the guest's disk: (\d+) bytes .*, SIZE asks for (\d+) bytes ", re.MULTILINE)
+# guest's console (hardcode_vm.DISK_LINE; keep the two alike): whole numbers
+# of bytes, ASCII digits and at most 20 of them, so that no line makes a
+# number too large to work with; SIZE in whole MiB, as the entrypoint counts
+# it. The entrypoint's own lines all start with ENTRYPOINT_LINE; the guest's
+# console, which follows in the same log, is the guest's to write.
+VM_DISK_LINE = re.compile(
+    r"\[vm\] the guest's disk: (\d{1,20}) bytes \([^)]*\), SIZE asks for (\d{1,20}) bytes \([^)]*\)",
+    re.ASCII,
+)
+ENTRYPOINT_LINE = "[vm] "
+MIB = 1024 * 1024
+
+# How much of the head of the sidecar's log is read for that line, and how
+# many times for one container before the operator stops looking.
 VM_LOG_HEAD_BYTES = 64 * 1024
+VM_DISK_READS = 5
 
 
 def vm_disk_from_log(text: str) -> Optional[tuple[int, int]]:
     """
-    The guest's disk and what SIZE asked for, in bytes, from the head of
-    the VM sidecar's log; None when the line isn't there (yet).
-    """
-    found = VM_DISK_LINE.findall(text)
-    if not found:
-        return None
+    The guest's disk and what SIZE asked for, in bytes, from the head of the
+    VM sidecar's log; None when the line isn't there.
 
-    size, asked = found[-1]
-    return int(size), int(asked)
+    Only the entrypoint's own lines are read: the first line that is the
+    disk line, among those before the first line that isn't the
+    entrypoint's (the guest's console has begun), so that nothing the guest
+    prints is taken for it. The guest still writes to the same log, and
+    once the kubelet has rotated it the head is the guest's alone: what this
+    finds is for the status's information, never acted on.
+    """
+    for line in text.splitlines():
+        if not line.startswith(ENTRYPOINT_LINE):
+            return None
+
+        found = VM_DISK_LINE.fullmatch(line)
+        if found is None:
+            continue
+
+        try:
+            return int(found.group(1)), int(found.group(2))
+        except ValueError:
+            return None
+
+    return None
 
 
 def gibibytes(size: int) -> str:
@@ -300,6 +327,22 @@ def _removing_left_out(status: dict) -> dict:
 
 
 @dataclass
+class _VmDiskSaid:
+    """
+    What one container of a profile's VM sidecar said of its disk: the
+    container (its containerID), the disk and SIZE in bytes (None until
+    read, or when it didn't say), how many times its log was read, and
+    whether to stop reading it (the line found, the guest ready without it,
+    or VM_DISK_READS reads).
+    """
+
+    container: str
+    said: Optional[tuple[int, int]] = None
+    reads: int = 0
+    settled: bool = False
+
+
+@dataclass
 class _Waiting:
     """
     A profile's changes that wait to be applied: what they add up to (its
@@ -341,11 +384,9 @@ class Operator:
         self.stop = threading.Event()
 
         # What each profile's VM sidecar said of its disk as it started, by
-        # profile: the container it was (its containerID) and the disk and
-        # SIZE, or None for a container whose log didn't say. Read once a
-        # container, from the head of its log, which the kubelet may rotate
-        # away later.
-        self._vm_disks: dict[str, tuple[str, Optional[tuple[int, int]]]] = {}
+        # profile (vm_disk_said): read from the head of its log a few times at
+        # most for each container, which the kubelet may rotate away later.
+        self._vm_disks: dict[str, _VmDiskSaid] = {}
 
         # What keeps every profile from having an access option, as
         # check_crd last found: a CRD that can't keep spec.access. Nothing
@@ -600,6 +641,7 @@ class Operator:
 
         if kind == "DELETED":
             log.info("profile %s: deleted (garbage collection removes its resources)", name)
+            self.forget(name)
             return
 
         # Our own status write echoing back; but not a new token asked for,
@@ -657,6 +699,9 @@ class Operator:
                     self.enqueue(name, hold)
                 else:
                     self.reconcile(profile)
+            else:
+                # Gone, or going: the watch's DELETED may have been missed.
+                self.forget(name)
 
         except Exception as error:  # noqa: BLE001 - the failure is reported on the object
             log.error("profile %s: %s", name, error)
@@ -1313,8 +1358,12 @@ class Operator:
             if vm["state"] != "ready":
                 message = "; ".join(part for part in (message, f"VM {vm['state']}: {vm['message']}") if part)
 
+            # What the sidecar said, only for the SIZE the spec asks now (as
+            # the entrypoint counts it, in whole MiB): a line for another is
+            # an older start's, or not the entrypoint's.
             disk = self.vm_disk_said(profile["metadata"]["name"], pod, vm["state"])
-            if disk is not None and disk[0] < disk[1]:
+            asked = int(manifests.quantity_bytes(spec["vm"]["size"])) // MIB * MIB
+            if disk is not None and disk[1] == asked and disk[0] < asked:
                 vm["disk"] = {"size": gibibytes(disk[0]), "asked": gibibytes(disk[1])}
                 short = (
                     f"the VM's disk is {vm['disk']['size']}, not the {vm['disk']['asked']} asked: "
@@ -1353,9 +1402,9 @@ class Operator:
         What the profile *name*'s running VM sidecar said of its disk as it
         started (``vm_disk_from_log``): the disk and SIZE, in bytes, or None
         when it hasn't said, or isn't running. Read from the head of its log
-        once a container: again on each pass until the line is there, and,
-        once the guest is ready, not again for that container whether it is
-        or not.
+        on each pass until the line is there, the guest is ready, or it has
+        been read VM_DISK_READS times; then not again for that container. A
+        log that can't be read counts as one without the line.
         """
         statuses = ((pod or {}).get("status") or {}).get("containerStatuses") or []
         status = next((item for item in statuses if item.get("name") == "vm"), {})
@@ -1364,15 +1413,33 @@ class Operator:
             return None
 
         known = self._vm_disks.get(name)
-        if known is not None and known[0] == container:
-            return known[1]
+        if known is None or known.container != container:
+            known = _VmDiskSaid(container)
+            self._vm_disks[name] = known
 
-        head = self.k8s.logs(pod["metadata"]["name"], "vm", limit_bytes=VM_LOG_HEAD_BYTES)
-        said = vm_disk_from_log(head)
-        if said is not None or state == "ready":
-            self._vm_disks[name] = (container, said)
+        if not known.settled:
+            known.reads += 1
+            try:
+                head = self.k8s.logs(pod["metadata"]["name"], "vm", limit_bytes=VM_LOG_HEAD_BYTES)
+            except (ApiError, OSError, http.client.HTTPException) as error:
+                log.warning("profile %s: the VM sidecar's log can't be read: %s", name, error)
+                head = ""
 
-        return said
+            known.said = vm_disk_from_log(head)
+            known.settled = known.said is not None or state == "ready" or known.reads >= VM_DISK_READS
+
+        return known.said
+
+    def forget(self, name: str) -> None:
+        """
+        Drop what the operator keeps about the profile *name* between passes,
+        once it has gone: the spec it last reconciled, the changes it waited
+        on, and what its VM's sidecar said of its disk.
+        """
+        with self._lock:
+            self._reconciled.pop(name, None)
+            self._waiting.pop(name, None)
+            self._vm_disks.pop(name, None)
 
     def set_status(self, name: str, status: dict, previous: Optional[dict] = None) -> None:
         """

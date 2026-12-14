@@ -357,6 +357,16 @@ the sandbox: code in the guest is as trusted as code in VS Code.
   with `sudo` and no password, so whoever held it could have left
   another way in. A key that may have leaked means a new disk, not only
   a new key ([how](kubernetes.md#a-virtual-machine-beside-vs-code)).
+- **The disk's size in the status is the guest's to forge.** It comes
+  from the sidecar's log, which the guest's console writes to as well.
+  The operator reads only the sidecar's own lines before the guest's
+  first, the first disk line among them, with numbers of at most 20
+  digits and the `size` the spec asks, and a line that doesn't parse is
+  no line. But once the kubelet rotates the log (which a guest can force,
+  by printing enough), its head is the guest's alone, and root in the
+  guest could write a line that passes. So the note is for information
+  only: nothing acts on it, and at worst it says the disk is smaller than
+  it is.
 - **The guest's host key is trusted on first use**, into a known-hosts
   file in memory that each start of the pod begins empty: anything in
   the pod that could answer on the guest's port in its place could do

@@ -191,7 +191,10 @@ HEADROOM_FRACTION = Decimal("0.005")
 # The line every start logs about the disk, before the guest's console: the
 # operator reads it from the head of the container's log, and says in the
 # profile's status when the disk is smaller than SIZE asks
-# (operator.vm_disk_from_log reads it; keep the two alike).
+# (operator.vm_disk_from_log reads it; keep the two alike). It takes only
+# the first such line among the entrypoint's own before the guest's first,
+# so it must come before qemu starts, and every line the entrypoint writes
+# before then starts with "[vm] " (log).
 DISK_LINE = "the guest's disk: {size} bytes ({size_words}), SIZE asks for {asked} bytes ({asked_words})"
 
 # A Kubernetes quantity: a number, and a binary or decimal suffix.

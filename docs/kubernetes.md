@@ -1118,9 +1118,12 @@ pod then has:
   and nothing is reachable that wasn't.
 
 The sidecar logs how big the guest's disk is, and how big `size` asks,
-before the guest's console; the operator reads that line from the head of
-the sidecar's log, once for each start of it, and says in the status when
-the disk is smaller.
+before the guest's console. The operator reads that line from the head of
+the sidecar's log, among the sidecar's own lines before the guest's first,
+a few times at most for each start of it, and says in the status when the
+disk is smaller than the `size` the spec asks now. The guest writes to the
+same log, so the note is for information only: nothing acts on it
+([security](security.md#a-virtual-machine-on-kubernetes)).
 
 `spec.devices: [kvm]` gives the `vscode` container the device plugin's
 resource and the pod `kvm.group`, and nothing else. A profile with
