@@ -125,7 +125,11 @@ emailed: the admin sees the exact line to add to that profile's
 `allowlist` in the values, copies it, and marks the request done (or
 declines it). Without it, a `helm upgrade` puts back every field the chart
 renders, so an entry approved in the UI on a chart-made profile would be
-lost at the next deploy.
+lost at the next deploy. Switched on where profiles exist already, it
+leaves those made in the UI running (marked *not in the deployment's
+values*) and the fields the UI set on chart-made ones in place: see
+[Switching it on where profiles exist already](../docs/kubernetes.md#switching-it-on-where-profiles-exist-already)
+for clearing them up.
 
 ## Values
 
@@ -169,8 +173,9 @@ profileDefaults:
 
 The VS Code Ingress gets `ingressAnnotations` with the option's laid over
 them, key by key; the forwards' Ingresses get the forwards' annotations
-with the option's `forwardIngressAnnotations` laid over them (or, without
-those, its `ingressAnnotations`). An option sets annotations only: hosts
+with the option's `forwardIngressAnnotations` laid over them (or, when it
+has none, its `ingressAnnotations`; `forwardIngressAnnotations: {}` lays
+nothing over them). An option sets annotations only: hosts
 and TLS Secrets stay the chart's. A profile naming an option the chart
 doesn't have gets no Ingress at all, and its status says why: it never
 falls back to the default.

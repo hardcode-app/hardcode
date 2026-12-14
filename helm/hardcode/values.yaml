@@ -49,8 +49,11 @@ admin:
   # (and emailed): an admin sees the exact line to add to that profile's
   # allowlist in profiles[] below, then marks the request done or
   # declines it. Change a profile by changing these values and deploying
-  # again. false (the default): the admin UI changes profiles, as the
-  # chart's profiles[] do.
+  # again. It works from the switch on: profiles made before in the admin
+  # UI or with kubectl keep running (marked "not in the deployment's
+  # values"), and fields the admin UI set on the chart's profiles stay;
+  # docs/kubernetes.md says how to clear them up. false (the default): the
+  # admin UI changes profiles, as the chart's profiles[] do.
   declarative: false
   service:
     type: ClusterIP
@@ -291,11 +294,13 @@ profileDefaults:
   # them, key by key. Its forwards' Ingresses get the forwards' annotations
   # above (forwardIngressAnnotations, or without them ingressAnnotations)
   # with the option's forwardIngressAnnotations laid over them, or, when
-  # the option has none, its ingressAnnotations: so VS Code can be its
-  # owner's alone while the forwards are open to the team. An option
-  # changes nothing but annotations: no host, no TLS Secret. Each name is
-  # a-z, 0-9 and -, up to 63 characters; each option has a description
-  # (optional, shown in the admin UI) and its annotations, nothing else.
+  # the option has none (left out, or null), its ingressAnnotations: so VS
+  # Code can be its owner's alone while the forwards are open to the team.
+  # forwardIngressAnnotations: {} lays nothing over the forwards' own. An
+  # option changes nothing but annotations: no host, no TLS Secret. Each
+  # name is a-z, 0-9 and -, up to 63 characters; each option has a
+  # description (optional, shown in the admin UI) and its annotations,
+  # nothing else.
   #
   # A profile that names an option this list doesn't have (one removed
   # from it, say), or that would take a default that isn't one, gets no

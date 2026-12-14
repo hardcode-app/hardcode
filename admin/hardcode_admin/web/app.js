@@ -403,6 +403,33 @@ function render() {
   bind();
 }
 
+/**
+ * Where the deployment defines the profiles, a profile it didn't make (in
+ * the admin UI or with kubectl, before the switch) still runs: its badge
+ * in the list of profiles, saying so; nothing otherwise.
+ */
+function outsideDeploymentBadge(profile) {
+  if (!profile.outsideDeployment) {
+    return '';
+  }
+
+  const why = "Made outside the chart's profiles[]: add it there, or delete it with kubectl";
+  return ` <span class="badge bad" title="${esc(why)}">not in the deployment's values</span>`;
+}
+
+/** The same on the profile's own page: what it means, and what to do about it. */
+function outsideDeploymentNote(profile) {
+  if (!profile.outsideDeployment) {
+    return '';
+  }
+
+  return (
+    '<div class="callout">Not in the deployment\'s values: this profile was made outside the chart\'s <code>profiles[]</code> ' +
+    '(here or with <code>kubectl</code>, before the deployment defined the profiles), and still runs. Add it to <code>profiles[]</code>, ' +
+    'or delete it with <code>kubectl</code>, which deletes its volumes too.</div>'
+  );
+}
+
 /** The line above every page about the profiles where the deployment defines them. */
 function declarativeNotice() {
   return (
@@ -501,7 +528,7 @@ function profilesView() {
   const rows = matching
     .map(
       (profile) => `<tr class="clickable" data-open="${esc(profile.name)}">
-    <td><b class="mono">${esc(profile.name)}</b>${owner(profile)}</td><td>${phasePill(profile)}<div class="muted small">${esc(profile.message)}</div></td>
+    <td><b class="mono">${esc(profile.name)}</b>${owner(profile)}</td><td>${phasePill(profile)}${outsideDeploymentBadge(profile)}<div class="muted small">${esc(profile.message)}</div></td>
     <td>${languageBadges(profile.languages)}</td>
     <td class="mono small nowrap">${esc(profile.image)}</td><td class="nowrap">${profile.entries} <span class="muted small">(${profile.rw} rw · ${profile.ssh} ssh)</span></td>
     <td class="muted small nowrap">${esc((profile.createdAt || '').slice(0, 10))}</td></tr>`,
@@ -1586,7 +1613,7 @@ function profileView() {
       ${suspend}
       ${openVscode}
       <button class="btn ghost" data-act="back">← Profiles</button>`,
-    html: `<div class="tabs">${tabs}</div>${body}`,
+    html: `${outsideDeploymentNote(profile)}<div class="tabs">${tabs}</div>${body}`,
   };
 }
 

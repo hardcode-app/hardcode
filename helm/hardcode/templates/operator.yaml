@@ -177,6 +177,13 @@ spec:
             {{- end }}
             - name: DECLARATIVE
               value: {{ .Values.admin.declarative | ternary "1" "0" | quote }}
+            {{- /*
+              The release, whose profiles are the deployment's: declarative
+              mode marks the others (Helm's meta.helm.sh/release-name on a
+              Profile says which made it).
+            */}}
+            - name: RELEASE_NAME
+              value: {{ .Release.Name | quote }}
             {{- /* Only false switches the operator's resources off: a quoted "false" would leave them on unnoticed. */}}
             {{- if not (kindIs "bool" .Values.profileDefaults.builtInResources) }}
             {{- fail "profileDefaults.builtInResources is true or false" }}
@@ -314,6 +321,9 @@ spec:
             {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $optionName) }}
             {{- fail (printf "profileDefaults.access.options: %q isn't an option's name: a-z, 0-9 and -, up to 63 characters, not starting or ending with -" $optionName) }}
             {{- end }}
+            {{- if kindIs "invalid" $option }}
+            {{- fail (printf "profileDefaults.access.options: %s has nothing under it: write %s: {} for an option that adds no annotations" $optionName $optionName) }}
+            {{- end }}
             {{- if not (kindIs "map" $option) }}
             {{- fail (printf "profileDefaults.access.options: %s is a map of its description, ingressAnnotations and forwardIngressAnnotations" $optionName) }}
             {{- end }}
@@ -338,7 +348,7 @@ spec:
             {{- end }}
             {{- $accessDefault := $access.default | default "" }}
             {{- if not (kindIs "string" $accessDefault) }}
-            {{- fail "profileDefaults.access.default is the name of one of profileDefaults.access.options, or empty" }}
+            {{- fail (printf "profileDefaults.access.default is the name of one of profileDefaults.access.options, or empty, as text: %v isn't (quote a name of digits, default: \"%v\", or give it with --set-string)" $accessDefault $accessDefault) }}
             {{- end }}
             {{- if and $accessDefault (not (hasKey $accessOptions $accessDefault)) }}
             {{- fail (printf "profileDefaults.access.default is %s, which isn't one of profileDefaults.access.options" $accessDefault) }}

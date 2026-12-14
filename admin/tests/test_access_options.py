@@ -119,6 +119,15 @@ class AccessOptionTests(ChartTestCase):
 
         self.assertEqual(self.stored_spec("team-a")["access"], "ryan")
 
+    def test_a_copy_takes_the_option_chosen_for_it_not_its_sources(self):
+        self.profile("team-a", access="ryan")
+
+        self.profile("default-copy", **{"from": "team-a", "access": ""})
+        self.assertNotIn("access", self.stored_spec("default-copy"), "the cluster's default, not ryan")
+
+        self.profile("chosen-copy", **{"from": "team-a", "access": "developers"})
+        self.assertEqual(self.stored_spec("chosen-copy")["access"], "developers")
+
     def test_a_member_sees_it_and_cant_change_it(self):
         member = self.member(profiles=2)
         self.profile("mine", owner=MEMBER_EMAIL, access="ryan")

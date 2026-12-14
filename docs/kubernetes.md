@@ -174,9 +174,11 @@ annotations over the chart's, key by key, and changes nothing else:
   `ingressAnnotations` over them.
 - **The forwards' Ingresses** get the chart's annotations for forwards
   (`forwardIngressAnnotations`, or without them `ingressAnnotations`) with
-  the option's `forwardIngressAnnotations` over them, or, when it has none,
-  its `ingressAnnotations`. So VS Code can be its owner's alone while its
-  forwards are open to the team, as `ryan`'s are above.
+  the option's `forwardIngressAnnotations` over them, or, when it has none
+  (left out, or `null`), its `ingressAnnotations`. So VS Code can be its
+  owner's alone while its forwards are open to the team, as `ryan`'s are
+  above. `forwardIngressAnnotations: {}` lays nothing over the forwards'
+  own: they keep the chart's.
 
 The hosts and TLS Secrets stay the chart's: an option has only a
 description and annotations. The chart checks the options as it is
@@ -188,9 +190,12 @@ have (one removed from the chart since, or a name written with `kubectl`)
 gets no Ingress at all, neither VS Code's nor its forwards', and is in
 `Error`, its status saying why (`Ingresses not applied: its access option
 ryan isn't one of the chart's …`). It never falls back to the default,
-which may let more people in; a port-forward still reaches it. So does a
-`default` that names an option the chart doesn't have. Without any
-options, every profile's Ingresses have the chart's annotations, as ever.
+which may let more people in; a port-forward still reaches it. So does
+every profile while the `default` names an option the chart doesn't have,
+or while `profileDefaults.access` is something the chart would refuse
+(given to the operator by other means): which option any profile should
+have can't then be told. Without any options, every profile's Ingresses
+have the chart's annotations, as ever.
 
 ## Forwards
 
@@ -331,12 +336,13 @@ Where HardCode is deployed from infrastructure code (a Helm release in
 Terraform, CDKTF or Argo CD), everything that shapes a profile can live in
 that code and change only with a deploy. Set `admin.declarative: true`:
 
-- **The chart's values are the only source.** The admin UI and its API
-  refuse every change to a profile (making, editing, suspending or
-  deleting one; its allowlist, extensions, packages, forwards, access
-  option and settings) and to **All allowlists** and **All forwards**.
-  Every page about the profiles says they are defined by the deployment,
-  and shows them as they are.
+- **The chart's values are the only source of changes.** The admin UI
+  and its API refuse every change to a profile (making, editing,
+  suspending or deleting one; its allowlist, extensions, packages,
+  forwards, access option and settings) and to **All allowlists** and
+  **All forwards**. Every page about the profiles says they are defined by
+  the deployment, and shows them as they are. What was changed before the
+  switch stays until you clear it up ([below](#switching-it-on-where-profiles-exist-already)).
 - **Describe the profiles in `profiles:`.** Every key of an entry but
   `name` goes into the profile's spec as it is given, so any field of the
   [`Profile` resource](#the-profile-resource) can be set there. What every
@@ -360,6 +366,56 @@ Off (the default), both the admin UI and the chart write profiles, and
 nothing reconciles the two: a `helm upgrade` puts back every field the
 chart gives a profile (its `allowlist` too, taking away an entry approved
 in the admin UI since) and keeps the fields only the admin UI set.
+
+### Switching it on where profiles exist already
+
+Declarative mode stops the admin UI changing profiles from the moment it
+is on; it doesn't undo what was changed before:
+
+- **Profiles made in the admin UI or with `kubectl` keep running**, and the
+  admin UI can no longer delete them. They are marked *not in the
+  deployment's values*, in the admin UI's list of profiles, on their page,
+  and in each one's status.
+- **A profile the chart made keeps the fields the admin UI set on it that
+  the chart doesn't give** (an access option, a memory limit, say): `helm
+  upgrade` puts back the fields the chart gives, and leaves the others.
+
+To make the chart's values the only source of every profile:
+
+1. **List the profiles the release didn't make.** Helm marks what it
+   applies with its release's name; these have none (`<none>`):
+
+   ```sh
+   kubectl -n hardcode get profiles \
+     -o custom-columns='NAME:.metadata.name,RELEASE:.metadata.annotations.meta\.helm\.sh/release-name'
+   ```
+
+2. **Move each one into `profiles:`, or delete it.** To keep one, give it
+   an entry in `profiles:` with its spec (`kubectl -n hardcode get profile
+   <name> -o yaml` shows it), and let the release take it over before you
+   deploy, or Helm refuses to touch an object another made:
+
+   ```sh
+   kubectl -n hardcode annotate profile <name> \
+     meta.helm.sh/release-name=<release> meta.helm.sh/release-namespace=hardcode
+   kubectl -n hardcode label profile <name> app.kubernetes.io/managed-by=Helm
+   ```
+
+   Otherwise delete it: `kubectl -n hardcode delete profile <name>`. That
+   deletes everything the profile has, **its volumes too**: its home
+   folder, `/shared`, and its Docker daemon's images, containers and
+   volumes. Nothing of it can be got back.
+3. **Take the fields only the admin UI set off the chart's profiles.**
+   Compare each one's spec (`kubectl -n hardcode get profile <name> -o
+   yaml`) with its entry in `profiles:`, and remove what the entry doesn't
+   have, a field at a time:
+
+   ```sh
+   kubectl -n hardcode patch profile <name> --type=json -p '[{"op": "remove", "path": "/spec/access"}]'
+   ```
+
+4. **Delete the cluster's shared list**, if there is one: it is ignored
+   anyway (`kubectl -n hardcode delete configmap hardcode-shared`).
 
 ## Keeping a team's sandboxes safe
 
@@ -477,7 +533,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.forwardHostTemplate` | empty: no forwards are served | every forward's host, made from its name and the profile's: `{forward}` and `{name}` once each, e.g. `{forward}-{name}.dev.example.com` (anything else fails at `helm` time) ([Forwards](#forwards)) |
 | `profileDefaults.forwards` | `[]` | the forwards every profile has, first: `[{name: app, port: 3000}]`; a name once, a port from 1 to 65535 other than 8000 and 2376 (checked at `helm` time). The cluster's shared forwards and a profile's own come after them |
 | `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
-| `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (or its `ingressAnnotations`) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
+| `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (when it has none, its `ingressAnnotations`; `{}`: nothing) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
 | `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
 | `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists' |
 

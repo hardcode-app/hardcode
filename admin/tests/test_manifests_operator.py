@@ -1800,7 +1800,7 @@ class SharedAllowlistTests(unittest.TestCase):
         defaults = shared.with_shared(chart_defaults(), shared.Shared(allowlist="artifacts.example.com\n"))
         spec = manifests.effective_spec(profile("p"), defaults)
 
-        self.assertEqual(spec["sharedAllowlist"], "artifacts.example.com\n")
+        self.assertEqual(spec["clusterSharedAllowlist"], "artifacts.example.com\n")
         self.assertIn(
             f"\n{allowlist.heading(allowlist.SHARED_SECTION)}\nartifacts.example.com\n", spec["proxyAllowlist"]
         )
@@ -2019,6 +2019,30 @@ class AccessOptionTests(unittest.TestCase):
         for name in options:
             self.assertTrue(manifests.access_option({"access": name}, self.chart(options))[1], name)
 
+    def test_access_settings_the_chart_would_refuse_leave_every_profile_without_ingresses(self):
+        broken = {
+            "not a map": ["developers"],
+            "a key it doesn't take": {"Default": "developers", "options": self.OPTIONS},
+            "options that aren't a map": {"default": "", "options": ["developers"]},
+            "a default that isn't a name": {"default": 5, "options": self.OPTIONS},
+        }
+
+        for case, access in broken.items():
+            defaults = {**self.defaults, "access": access}
+
+            for spec in ({}, {"access": "ryan"}):
+                option, problem = manifests.access_option(spec, defaults)
+                self.assertIsNone(option, case)
+                self.assertTrue(problem.startswith("the chart's profileDefaults.access"), f"{case}: {problem}")
+
+            self.assertEqual(self.annotations(self.rendered({}, defaults)), (None, None), case)
+            self.assertEqual(manifests.access_options(defaults), {}, case)
+
+    def test_no_access_settings_at_all_is_none(self):
+        defaults = {key: value for key, value in self.defaults.items() if key != "access"}
+
+        self.assertEqual(manifests.access_option({}, defaults), (None, ""))
+
     # -- what it changes ---------------------------------------------------------
 
     def test_vscode_has_the_charts_annotations_with_the_options_over_them(self):
@@ -2058,6 +2082,24 @@ class AccessOptionTests(unittest.TestCase):
                 "router.middlewares": "hardcode-developers@kubernetescrd",
             },
         )
+
+    def test_an_empty_map_for_the_forwards_lays_nothing_over_them(self):
+        options = {**self.OPTIONS, "ryan": {**self.OPTIONS["ryan"], "forwardIngressAnnotations": {}}}
+        vscode, forward = self.annotations(self.rendered({"access": "ryan"}, self.chart(options)))
+
+        self.assertEqual(vscode["router.middlewares"], "hardcode-developer-ryan@kubernetescrd")
+        self.assertEqual(
+            forward,
+            {"router.entrypoints": "websecure", "router.middlewares": "chart-wide"},
+            "the forwards keep the chart's, not the option's ingressAnnotations",
+        )
+
+    def test_none_for_the_forwards_gives_them_the_options_ingress_annotations(self):
+        options = {**self.OPTIONS, "ryan": {**self.OPTIONS["ryan"], "forwardIngressAnnotations": None}}
+        _, forward = self.annotations(self.rendered({"access": "ryan"}, self.chart(options)))
+
+        self.assertEqual(forward["router.middlewares"], "hardcode-developer-ryan@kubernetescrd")
+        self.assertIsNone(manifests.access_options(self.chart(options))["ryan"].forward_ingress_annotations)
 
     def test_hosts_and_certificates_stay_the_charts(self):
         objects = self.rendered({"access": "ryan"})
@@ -2124,6 +2166,25 @@ class AccessOptionTests(unittest.TestCase):
         self.assertIsNotNone(self.k8s.get(f"{STATEFULSETS}/ryan-vscode"))
         self.assertIsNotNone(self.k8s.get(f"{CONFIGMAPS}/ryan-allowlist"))
 
+    def test_the_ingresses_go_before_anything_else_in_the_pass_can_fail(self):
+        spec = {"vscodeHost": "ryan.example.com", "forwards": [{"name": "web", "port": 3000}], "access": "ryan"}
+        self.k8s.create(PROFILES, profile("ryan", spec))
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-forward.web", "ryan-vscode"])
+
+        # The option goes from the chart, and the pass then fails early on.
+        self.operator = Operator(self.k8s, self.chart({"developers": self.OPTIONS["developers"]}))
+
+        def failing(profile, names):
+            raise RuntimeError("the CA can't be read")
+
+        self.operator._proxy_ca = failing
+
+        with self.assertRaises(RuntimeError):
+            self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+
+        self.assertEqual(self.ingresses(), [], "removed before the failure")
+
     def test_a_default_that_isnt_an_option_leaves_every_profile_without_ingresses(self):
         self.operator = Operator(self.k8s, self.chart(default="gone"))
         self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "vscodeToken": "fixed-token"}))
@@ -2188,6 +2249,30 @@ class DeclarativeOperatorTests(unittest.TestCase):
             if obj["metadata"].get("labels", {}).get(manifests.LABEL_PROFILE) == "ryan"
         }
         self.assertEqual(declared, without)
+
+    def test_a_profile_the_release_didnt_make_says_so(self):
+        helm = {manifests.HELM_RELEASE_NAME: "hc", manifests.HELM_RELEASE_NAMESPACE: "test"}
+        self.k8s.create(PROFILES, profile("chart-made"))
+        self.k8s.store[f"{PROFILES}/chart-made"]["metadata"]["annotations"] = helm
+
+        declared = Operator(self.k8s, self.defaults, declarative=True, release="hc")
+        declared._proxy_ca = lambda profile, names: "CA"
+
+        outside = declared.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertIn(manifests.NOT_IN_DEPLOYMENT, outside["message"])
+        self.assertNotEqual(outside["phase"], "Error", "it runs, as it did")
+
+        inside = declared.reconcile(self.k8s.get(f"{PROFILES}/chart-made"))
+        self.assertNotIn(manifests.NOT_IN_DEPLOYMENT, inside["message"])
+
+        # Another release's, or none known, isn't this deployment's.
+        self.assertFalse(manifests.in_release(self.k8s.get(f"{PROFILES}/chart-made"), "other"))
+        self.assertFalse(manifests.in_release(self.k8s.get(f"{PROFILES}/chart-made"), ""))
+
+        # Without declarative mode, nothing is said.
+        listed = Operator(self.k8s, self.defaults, release="hc")
+        listed._proxy_ca = lambda profile, names: "CA"
+        self.assertNotIn(manifests.NOT_IN_DEPLOYMENT, listed.reconcile(self.k8s.get(f"{PROFILES}/ryan"))["message"])
 
     def test_a_shared_list_nobody_can_read_isnt_said_either(self):
         self.k8s.store[shared.path("test")] = {

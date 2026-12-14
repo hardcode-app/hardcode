@@ -512,6 +512,7 @@ class AdminApi:
         resolve: lan.Resolver = lan.resolve,
         on_shared_change: Optional[Callable[[], None]] = None,
         declarative: bool = False,
+        release: str = "",
     ):
         self.k8s = k8s
         self.users = users
@@ -521,6 +522,7 @@ class AdminApi:
         self.chart_defaults = defaults
         self.on_shared_change = on_shared_change
         self.declarative = declarative
+        self.release = release
         self.cookie_secure = cookie_secure
         self.template_allowlist = template_allowlist
         self.sessions = sessions
@@ -898,7 +900,10 @@ class AdminApi:
 
     def summarise(self, profile: dict) -> dict:
         """
-        A profile as the list of profiles shows it.
+        A profile as the list of profiles shows it. ``outsideDeployment``
+        marks, where the deployment defines the profiles, one the chart's
+        Helm release didn't make (``manifests.in_release``): made in the
+        admin UI or with kubectl before the switch, it carries on running.
         """
         spec = manifests.effective_spec(profile, self.defaults)
         entries = allowlist.effective(spec["allowlist"], spec["languages"], self.shared_allowlists())
@@ -928,6 +933,7 @@ class AdminApi:
             "ssh": sum(1 for entry in enabled if entry.flag == "ssh"),
             "vscodeHost": spec["vscodeHost"],
             "owner": self.owner_of(profile),
+            "outsideDeployment": self.declarative and not manifests.in_release(profile, self.release),
         }
 
     def vscode_access(self, profile: dict) -> dict:
@@ -2065,7 +2071,9 @@ class AdminApi:
         languages by themselves.
 
         An admin may give it an ``owner``, an account's email, and an
-        ``access`` option (``access_option_name``). A member's is their own,
+        ``access`` option (``access_option_name``); a copy never takes its
+        source's, so that an empty choice is the chart's default, as the
+        dialog says. A member's is their own,
         and only as many as their rights allow; they copy only their own
         profiles, and only what they may set themselves (``MEMBER_COPIED``),
         and can't give it an image, a host, an owner or an access option.
@@ -2135,11 +2143,13 @@ class AdminApi:
             if source and admin:
                 spec = dict(source.get("spec") or {})
 
-                # A copy gets an Ingress host, a connection token and an
-                # owner of its own.
+                # A copy gets an Ingress host, a connection token, an owner
+                # and an access option of its own: who may reach it is
+                # what the dialog chose, the cluster's default when empty.
                 spec.pop("vscodeHost", None)
                 spec.pop("vscodeToken", None)
                 spec.pop("owner", None)
+                spec.pop("access", None)
 
             if source and not admin:
                 source_spec = source.get("spec") or {}
@@ -3196,6 +3206,7 @@ def create_app(
     portal_url: str = "",
     on_shared_change: Optional[Callable[[], None]] = None,
     declarative: bool = False,
+    release: str = "",
 ) -> Flask:
     """
     The admin's Flask app.
@@ -3213,7 +3224,8 @@ def create_app(
     which reaches every profile: the operator, in the same process,
     reconciles all of them (``Operator.resync_all``); without it, its next
     resync does. *declarative* is the chart's ``admin.declarative``: the
-    chart's values are the only source of a profile's configuration.
+    chart's values are the only source of a profile's configuration, and
+    the profiles its Helm release, *release*, didn't make are marked.
     """
     api = AdminApi(
         k8s,
@@ -3230,5 +3242,6 @@ def create_app(
         resolve=resolve,
         on_shared_change=on_shared_change,
         declarative=declarative,
+        release=release,
     )
     return api.app

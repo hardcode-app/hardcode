@@ -135,6 +135,22 @@ ACCESS_OPTION_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 # Code Ingress's, and the forwards'.
 ACCESS_ANNOTATIONS = ("ingressAnnotations", "forwardIngressAnnotations")
 
+# The keys profileDefaults.access has, as the chart checks it.
+ACCESS_SETTINGS = ("default", "options")
+
+# The annotations Helm gives everything it applies, naming the release that
+# owns it and the release's namespace.
+HELM_RELEASE_NAME = "meta.helm.sh/release-name"
+HELM_RELEASE_NAMESPACE = "meta.helm.sh/release-namespace"
+
+# What a profile's status and the admin say of a profile the deployment
+# doesn't define, while it defines the profiles (declarative mode): one
+# made in the admin UI or with kubectl, before or besides the chart.
+NOT_IN_DEPLOYMENT = (
+    "not in the deployment's values: it was made outside the chart's profiles[]; "
+    "add it there, or delete it with kubectl"
+)
+
 # Squid's private networks to stay out of, unless the chart says otherwise:
 # RFC 1918, shared address space, link-local (cloud metadata) and loopback.
 PRIVATE_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8"]
@@ -186,6 +202,30 @@ _SCALE = {
     "u": 1e-6,
     "n": 1e-9,
 }
+
+
+def in_release(profile: dict, release: str) -> bool:
+    """
+    Whether *profile* is one the Helm release called *release* applied:
+    Helm's annotations on it name that release, in the profile's own
+    namespace. ``False`` for every profile while the release isn't known
+    (``release`` empty).
+
+    In declarative mode the chart's values are meant to be the only source
+    of a profile's configuration, but a profile made in the admin UI or
+    with kubectl before the switch carries on running: this tells it apart,
+    so that it can be said.
+    """
+    metadata = profile.get("metadata") or {}
+    annotations = metadata.get("annotations") or {}
+
+    if not release:
+        return False
+
+    named = annotations.get(HELM_RELEASE_NAME) == release
+    here = annotations.get(HELM_RELEASE_NAMESPACE) == metadata.get("namespace")
+
+    return named and here
 
 
 def is_quantity(value: str) -> bool:
@@ -445,8 +485,11 @@ class AccessOption:
     One of the chart's access options (``profileDefaults.access.options``):
     its ``name``, its ``description`` (empty without one), and the
     annotations it lays over the chart's on a profile's VS Code Ingress
-    (``ingress_annotations``) and on its forwards' Ingresses
-    (``forward_ingress_annotations``), each empty when it has none.
+    (``ingress_annotations``, empty when it has none) and on its forwards'
+    Ingresses (``forward_ingress_annotations``). For the forwards, ``None``
+    means the option gives none of its own, and its ``ingress_annotations``
+    are laid over theirs instead; ``{}`` means it gives an empty map, which
+    lays nothing over them.
 
     Annotations are all an option has: who may reach a profile is the
     ingress controller's to enforce (a Traefik middleware, say), and an
@@ -456,24 +499,21 @@ class AccessOption:
     name: str
     description: str = ""
     ingress_annotations: dict = field(default_factory=dict)
-    forward_ingress_annotations: dict = field(default_factory=dict)
+    forward_ingress_annotations: Optional[dict] = None
 
 
-def _annotations(value: Any) -> Optional[dict]:
+def _is_annotations(value: Any) -> bool:
     """
-    An access option's annotations as the chart gives them (*value*: a map
-    of strings, or nothing), as a dict; ``None`` for anything else.
+    Whether *value* is what an access option's annotations may be, as the
+    chart checks them: nothing (``None``), or a map of strings.
     """
     if value is None:
-        return {}
+        return True
 
     if not isinstance(value, dict):
-        return None
+        return False
 
-    if not all(isinstance(key, str) and isinstance(text, str) for key, text in value.items()):
-        return None
-
-    return dict(value)
+    return all(isinstance(key, str) and isinstance(text, str) for key, text in value.items())
 
 
 def _access_option(name: Any, settings: Any) -> Optional[AccessOption]:
@@ -484,6 +524,10 @@ def _access_option(name: Any, settings: Any) -> Optional[AccessOption]:
     map of strings), which only a profileDefaults written by other means
     could have: a profile that names it then gets no Ingress, rather than
     Ingresses wider than the option meant.
+
+    Its annotations for the forwards stay ``None`` when it has none (the
+    key missing, or null), apart from an empty map, which Helm keeps as it
+    is given.
     """
     if not isinstance(name, str) or not ACCESS_OPTION_NAME.match(name) or not isinstance(settings, dict):
         return None
@@ -492,25 +536,58 @@ def _access_option(name: Any, settings: Any) -> Optional[AccessOption]:
         return None
 
     description = settings.get("description") or ""
-    vscode = _annotations(settings.get("ingressAnnotations"))
-    forwards = _annotations(settings.get("forwardIngressAnnotations"))
+    vscode = settings.get("ingressAnnotations")
+    forwards = settings.get("forwardIngressAnnotations")
 
-    if not isinstance(description, str) or vscode is None or forwards is None:
+    if not isinstance(description, str) or not _is_annotations(vscode) or not _is_annotations(forwards):
         return None
 
-    return AccessOption(name, description, vscode, forwards)
+    return AccessOption(name, description, dict(vscode or {}), None if forwards is None else dict(forwards))
+
+
+def access_settings_problem(defaults: Optional[dict] = None) -> str:
+    """
+    What is wrong with the chart's ``profileDefaults.access`` as a whole, in
+    words a profile's status can say, as the chart would refuse it: not a
+    map, a key other than ``default`` and ``options`` (a misspelt
+    ``Default`` would otherwise leave every profile without its default),
+    options that aren't a map, a default that isn't a name. ``""`` when
+    nothing is, no access settings at all included.
+    """
+    access = (defaults or {}).get("access")
+    if access is None:
+        return ""
+
+    if not isinstance(access, dict):
+        return "the chart's profileDefaults.access isn't a map of default and options"
+
+    unknown = sorted(str(key) for key in access if key not in ACCESS_SETTINGS)
+    if unknown:
+        return f"the chart's profileDefaults.access has {', '.join(unknown)}, which isn't default or options"
+
+    options = access.get("options")
+    if options is not None and not isinstance(options, dict):
+        return "the chart's profileDefaults.access.options isn't a map of options by name"
+
+    default = access.get("default")
+    if default is not None and not isinstance(default, str):
+        return "the chart's profileDefaults.access.default isn't an option's name"
+
+    return ""
 
 
 def access_options(defaults: Optional[dict] = None) -> dict[str, AccessOption]:
     """
     The chart's access options (``profileDefaults.access.options``) by
-    name, in the chart's order; none without any. One the chart would have
-    refused is left out (``_access_option``).
+    name, in the chart's order; none without any, and none while the access
+    settings as a whole are wrong (``access_settings_problem``). One the
+    chart would have refused is left out (``_access_option``).
     """
-    access = (defaults or {}).get("access")
-    options = access.get("options") if isinstance(access, dict) else None
-    if not isinstance(options, dict):
+    if access_settings_problem(defaults):
         return {}
+
+    access = (defaults or {}).get("access") or {}
+    options = access.get("options") or {}
 
     found = {}
     for name, settings in options.items():
@@ -524,12 +601,15 @@ def access_options(defaults: Optional[dict] = None) -> dict[str, AccessOption]:
 def access_default(defaults: Optional[dict] = None) -> str:
     """
     The name of the access option a profile without one of its own gets
-    (``profileDefaults.access.default``); ``""`` when the chart names none.
+    (``profileDefaults.access.default``); ``""`` when the chart names none,
+    or its access settings are wrong (``access_settings_problem``).
     """
-    access = (defaults or {}).get("access")
-    default = access.get("default") if isinstance(access, dict) else ""
+    if access_settings_problem(defaults):
+        return ""
 
-    return str(default or "")
+    access = (defaults or {}).get("access") or {}
+
+    return str(access.get("default") or "")
 
 
 def access_option(spec: dict, defaults: Optional[dict] = None) -> tuple[Optional[AccessOption], str]:
@@ -543,8 +623,15 @@ def access_option(spec: dict, defaults: Optional[dict] = None) -> tuple[Optional
     (removed from the chart since, say), or that would get a default the
     chart doesn't have, gets a problem, and with it no Ingress at all,
     never the default's or the chart's annotations: either may let more
-    people reach it than the option it names.
+    people reach it than the option it names. So does every profile while
+    the chart's access settings as a whole are wrong
+    (``access_settings_problem``): which option any of them should have
+    can't be told.
     """
+    settings_problem = access_settings_problem(defaults)
+    if settings_problem:
+        return None, settings_problem
+
     options = access_options(defaults)
 
     own = str(spec.get("access") or "")
@@ -586,15 +673,19 @@ def forward_ingress_annotations(defaults: Optional[dict], option: Optional[Acces
     The annotations of a profile's forwards' Ingresses: the chart's for
     forwards (``profileDefaults.forwardIngressAnnotations``, or without
     any its ``ingressAnnotations``), with those of its access *option* laid
-    over them, key by key: the option's for forwards, or without any its
-    ``ingressAnnotations``. So VS Code and the forwards can differ (VS
-    Code its owner's alone, the forwards the team's), or share an option's.
+    over them, key by key: the option's for forwards, or, when it gives
+    none (the key missing, or null), its ``ingressAnnotations``. So VS Code
+    and the forwards can differ (VS Code its owner's alone, the forwards
+    the team's), or share an option's; an option's empty map for the
+    forwards leaves theirs as the chart has them.
     """
     defaults = defaults or {}
     annotations = dict(defaults.get("forwardIngressAnnotations") or defaults.get("ingressAnnotations") or {})
 
-    if option:
-        annotations.update(option.forward_ingress_annotations or option.ingress_annotations)
+    if option and option.forward_ingress_annotations is None:
+        annotations.update(option.ingress_annotations)
+    elif option:
+        annotations.update(option.forward_ingress_annotations)
 
     return annotations
 
@@ -1036,7 +1127,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     ``proxyAllowlist``: the allowlist the proxy is given, the profile's own
     (``allowlist``) with the entries this HardCode provides to its
     languages, the chart's shared entries (``chartAllowlist``) and the
-    cluster's (``sharedAllowlist``, from *defaults*' ``SHARED``), and
+    cluster's (``clusterSharedAllowlist``, from *defaults*' ``SHARED``), and
     without the pins the operator ignores (``lan``, ``effective_pins``).
 
     The Docker sidecar's and CoreDNS's images have no built-in default: the
@@ -1104,7 +1195,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "imagePullSecrets": pick("imagePullSecrets", fallback=[]),
         "allowlist": own_allowlist,
         "chartAllowlist": inherited_lists[0].text,
-        "sharedAllowlist": inherited_lists[1].text,
+        "clusterSharedAllowlist": inherited_lists[1].text,
         "proxyAllowlist": allowlist.render(allowlist.ignore_pins(own_allowlist, ignored), languages, inherited_lists),
         "lan": {**lan_config, "pins": pins},
         "languages": languages,

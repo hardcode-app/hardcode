@@ -11,20 +11,43 @@
 {{- if not (kindIs "map" $accessOptions) }}
 {{- $accessOptions = dict }}
 {{- end }}
+{{- /*
+  The fields of a Profile's spec, from the chart's own CRD, the one place
+  they are listed: a key of an entry that isn't one (a misspelt acess, say)
+  would go into the spec, the API server would drop it as it applies it,
+  and the profile would quietly be without it.
+*/ -}}
+{{- $crd := $.Files.Get "crds/profiles.hardcode-app.github.io.yaml" | fromYaml }}
+{{- $specFields := list }}
+{{- range ($crd.spec).versions }}
+{{- $specFields = concat $specFields (keys .schema.openAPIV3Schema.properties.spec.properties) | uniq }}
+{{- end }}
+{{- if not $specFields }}
+{{- fail "the chart's CRD (crds/profiles.hardcode-app.github.io.yaml) can't be read for the fields of a Profile's spec" }}
+{{- end }}
 {{- range .Values.profiles }}
 {{- if not (kindIs "map" .) }}
 {{- fail "each of profiles is a map: its name, and the fields of its spec" }}
 {{- end }}
 {{- $name := required "each profile needs a name" .name }}
+{{- range $key, $_ := . }}
+{{- if and (ne $key "name") (not (has $key $specFields)) }}
+{{- fail (printf "profiles: %s has %s, which isn't a field of a Profile's spec (%s)" $name $key ($specFields | sortAlpha | join ", ")) }}
+{{- end }}
+{{- end }}
 {{- /*
   An access option the chart doesn't have would leave the profile without
   any Ingress (the operator fails closed): refused here, where it is said
-  as the release is deployed, rather than in the profile's status.
+  as the release is deployed, rather than in the profile's status. It is
+  a name, as text: --set reads one of digits as a number.
 */ -}}
 {{- with .access }}
-{{- if not (hasKey $accessOptions (toString .)) }}
+{{- if not (kindIs "string" .) }}
+{{- fail (printf "profiles: %s's access is an option's name, as text: %v isn't (quote a name of digits, access: \"%v\", or give it with --set-string)" $name . .) }}
+{{- end }}
+{{- if not (hasKey $accessOptions .) }}
 {{- $known := keys $accessOptions | sortAlpha | join ", " | default "none" }}
-{{- fail (printf "profiles: %s's access %s isn't one of profileDefaults.access.options (%s)" $name (toString .) $known) }}
+{{- fail (printf "profiles: %s's access %s isn't one of profileDefaults.access.options (%s)" $name . $known) }}
 {{- end }}
 {{- end }}
 {{- /* Its own allowlist, or the bundled template's: the profile's own
@@ -33,8 +56,15 @@
      sharedAllowlist. */ -}}
 {{- $allowlist := .allowlist | default ($.Files.Get "files/allowlist.txt") }}
 {{- /* Everything else in the entry is the profile's spec, as given: the
-     CRD's schema is what checks it, as the API server applies it. */ -}}
-{{- $spec := omit . "name" "allowlist" }}
+     CRD's schema is what checks it, as the API server applies it. A key
+     whose value is null is left out, as if it weren't there, rather than
+     handed on as a null. */ -}}
+{{- $spec := dict }}
+{{- range $key, $value := omit . "name" "allowlist" }}
+{{- if not (kindIs "invalid" $value) }}
+{{- $_ := set $spec $key $value }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: hardcode-app.github.io/v1alpha1
 kind: Profile

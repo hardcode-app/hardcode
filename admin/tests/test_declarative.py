@@ -4,17 +4,19 @@ Flask's test client: the chart's values are the only source of a profile's
 configuration. Every write of a Profile's spec, and of the shared lists, is
 refused, whoever asks; what writes no spec still works; a member's
 allowlist edit that would open something is a request, which an admin adds
-to the deployment's values (the lines it carries) and marks done; and the
-cluster's shared list (the ConfigMap hardcode-shared) reaches no profile.
+to the deployment's values (the lines it carries) and marks done; the
+cluster's shared list (the ConfigMap hardcode-shared) reaches no profile;
+and a profile the chart's release didn't make is marked.
 """
 
 import base64
+import re
 import unittest
 
 from hardcode_admin import manifests, shared
 from hardcode_admin.auth import MEMBER
 from hardcode_admin.mail import Mailer, SmtpSettings
-from hardcode_admin.web import DECLARATIVE_REFUSAL, NO_ALLOWLIST_RIGHTS, create_app
+from hardcode_admin.web import DECLARATIVE_REFUSAL, NO_ALLOWLIST_RIGHTS, SPEC_WRITES, create_app
 
 from .helpers import FakeK8s, chart_defaults
 from .test_members import JSON, MEMBER_EMAIL, PASSWORD, PORTAL, PROFILE_PATH, ROOT, TEMPLATE, MemberTestCase
@@ -24,6 +26,42 @@ SECRETS = "/api/v1/namespaces/test/secrets"
 # The chart's profile, as Helm makes it: its own allowlist, a language whose
 # entries it switches one of off, and its member.
 CHART_ALLOWLIST = "pypi.org\noff crates.io\n"
+
+# The chart's Helm release, and the annotations Helm gives what it applies.
+RELEASE = "hc"
+HELM = {manifests.HELM_RELEASE_NAME: RELEASE, manifests.HELM_RELEASE_NAMESPACE: "test"}
+
+# The write routes under /api/ that write no Profile's spec and no shared
+# list, which declarative mode leaves alone, each with why. Every other
+# write route must be refused there: one added later that is neither
+# refused nor listed here fails test_every_write_route_is_refused_or_writes_no_spec
+# until someone decides which it is.
+WRITES_NO_SPEC = {
+    "login": "signing in",
+    "second_factor": "signing in: the authenticator's code",
+    "logout": "signing out",
+    "rotate_token": "a new VS Code token: the profile's annotation and its token Secret, never its spec",
+    "check_lan": "looks the profile's names on the network up, and writes nothing",
+    "deny_request": "a member's request, kept in a Secret of its own",
+    "done_request": "the same",
+    "add_user": "the accounts",
+    "patch_user": "the accounts",
+    "remove_user": "the accounts",
+    "reset_totp": "the accounts",
+    "set_password": "the accounts",
+}
+
+# The write routes that write a profile's allowlist, which are refused as
+# they would write it (patch_allowlist_text), so they need a body that
+# would: an admin's edit always is; a member's that would open something
+# becomes a request instead.
+WRITES_THE_ALLOWLIST = {
+    "edit_allowlist": {"op": "add", "entry": "example.com"},
+    "edit_lan": {"op": "add", "name": "git.lan", "address": "192.168.1.20"},
+}
+
+# A sample for each argument the write routes' paths take.
+ROUTE_ARGUMENTS = {"name": "team-a", "request_id": "r1", "email": "someone@example.com"}
 
 
 class DeclarativeTestCase(MemberTestCase):
@@ -50,7 +88,8 @@ class DeclarativeTestCase(MemberTestCase):
 
         self.k8s = FakeK8s()
         spec = {"allowlist": CHART_ALLOWLIST, "languages": ["rust"], "owner": MEMBER_EMAIL}
-        self.k8s.create(PROFILE_PATH, {"metadata": {"name": "team-a", "namespace": "test"}, "spec": spec})
+        metadata = {"name": "team-a", "namespace": "test", "annotations": dict(HELM)}
+        self.k8s.create(PROFILE_PATH, {"metadata": metadata, "spec": spec})
 
         self.app = create_app(
             self.k8s,
@@ -62,6 +101,7 @@ class DeclarativeTestCase(MemberTestCase):
             mailer=mailer,
             portal_url=PORTAL,
             declarative=True,
+            release=RELEASE,
         )
         self.app.testing = True
         self.admin = self.signed_in(ROOT)
@@ -186,6 +226,30 @@ class RefusedTests(DeclarativeTestCase):
 
         for what, response in attempts.items():
             self.assert_refused(response, what)
+
+    def test_every_write_route_is_refused_or_writes_no_spec(self):
+        refused = set()
+
+        for rule in self.app.url_map.iter_rules():
+            methods = sorted(set(rule.methods) & {"POST", "PUT", "PATCH", "DELETE"})
+            if not methods or not rule.rule.startswith("/api/") or rule.endpoint in WRITES_NO_SPEC:
+                continue
+
+            path = rule.rule
+            for argument in rule.arguments:
+                self.assertIn(argument, ROUTE_ARGUMENTS, f"a sample for <{argument}> of {rule.rule}")
+                path = re.sub(rf"<(?:\w+:)?{argument}>", ROUTE_ARGUMENTS[argument], path)
+
+            for method in methods:
+                response = self.admin.open(path, method=method, json=WRITES_THE_ALLOWLIST.get(rule.endpoint, {}))
+                self.assert_refused(response, f"{method} {rule.rule} ({rule.endpoint})")
+                refused.add(rule.endpoint)
+
+        self.assertEqual(refused, {*SPEC_WRITES, *WRITES_THE_ALLOWLIST}, "every route the admin refuses, and no other")
+
+    def test_the_routes_that_write_no_spec_are_routes(self):
+        for endpoint in WRITES_NO_SPEC:
+            self.assertIn(endpoint, self.app.view_functions, "no name left of a route that has gone")
 
     def test_signed_out_is_signed_out_first(self):
         stranger = self.app.test_client()
@@ -321,6 +385,20 @@ class RequestsTests(DeclarativeTestCase):
         self.assertEqual(member.post(f"/api/requests/{request['id']}/done", json={}).status_code, 403)
 
 
+class OutsideTheDeploymentTests(DeclarativeTestCase):
+    """
+    A profile the chart's release didn't make (in the admin UI or with
+    kubectl, before the switch) still runs, and is marked so.
+    """
+
+    def test_one_the_release_didnt_make_is_marked(self):
+        self.k8s.create(PROFILE_PATH, {"metadata": {"name": "older", "namespace": "test"}, "spec": {"allowlist": ""}})
+
+        listed = {profile["name"]: profile["outsideDeployment"] for profile in self.admin.get("/api/profiles").json}
+        self.assertEqual(listed, {"team-a": False, "older": True})
+        self.assertTrue(self.admin.get("/api/profiles/older").json["outsideDeployment"])
+
+
 class SharedListIgnoredTests(DeclarativeTestCase):
     """
     The cluster's shared list (the ConfigMap hardcode-shared) reaches no
@@ -370,6 +448,11 @@ class NotDeclarativeTests(MemberTestCase):
 
         self.assertNotIn("chartLines", self.admin.get("/api/requests").json[0])
         self.assertFalse(self.admin.get("/api/me").json["declarative"])
+
+    def test_no_profile_is_marked_outside_the_deployment(self):
+        self.profile("mine")
+
+        self.assertFalse(self.admin.get("/api/profiles/mine").json["outsideDeployment"])
 
 
 if __name__ == "__main__":

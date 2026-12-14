@@ -389,7 +389,15 @@ languages while the chart's `profileDefaults.languages` is empty.
   operator ignores `hardcode-shared`. Nothing but the chart's values, and
   whoever can write Profiles with the Kubernetes API, can then change what
   a profile may reach or who may reach it; a `helm upgrade` can't quietly
-  undo, or keep, a change made in the admin UI.
+  undo, or keep, a change made in the admin UI. It works from the switch
+  on, not before it: a profile made in the admin UI or with `kubectl`
+  before keeps running (marked *not in the deployment's values*, in the
+  admin UI and its status), and a field the admin UI set on one of the
+  chart's profiles, which the chart doesn't give, stays through every
+  `helm upgrade`. Until they are moved into the chart's values or deleted,
+  and those fields taken off, the chart isn't the only source
+  ([clean-up](kubernetes.md#switching-it-on-where-profiles-exist-already)).
+  Deleting a profile deletes its volumes too.
 - **A forward is an admin's decision.** It publishes a server in the
   sandbox, with no token, to whoever reaches its address: a way in that
   the allowlist doesn't cover, through which code in the sandbox can hand

@@ -873,6 +873,17 @@ def check_access_options(suite: Suite) -> None:
         rendered.text,
     )
 
+    # An option's empty map for the forwards reaches the operator as one:
+    # it lays nothing over the forwards' annotations, where a missing one
+    # would give them the option's ingressAnnotations.
+    empty = {"options": {"ryan": {"ingressAnnotations": {"auth": "ryan"}, "forwardIngressAnnotations": {}}}}
+    rendered, documents = with_access(empty)
+    suite.check(
+        "an option's empty forwardIngressAnnotations reaches the operator as an empty map",
+        rendered.ok and profile_defaults(documents)["access"]["options"]["ryan"].get("forwardIngressAnnotations") == {},
+        rendered.text,
+    )
+
     # Each refusal, and the words that say what is wrong. The chart's own
     # default (default "", options {}) is merged under each.
     refused = {
@@ -883,6 +894,10 @@ def check_access_options(suite: Suite) -> None:
         "a name that starts with -": ({"options": {"-developers": {}}}, "isn't an option's name"),
         "a name with an underscore": ({"options": {"dev_team": {}}}, "isn't an option's name"),
         "an option that isn't a map": ({"options": {"developers": "all"}}, "developers is a map of its description"),
+        "an option with nothing under it": (
+            {"options": {"developers": None}},
+            "developers has nothing under it: write developers: {} for an option that adds no annotations",
+        ),
         "an option with a host": (
             {"options": {"developers": {"host": "a.example.com"}}},
             "developers has host, but an access option sets only the Ingresses' annotations",
@@ -916,6 +931,14 @@ def check_access_options(suite: Suite) -> None:
         rendered, _ = with_access(value)
         suite.check(f"{case} is refused", not rendered.ok and said in rendered.text, rendered.text)
 
+    # --set reads a name of digits as a number: the refusal says to quote it.
+    rendered, _ = render_admin("profileDefaults.access.options.123.description=x", "profileDefaults.access.default=123")
+    suite.check(
+        "a default of digits, as a number, is refused, saying to quote it",
+        not rendered.ok and "123 isn't (quote a name of digits" in rendered.text and "--set-string" in rendered.text,
+        rendered.text,
+    )
+
     # A chart profile's own option: on its Profile when the chart has it,
     # and refused when it doesn't.
     options = ("--set-json", f"profileDefaults.access={json.dumps(access)}")
@@ -942,6 +965,13 @@ def check_access_options(suite: Suite) -> None:
         rendered.text,
     )
 
+    rendered, _ = profiles_rendered("profiles[0].name=ryans", "profiles[0].access=123", options=options)
+    suite.check(
+        "a chart profile's access of digits, as a number, is refused, saying to quote it",
+        not rendered.ok and "ryans's access is an option's name, as text: 123 isn't (quote" in rendered.text,
+        rendered.text,
+    )
+
 
 def check_declarative(suite: Suite) -> None:
     """
@@ -964,6 +994,14 @@ def check_declarative(suite: Suite) -> None:
     rendered, documents = render_admin("admin.declarative=true")
     suite.require("the admin renders declarative", rendered.ok, rendered.text)
     suite.check("admin.declarative: true reaches the admin", declarative(documents) == "1")
+
+    # The release, whose profiles declarative mode tells from the others.
+    environment = {variable["name"]: variable for variable in admin_container(documents)["env"]}
+    suite.check(
+        "the admin is told its release",
+        environment.get("RELEASE_NAME", {}).get("value") == "hc",
+        json.dumps(environment.get("RELEASE_NAME")),
+    )
 
     for value in ("true", "yes"):
         rendered, _ = render_admin(options=("--set-string", f"admin.declarative={value}"))
@@ -1130,6 +1168,31 @@ def check_profile_passthrough(suite: Suite) -> None:
     suite.check(
         "a profile that isn't a map is refused",
         not rendered.ok and "each of profiles is a map" in rendered.text,
+        rendered.text,
+    )
+
+    # A key that isn't a field of the CRD's spec (taken from the CRD
+    # itself) is refused, rather than dropped by the API server.
+    rendered, _ = profiles_rendered("profiles[0].name=ryans", "profiles[0].acess=ryan")
+    suite.check(
+        "a misspelt field is refused, naming it",
+        not rendered.ok
+        and "profiles: ryans has acess, which isn't a field of a Profile's spec (access, allowlist" in rendered.text,
+        rendered.text,
+    )
+    suite.check(
+        "...and listing every field of the CRD's spec",
+        all(field in rendered.text for field in fields),
+        rendered.text,
+    )
+
+    # A null is left out, as if the key weren't there.
+    rendered, profiles = profiles_rendered(
+        options=("--set-json", 'profiles=[{"name": "nobodys", "owner": null, "image": "img:1"}]'),
+    )
+    suite.check(
+        "a field given null is left out of the spec",
+        rendered.ok and "owner" not in profiles[0]["spec"] and profiles[0]["spec"].get("image") == "img:1",
         rendered.text,
     )
 

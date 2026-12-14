@@ -19,6 +19,9 @@ Configured through the environment:
                             profile's configuration: the admin writes no
                             Profile's spec and no shared list, and the
                             operator ignores the cluster's shared list
+    RELEASE_NAME            the chart's Helm release, whose profiles are in
+                            the deployment's values (declarative mode says
+                            so of the others)
     OPERATOR=0, ADMIN=0     run only one half
 """
 
@@ -66,6 +69,7 @@ def build(env: dict | None = None) -> Flask:
     defaults_json = environment.get("PROFILE_DEFAULTS_JSON")
     defaults = json.loads(defaults_json) if defaults_json else {}
     declarative = environment.get("DECLARATIVE", "0") == "1"
+    release = environment.get("RELEASE_NAME", "")
 
     users = Users(SecretStore(k8s, environment.get("USERS_SECRET", "hardcode-admin-users")))
 
@@ -79,7 +83,7 @@ def build(env: dict | None = None) -> Flask:
     # its own resync does within a minute.
     operator = None
     if environment.get("OPERATOR", "1") != "0":
-        operator = Operator(k8s, defaults, declarative=declarative)
+        operator = Operator(k8s, defaults, declarative=declarative, release=release)
         operator.start()
 
     if environment.get("ADMIN", "1") != "0":
@@ -93,6 +97,7 @@ def build(env: dict | None = None) -> Flask:
             portal_url=portal_url(environment),
             on_shared_change=operator.resync_all if operator else None,
             declarative=declarative,
+            release=release,
         )
 
     health_only = Flask("hardcode_admin_operator_only")

@@ -158,7 +158,8 @@ class Operator:
     """
     Reconciles every Profile in the client's namespace, with the chart's
     profileDefaults (*defaults*); with *declarative*, without the cluster's
-    shared list.
+    shared list, and saying of each profile the Helm release *release*
+    didn't make that it isn't in the deployment's values.
     """
 
     def __init__(
@@ -168,12 +169,14 @@ class Operator:
         openssl: str = "openssl",
         clock: Callable[[], float] = time.monotonic,
         declarative: bool = False,
+        release: str = "",
     ):
         self.k8s = k8s
         self.defaults = defaults or {}
         self.openssl = openssl
         self.clock = clock
         self.declarative = declarative
+        self.release = release
         self.stop = threading.Event()
 
         self._timers: dict[str, threading.Timer] = {}
@@ -504,6 +507,13 @@ class Operator:
         spec = manifests.effective_spec(profile, defaults)
         self._reconciled[name] = spec
 
+        # A profile that can't have its access option has no Ingress at all
+        # (manifests.access_option). Those it has go first, before anything
+        # else in this pass can fail and leave them serving the people the
+        # option no longer lets in.
+        if spec["accessProblem"]:
+            self.prune(profile, [], kinds=("Ingress",))
+
         # What the status says besides the pods: notes, and errors, which
         # are what the profile asked for that couldn't be made (and put it
         # in Error, though the rest of it runs).
@@ -511,6 +521,12 @@ class Operator:
         errors: list[str] = []
         if listed.problem:
             notes.append(listed.problem)
+
+        # Where the deployment defines the profiles, one it didn't make
+        # still runs (made before the switch, or with kubectl): said, so
+        # that someone moves it into the chart's values or deletes it.
+        if self.declarative and not manifests.in_release(profile, self.release):
+            notes.append(manifests.NOT_IN_DEPLOYMENT)
 
         # The lines of the chart's shared list no profile is given: the
         # chart can't check them, so every profile's status says so.
@@ -692,12 +708,13 @@ class Operator:
         for change in allowlist.changes(before, proxy_allowlist):
             log.info("profile %s: allowlist %s", name, change)
 
-    def prune(self, profile: dict, desired: list[dict]) -> None:
+    def prune(self, profile: dict, desired: list[dict], kinds: Optional[tuple[str, ...]] = None) -> None:
         """
         Remove the optional objects this profile owns but no longer wants: an
         Ingress after its host name was cleared, a forward's Ingress after
         the forward went, the forwards' Service after the last of them,
-        policies after they were switched off.
+        policies after they were switched off. Of the kinds *kinds* (every
+        optional kind when ``None``).
         """
         name = profile["metadata"]["name"]
         namespace = profile["metadata"]["namespace"]
@@ -705,6 +722,9 @@ class Operator:
         wanted = {(obj["kind"], obj["metadata"]["name"]) for obj in desired}
 
         for kind, api_version in manifests.OPTIONAL_KINDS.items():
+            if kinds is not None and kind not in kinds:
+                continue
+
             collection = manifests.collection_path(namespace, api_version, kind)
             found = self.k8s.list(collection, {"labelSelector": f"{manifests.LABEL_PROFILE}={name}"})
 
