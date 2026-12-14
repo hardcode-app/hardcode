@@ -11,8 +11,9 @@ read-only container); these are the steps around it.
     release/scan.py save --prefix PREFIX --tag TAG DIR
         copy each image to scan, the build platform's only, from its
         registry into DIR/NAME.tar (skopeo): the proxy, the gateway, the
-        admin and the Docker sidecar as this run published them, and CoreDNS
-        as compose.yaml pins it; SCAN_REGISTRY_USER and SCAN_REGISTRY_TOKEN,
+        admin, the Docker sidecar, the KVM device plugin and the VM sidecar
+        as this run published them, and CoreDNS as compose.yaml pins it;
+        SCAN_REGISTRY_USER and SCAN_REGISTRY_TOKEN,
         when set, sign in to ghcr.io
     release/scan.py summary DIR --out FILE
         from the scanner's reports in DIR (NAME.json each), the description's
@@ -51,16 +52,23 @@ ECOSYSTEMS = ["crates.io", "PyPI", "Go", "Alpine", "Debian", "Ubuntu"]
 # sandbox contains, not what contains it.
 # The Docker sidecar is Docker's image with a layer on top, so its report
 # covers the image the chart's sidecar still runs, which has the same base.
-OWN_IMAGES = ["squid", "gateway", "admin", "docker"]
+# The KVM device plugin runs on every node it is on, beside the kubelet;
+# the VM sidecar's qemu is what holds a guest in.
+OWN_IMAGES = ["squid", "gateway", "admin", "docker", "kvm-plugin", "vm"]
 
 # What each report is about, by its name (the report is NAME.json): in the
 # table, and in the list of fixes.
 LABELS = {
-    "source": ("The app's crates, and the Python packages the command, the admin and the build use", "the lock files"),
+    "source": (
+        "The app's crates, and the Python packages the command, the admin, the KVM device plugin and the build use",
+        "the lock files",
+    ),
     "squid": ("The proxy and allowlist renderer (hardcode-squid)", "the proxy"),
     "gateway": ("The gateway (hardcode-gateway)", "the gateway"),
     "admin": ("The operator and admin (hardcode-admin)", "the admin"),
     "docker": ("The Docker sidecar (hardcode-docker)", "the Docker sidecar"),
+    "kvm-plugin": ("The KVM device plugin (hardcode-kvm-plugin)", "the KVM device plugin"),
+    "vm": ("The VM sidecar (hardcode-vm)", "the VM sidecar"),
     "coredns": ("CoreDNS", "CoreDNS"),
 }
 
@@ -69,6 +77,7 @@ LOCKS = {
     "app/src-tauri/Cargo.lock": "the app's crates",
     "cli/requirements.txt": "the command's Python packages",
     "images/admin/uv.lock": "the admin's Python packages",
+    "images/kvm-plugin/uv.lock": "the KVM device plugin's Python packages",
     "images/build/uv.lock": "the build's Python packages",
     "images/build/uv/requirements.txt": "the build's uv",
 }

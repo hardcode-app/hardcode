@@ -10,8 +10,9 @@ compromised release usually takes to be found and pulled.
         be told (CI runs it on every pull request)
     maintenance/pins.py vendor [--write] [--message FILE]
         the build image's vendor binaries (kind, kubectl, helm, OSV-Scanner,
-        the Tauri CLI): the newest release of each that is a week old, with its
-        publisher's checksums; --write puts them in images/build/Dockerfile,
+        the Tauri CLI) and the VM's cloud image (Ubuntu 26.04's): the newest
+        release of each that is a week old, with its publisher's checksums;
+        --write puts them in images/build/Dockerfile and images/vm/Dockerfile,
         and --message writes the commit message that proposes them
     maintenance/pins.py locks BASE --message FILE
         what the lock files (Cargo.lock, the images' uv.lock) change against
@@ -21,7 +22,9 @@ compromised release usually takes to be found and pulled.
 Beside the vendor binaries, the build image pins the AppImage's tools at
 the release tags the Tauri CLI names; they aren't moved here, but aged
 like any release. A GitHub release is as old as its newest file: an asset
-uploaded again after the release was published counts from then.
+uploaded again after the release was published counts from then. A
+cloud image's release is as old as cloud-images.ubuntu.com's listing says
+its folder is: the time a file was last added to it.
 
 The actions the workflows use aren't aged here: Dependabot's cooldown holds
 them back a week, and each one waits for a person before it is merged.
@@ -54,7 +57,7 @@ MINIMUM_AGE = timedelta(days=7)
 # The files that pin something, by what they pin.
 CARGO_LOCK = "app/src-tauri/Cargo.lock"
 REQUIREMENTS = ["cli/requirements.txt", "images/build/uv/requirements.txt"]
-UV_LOCKS = ["images/admin/uv.lock", "images/build/uv.lock"]
+UV_LOCKS = ["images/admin/uv.lock", "images/build/uv.lock", "images/kvm-plugin/uv.lock"]
 IMAGE_FILES = [
     ".github/buildkit/Dockerfile",
     "compose.yaml",
@@ -63,10 +66,13 @@ IMAGE_FILES = [
     "images/build/Dockerfile",
     "images/docker/Dockerfile",
     "images/gateway/Dockerfile",
+    "images/kvm-plugin/Dockerfile",
     "images/squid/Dockerfile",
+    "images/vm/Dockerfile",
     "images/vscode/Dockerfile",
 ]
 BUILD_DOCKERFILE = "images/build/Dockerfile"
+VM_DOCKERFILE = "images/vm/Dockerfile"
 RUST_TOOLCHAIN = "app/src-tauri/rust-toolchain.toml"
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -159,6 +165,48 @@ FIXED_RELEASES = {
     "LINUXDEPLOY": "tauri-apps/binary-releases",
     "LINUXDEPLOY_PLUGIN_APPIMAGE": "linuxdeploy/linuxdeploy-plugin-appimage",
 }
+
+
+@dataclass(frozen=True)
+class CloudImage:
+    """
+    A cloud image the VM's image bakes in: Ubuntu's, of one release (26.04),
+    pinned at one dated build of it (its serial, as "release-20261201") by
+    its ARGs in the Dockerfile ("ARG CLOUD_IMAGE_SERIAL=...",
+    "ARG CLOUD_IMAGE_SHA256_AMD64=...").
+    """
+
+    arg: str
+    release: str
+    file: str
+    architecture: str
+
+    @property
+    def listing(self) -> str:
+        """
+        The page that lists the release's builds, each a folder.
+        """
+        return f"https://cloud-images.ubuntu.com/releases/{self.release}/"
+
+    def checksums(self, serial: str) -> str:
+        """
+        The SHA256SUMS of the build *serial*, which Canonical signs
+        (SHA256SUMS.gpg, checked as the image is built).
+        """
+        return f"{self.listing}release-{serial}/SHA256SUMS"
+
+
+CLOUD_IMAGE = CloudImage(
+    arg="CLOUD_IMAGE",
+    release="26.04",
+    file="ubuntu-26.04-server-cloudimg-amd64.img",
+    architecture="AMD64",
+)
+
+# A build's folder in the listing ('href="release-20261201/"') and what
+# follows it, up to the next link: its time is in there ("2026-12-02 14:33").
+CLOUD_RELEASE = re.compile(r'href="release-(\d{8}(?:\.\d+)?)/"(.*?)(?=href=|$)', re.DOTALL)
+LISTED_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})")
 
 Fetch = Callable[[str, dict], bytes]
 
@@ -329,6 +377,18 @@ def vendor_pins(text: str) -> set[Pin]:
     return set(vendor_records(text))
 
 
+def cloud_image_records(text: str) -> dict[Pin, frozenset[str]]:
+    """
+    The cloud image the VM's Dockerfile pins: its release's serial, with
+    the checksum it pins for the image.
+    """
+    match = re.search(rf"^ARG {CLOUD_IMAGE.arg}_SERIAL=(\S+)$", text, re.MULTILINE)
+    if match is None:
+        raise PinError(f"{VM_DOCKERFILE} has no ARG {CLOUD_IMAGE.arg}_SERIAL")
+
+    return {Pin("cloud-image", CLOUD_IMAGE.file, match.group(1)): _checksums(text, CLOUD_IMAGE.arg)}
+
+
 def rust_toolchain(text: str) -> set[Pin]:
     """
     The Rust release a rust-toolchain.toml names, as rust-lang/rust's GitHub
@@ -376,6 +436,10 @@ def records_in(read: Callable[[str], Optional[str]]) -> dict[Pin, frozenset[str]
     dockerfile = read(BUILD_DOCKERFILE)
     if dockerfile is not None:
         add(vendor_records(dockerfile))
+
+    dockerfile = read(VM_DOCKERFILE)
+    if dockerfile is not None:
+        add(cloud_image_records(dockerfile))
 
     toolchain = read(RUST_TOOLCHAIN)
     if toolchain is not None:
@@ -497,7 +561,33 @@ def published(pin: Pin, fetch: Fetch) -> datetime:
         answer = _json(fetch, f"https://api.github.com/repos/{pin.name}/releases/tags/{pin.version}")
         return release_published(answer)
 
+    if pin.kind == "cloud-image":
+        releases = cloud_image_releases(CLOUD_IMAGE, fetch)
+        if pin.version not in releases:
+            raise PinError(f"{CLOUD_IMAGE.listing} lists no release-{pin.version}")
+        return releases[pin.version]
+
     raise PinError(f"no registry for a {pin.kind} pin")
+
+
+def cloud_image_releases(image: CloudImage, fetch: Fetch) -> dict[str, datetime]:
+    """
+    Each build of *image*'s release the listing has, by serial, with the
+    time the listing gives its folder (UTC, as cloud-images.ubuntu.com
+    writes it).
+    """
+    text = fetch(image.listing, {}).decode("utf-8", "replace")
+    releases = {}
+
+    for match in CLOUD_RELEASE.finditer(text):
+        when = LISTED_TIME.search(match.group(2))
+        if when is not None:
+            releases[match.group(1)] = datetime.fromisoformat(f"{when.group(1)}T{when.group(2)}:00+00:00")
+
+    if not releases:
+        raise PinError(f"{image.listing} lists no release-YYYYMMDD folders with their times")
+
+    return releases
 
 
 def _image_published(pin: Pin, fetch: Fetch) -> datetime:
@@ -607,7 +697,7 @@ def ages(
 
 
 # ---------------------------------------------------------------------------
-# The build image's vendor binaries
+# The build image's vendor binaries, and the VM's cloud image
 # ---------------------------------------------------------------------------
 
 
@@ -692,8 +782,9 @@ def checksum(vendor: Vendor, arch: str, release: dict, fetch: Fetch) -> str:
 def vendor_updates(dockerfile: str, fetch: Fetch, now: datetime) -> list[dict]:
     """
     For each vendor binary with a release newer than the one *dockerfile*
-    pins and a week old: ``{"vendor", "old", "new", "published",
-    "checksums"}``.
+    (the build image's) pins and a week old: ``{"name", "source", "file",
+    "old", "new", "published", "values"}``, *values* being the ARGs it
+    sets.
     """
     updates = []
 
@@ -704,29 +795,77 @@ def vendor_updates(dockerfile: str, fetch: Fetch, now: datetime) -> list[dict]:
         if release is None or _version_tuple(release["version"]) <= _version_tuple(current):
             continue
 
+        values = {f"{vendor.arg}_VERSION": release["version"]}
+        for arch in vendor.checksums:
+            values[f"{vendor.arg}_SHA256_{arch}"] = checksum(vendor, arch, release, fetch)
+
         updates.append(
             {
-                "vendor": vendor,
+                "name": vendor.arg.lower().replace("_", "-"),
+                "source": vendor.repository,
+                "file": BUILD_DOCKERFILE,
                 "old": current,
                 "new": release["version"],
                 "published": release["published"],
-                "checksums": {arch: checksum(vendor, arch, release, fetch) for arch in vendor.checksums},
+                "values": values,
             }
         )
 
     return updates
 
 
+def cloud_image_checksum(image: CloudImage, serial: str, fetch: Fetch) -> str:
+    """
+    The SHA-256 of *image* in its build *serial*, from that build's
+    SHA256SUMS ("<sha256> *<file>").
+    """
+    url = image.checksums(serial)
+
+    for line in fetch(url, {}).decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == image.file and re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            return parts[0]
+
+    raise PinError(f"{url} has no SHA-256 for {image.file}")
+
+
+def cloud_image_update(dockerfile: str, fetch: Fetch, now: datetime) -> Optional[dict]:
+    """
+    The cloud image's newest build that is a week old, when it is newer than
+    the one *dockerfile* (the VM image's) pins, as vendor_updates has them;
+    None otherwise.
+    """
+    current = next(iter(cloud_image_records(dockerfile))).version
+    releases = cloud_image_releases(CLOUD_IMAGE, fetch)
+
+    old_enough = [serial for serial, when in releases.items() if now - when >= MINIMUM_AGE]
+    if not old_enough:
+        return None
+
+    newest = max(old_enough, key=_version_tuple)
+    if _version_tuple(newest) <= _version_tuple(current):
+        return None
+
+    return {
+        "name": "ubuntu-cloud-image",
+        "source": f"Ubuntu's {CLOUD_IMAGE.release} cloud image ({CLOUD_IMAGE.file})",
+        "file": VM_DOCKERFILE,
+        "old": current,
+        "new": newest,
+        "published": releases[newest],
+        "values": {
+            f"{CLOUD_IMAGE.arg}_SERIAL": newest,
+            f"{CLOUD_IMAGE.arg}_SHA256_{CLOUD_IMAGE.architecture}": cloud_image_checksum(CLOUD_IMAGE, newest, fetch),
+        },
+    }
+
+
 def apply_updates(dockerfile: str, updates: list[dict]) -> str:
     """
-    *dockerfile* with each update's version and checksums in its ARGs.
+    *dockerfile* with each update's ARGs set: its version and checksums.
     """
     for update in updates:
-        arg = update["vendor"].arg
-        values = {f"{arg}_VERSION": update["new"]}
-        values.update({f"{arg}_SHA256_{arch}": digest for arch, digest in update["checksums"].items()})
-
-        for name, value in values.items():
+        for name, value in update["values"].items():
             dockerfile, count = re.subn(
                 rf"^ARG {name}=\S+$",
                 ARG_LINE.format(name=name, value=value),
@@ -734,7 +873,7 @@ def apply_updates(dockerfile: str, updates: list[dict]) -> str:
                 flags=re.MULTILINE,
             )
             if count != 1:
-                raise PinError(f"{BUILD_DOCKERFILE} has {count} lines ARG {name}=, not one")
+                raise PinError(f"{update['file']} has {count} lines ARG {name}=, not one")
 
     return dockerfile
 
@@ -742,22 +881,30 @@ def apply_updates(dockerfile: str, updates: list[dict]) -> str:
 def commit_message(updates: list[dict]) -> str:
     """
     The commit that proposes *updates*: a Conventional Commits subject, a
-    line per binary, and the metadata Dependabot writes, which
-    maintenance/merge.py reads alike for both.
+    line per binary or image, and the metadata Dependabot writes, which
+    maintenance/merge.py reads alike for both. A cloud image's serial is a
+    date: merge.py takes a newer one as a newer dated build.
     """
-    names = ", ".join(update["vendor"].arg.lower().replace("_", "-") for update in updates)
-    lines = [f"build(deps): bump the build image's {names}", ""]
+    binaries = [update["name"] for update in updates if update["file"] == BUILD_DOCKERFILE]
+    images = [update["name"] for update in updates if update["file"] == VM_DOCKERFILE]
+
+    parts = []
+    if binaries:
+        parts.append(f"the build image's {', '.join(binaries)}")
+    if images:
+        parts.append(f"the VM's {', '.join(images)}")
+    lines = [f"build(deps): bump {' and '.join(parts)}", ""]
 
     for update in updates:
         lines.append(
-            f"Bumps {update['vendor'].repository} from {update['old']} to {update['new']}, "
+            f"Bumps {update['source']} from {update['old']} to {update['new']}, "
             f"released {update['published']:%Y-%m-%d}; checksums from its publisher."
         )
 
     lines += ["", "---", "updated-dependencies:"]
     for update in updates:
         lines += [
-            f"- dependency-name: {update['vendor'].arg.lower().replace('_', '-')}",
+            f"- dependency-name: {update['name']}",
             f"  dependency-version: {update['new']}",
             f"  update-type: {update_type(update['old'], update['new'])}",
         ]
@@ -774,23 +921,33 @@ def vendor(
     now: Optional[datetime] = None,
 ) -> int:
     """
-    Report the vendor binaries' newer releases; with *write*, put them in
-    the Dockerfile, and with *message*, write the commit message there.
+    Report the vendor binaries' and the cloud image's newer releases; with
+    *write*, put them in their Dockerfiles, and with *message*, write the
+    commit message there.
     """
     now = now or datetime.now(timezone.utc)
-    path = root / BUILD_DOCKERFILE
-    dockerfile = path.read_text(encoding="utf-8")
+    dockerfiles = {BUILD_DOCKERFILE: (root / BUILD_DOCKERFILE).read_text(encoding="utf-8")}
 
-    updates = vendor_updates(dockerfile, fetch, now)
+    updates = vendor_updates(dockerfiles[BUILD_DOCKERFILE], fetch, now)
+
+    if (root / VM_DOCKERFILE).exists():
+        dockerfiles[VM_DOCKERFILE] = (root / VM_DOCKERFILE).read_text(encoding="utf-8")
+        update = cloud_image_update(dockerfiles[VM_DOCKERFILE], fetch, now)
+        if update is not None:
+            updates.append(update)
+
     if not updates:
-        print("every vendor binary is at its newest release that is a week old")
+        print("every vendor binary and the cloud image are at their newest release that is a week old")
         return 0
 
     for update in updates:
-        print(f"{update['vendor'].repository}: {update['old']} -> {update['new']} ({update['published']:%Y-%m-%d})")
+        print(f"{update['source']}: {update['old']} -> {update['new']} ({update['published']:%Y-%m-%d})")
 
     if write:
-        path.write_text(apply_updates(dockerfile, updates), encoding="utf-8")
+        for name, text in dockerfiles.items():
+            changes = [update for update in updates if update["file"] == name]
+            if changes:
+                (root / name).write_text(apply_updates(text, changes), encoding="utf-8")
     if message is not None:
         message.write_text(commit_message(updates), encoding="utf-8")
 
@@ -953,7 +1110,10 @@ def main(argv: list[str]) -> int:
     command = commands.add_parser("ages", help="how old every pin that differs from BASE's is")
     command.add_argument("base")
 
-    command = commands.add_parser("vendor", help="the build image's vendor binaries' newest week-old releases")
+    command = commands.add_parser(
+        "vendor",
+        help="the build image's vendor binaries' and the VM's cloud image's newest week-old releases",
+    )
     command.add_argument("--write", action="store_true")
     command.add_argument("--message", type=Path)
 

@@ -525,7 +525,8 @@ languages while the chart's `profileDefaults.languages` is empty.
   and a development build's description ends with what OSV-Scanner finds
   in what HardCode is built from (the app's crates, the Python pins) and
   in the images that are its boundary (squid, the gateway, the admin,
-  the Docker sidecar, CoreDNS), with the full list as
+  the Docker sidecar, the KVM device plugin, the VM sidecar, CoreDNS),
+  with the full list as
   `vulnerabilities.json`. The scanner, checksum-pinned in the build image,
   runs with no network, no token and a read-only filesystem against
   databases downloaded before it starts, so a compromised scanner could

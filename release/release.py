@@ -133,7 +133,7 @@ LATEST = "https://github.com/{repository}/releases/latest/download/latest.json"
 
 # The images a published build pushes (release.yml's images job), by name:
 # ghcr.io/<owner>/hardcode-<name>. Its chart is ghcr.io/<owner>/charts/hardcode.
-IMAGES = ("vscode", "squid", "gateway", "admin", "docker")
+IMAGES = ("vscode", "squid", "gateway", "admin", "docker", "kvm-plugin", "vm")
 
 # What a registry is asked for, whichever kind of manifest a reference has:
 # an image's index or manifest, or a chart's.

@@ -51,12 +51,13 @@ updates:
         versions: [">=6.0.4"]
     groups:
       python: { patterns: ["*"] }
-  # The images' Python packages, as their uv.lock files lock them; the
+  # The images' Python packages, as their uv.lock files lock them (the KVM
+  # device plugin's grpcio, protobuf and grpcio-tools among them); the
   # cooldown is the projects' exclude-newer, a week, so that uv can lock what
   # is proposed. uv's own pin, under /images/build, is the pip entry's: left
   # out here, or each uv release would bring two pull requests.
   - package-ecosystem: uv
-    directories: ["/images/admin", "/images/build"]
+    directories: ["/images/admin", "/images/build", "/images/kvm-plugin"]
     commit-message: { prefix: build, include: scope }
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
@@ -75,7 +76,7 @@ updates:
     groups:
       actions: { patterns: ["*"] }
   - package-ecosystem: docker
-    directories: ["/images/vscode", "/images/squid", "/images/gateway", "/images/docker", "/images/admin", "/images/build", "/.github/buildkit"]
+    directories: ["/images/vscode", "/images/squid", "/images/gateway", "/images/docker", "/images/admin", "/images/kvm-plugin", "/images/vm", "/images/build", "/.github/buildkit"]
     patterns: ["*"]
     multi-ecosystem-group: images
     cooldown: { default-days: 7 }

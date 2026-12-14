@@ -57,8 +57,13 @@ MOVERS = {"dependabot[bot]", "github-actions[bot]"}
 # What each of our own workflows' pull requests may change (its pins/ branch):
 # a pull request that changes anything else waits for a person.
 PINS_FILES = {
-    "pins/vendor-binaries": {"images/build/Dockerfile"},
-    "pins/locks": {"app/src-tauri/Cargo.lock", "images/admin/uv.lock", "images/build/uv.lock"},
+    "pins/vendor-binaries": {"images/build/Dockerfile", "images/vm/Dockerfile"},
+    "pins/locks": {
+        "app/src-tauri/Cargo.lock",
+        "images/admin/uv.lock",
+        "images/build/uv.lock",
+        "images/kvm-plugin/uv.lock",
+    },
 }
 
 # Dependabot's metadata in its commit message: an update-type per update.

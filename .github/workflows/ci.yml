@@ -131,6 +131,20 @@ jobs:
       - uses: ./.github/actions/build-image
       - run: tests/docker.py
 
+  # The VM sidecar's images: the KVM device plugin against a kubelet over
+  # Unix sockets, and the VM's entrypoint with a fake qemu; a real boot
+  # where the runner has /dev/kvm and the cloud image is pinned.
+  vm:
+    name: VM sidecar (the KVM device plugin and the VM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-image
+      - run: tests/vm.py
+
   release:
     name: Release steps
     runs-on: ubuntu-latest
@@ -228,6 +242,23 @@ jobs:
           push: false
           cache-from: type=gha,scope=admin
           cache-to: type=gha,scope=admin,mode=max
+      - name: kvm-plugin
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/kvm-plugin/Dockerfile
+          push: false
+          cache-from: type=gha,scope=kvm-plugin
+          cache-to: type=gha,scope=kvm-plugin,mode=max
+      # The whole image, the cloud image in it (about 600 MB, checked against
+      # its pin and Canonical's signature).
+      - name: vm
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/vm
+          push: false
+          cache-from: type=gha,scope=vm
+          cache-to: type=gha,scope=vm,mode=max
       # The full VS Code image is ~12 GB and 15-20 minutes; this keeps the Dockerfile
       # honest with every language off (VS Code and the core extensions only).
       - name: vscode (minimal)

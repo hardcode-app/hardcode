@@ -550,11 +550,12 @@ def check_scan(suite: Suite) -> None:
     compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
     listed = dict(scan.images("ghcr.io/owner/hardcode", "sha-2c419ae", compose))
     suite.check(
-        "the images scanned: ours as this run published them, the Docker sidecar too, and CoreDNS as "
-        "compose.yaml pins it",
+        "the images scanned: ours as this run published them, the Docker sidecar, the KVM device plugin and the "
+        "VM sidecar too, and CoreDNS as compose.yaml pins it",
         listed["squid"] == "ghcr.io/owner/hardcode-squid:sha-2c419ae"
         and listed["docker"] == "ghcr.io/owner/hardcode-docker:sha-2c419ae"
-        and set(listed) == {"squid", "gateway", "admin", "docker", "coredns"}
+        and listed["vm"] == "ghcr.io/owner/hardcode-vm:sha-2c419ae"
+        and set(listed) == {"squid", "gateway", "admin", "docker", "kvm-plugin", "vm", "coredns"}
         and listed["coredns"].startswith("coredns/coredns:"),
         str(listed),
     )
@@ -629,7 +630,8 @@ def check_scan(suite: Suite) -> None:
     text, details = scan.summary(reports, "OSV-Scanner 9.9.9", datetime(2026, 11, 1, tzinfo=timezone.utc))
     suite.check(
         "the description's section counts each issue once, by severity, for each thing scanned",
-        "| The app's crates, and the Python packages the command, the admin and the build use | 2 | 1 | 1 | 0 | 1 | 0 |"
+        "| The app's crates, and the Python packages the command, the admin, the KVM device plugin and the build use "
+        "| 2 | 1 | 1 | 0 | 1 | 0 |"
         in text
         and "| The proxy and allowlist renderer (hardcode-squid) | 0 | 1 | 0 | 0 | 0 | 0 |" in text
         and "OSV-Scanner 9.9.9 against OSV's databases of 2026-11-01" in text,
@@ -876,8 +878,8 @@ def check_public(suite: Suite) -> None:
     suite.check(
         "each manifest is asked for as is, then with the anonymous token, fetched where the registry said",
         manifests[0] == {"Accept": release.MANIFESTS}
-        and sum("Authorization" in headers for headers in manifests) == 6
-        and len(tokens) == 6
+        and sum("Authorization" in headers for headers in manifests) == len(images) + 1
+        and len(tokens) == len(images) + 1
         and all(url.startswith("https://registry.test/token?service=registry.test&scope=") for url in tokens),
         "\n".join(url for url, _ in registry.requests),
     )
@@ -944,6 +946,39 @@ def check_public(suite: Suite) -> None:
     suite.check(
         "neither a release nor a development build is published before it passes",
         "public" in jobs["release"]["needs"] and "public" in jobs["dev-release"]["needs"],
+    )
+
+
+def check_chart_images(suite: Suite) -> None:
+    """
+    The chart job's own rewrite of values.yaml, run on a copy: the chart a
+    run packages names the images that run publishes, every one of
+    HardCode's own, and none by its local name.
+    """
+    run = step(workflow("release.yml")["jobs"]["chart"], "Package (in the build image)")["run"]
+    program = run.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    prefix = "ghcr.io/owner/hardcode"
+
+    with tempfile.TemporaryDirectory(prefix="hc-chart-") as temporary:
+        root = Path(temporary)
+        (root / "helm" / "hardcode").mkdir(parents=True)
+        values = root / "helm" / "hardcode" / "values.yaml"
+        values.write_text((ROOT / "helm" / "hardcode" / "values.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+
+        pointed = harness.run([sys.executable, "-c", program, "sha-2c419ae", prefix], cwd=root)
+        text = values.read_text(encoding="utf-8")
+
+    local = re.findall(r"^\s*(?:image|squidImage|repository): hardcode-\S*$", text, re.MULTILINE)
+    suite.check(
+        "the packaged chart names the images the run publishes: the admin, VS Code, squid and the KVM device plugin",
+        pointed.ok
+        and f"repository: {prefix}-admin\n" in text
+        and "tag: sha-2c419ae\n" in text
+        and f"image: {prefix}-vscode:sha-2c419ae\n" in text
+        and f"squidImage: {prefix}-squid:sha-2c419ae\n" in text
+        and f"image: {prefix}-kvm-plugin:sha-2c419ae\n" in text
+        and not local,
+        pointed.text + "\n".join(local),
     )
 
 
@@ -1369,6 +1404,7 @@ def run_checks(suite: Suite) -> None:
     check_nightly(suite)
 
     suite.section("published images and chart, pulled without a token")
+    check_chart_images(suite)
     check_public(suite)
 
     suite.section("the Helm repository's index")

@@ -2,9 +2,9 @@
 """
 The scripts that keep dependencies moving (maintenance/): what the
 repository pins, how old a pin is (against fake registries), the images'
-Python environments, the build image's vendor binaries' newest releases a
-week old, and which dependency updates merge themselves (against a fake
-GitHub). Nothing here reaches the network.
+Python environments, the build image's vendor binaries' and the VM's cloud
+image's newest releases a week old, and which dependency updates merge
+themselves (against a fake GitHub). Nothing here reaches the network.
 """
 
 from __future__ import annotations
@@ -86,13 +86,16 @@ def crate_answer(days: float) -> dict:
 
 def check_pins_found(suite: Suite) -> None:
     found = pins.pins_in(pins.reader_of(ROOT))
-    kinds = {kind: {pin for pin in found if pin.kind == kind} for kind in ("crate", "pypi", "image", "release")}
+    kinds = {
+        kind: {pin for pin in found if pin.kind == kind}
+        for kind in ("crate", "pypi", "image", "release", "cloud-image")
+    }
 
     suite.check(
         f"the checkout's pins: {', '.join(f'{len(value)} {key}' for key, value in kinds.items())}",
         len(kinds["crate"]) > 300
         and {pin.name for pin in kinds["pypi"]}
-        >= {"uv", "pyinstaller", "pefile", "ruff", "pyyaml", "flask", "gunicorn", "markupsafe"}
+        >= {"uv", "pyinstaller", "pefile", "ruff", "pyyaml", "flask", "gunicorn", "markupsafe", "grpcio", "protobuf"}
         and {pin.name for pin in kinds["image"]} >= {"coredns/coredns", "docker", "moby/buildkit"}
         and {pin.name for pin in kinds["release"]}
         == {
@@ -104,8 +107,17 @@ def check_pins_found(suite: Suite) -> None:
             "tauri-apps/binary-releases",
             "linuxdeploy/linuxdeploy-plugin-appimage",
             "rust-lang/rust",
-        },
+        }
+        and {pin.name for pin in kinds["cloud-image"]} == {"ubuntu-26.04-server-cloudimg-amd64.img"},
         "\n".join(sorted(f"{pin.kind} {pin.name} {pin.version}" for pin in found if pin.kind != "crate")),
+    )
+
+    text = "ARG CLOUD_IMAGE_SERIAL=20261015\nARG CLOUD_IMAGE_SHA256_AMD64=abc\n"
+    suite.check(
+        "the VM's cloud image is read with its serial and checksum",
+        pins.cloud_image_records(text)
+        == {pins.Pin("cloud-image", "ubuntu-26.04-server-cloudimg-amd64.img", "20261015"): frozenset({"AMD64=abc"})},
+        str(pins.cloud_image_records(text)),
     )
 
     text = """
@@ -184,6 +196,24 @@ def git(directory: Path, *arguments: str) -> None:
     )
 
 
+def cloud_listing(builds: dict[str, float]) -> str:
+    """
+    cloud-images.ubuntu.com's listing of a release's builds, as Apache's
+    index writes it: each serial's folder, published so many days ago.
+    """
+    rows = ['<tr><td><a href="../">Parent Directory</a></td><td>&nbsp;</td></tr>']
+    for serial, days in builds.items():
+        when = (NOW - timedelta(days=days)).strftime("%Y-%m-%d %H:%M")
+        rows.append(
+            f'<tr><td valign="top"><img src="/icons/folder.gif" alt="[DIR]"></td>'
+            f'<td><a href="release-{serial}/">release-{serial}/</a></td>'
+            f'<td align="right">{when}  </td><td align="right">  - </td><td>&nbsp;</td></tr>'
+        )
+    rows.append('<tr><td><a href="release/">release/</a></td><td align="right">2026-10-30 10:00  </td></tr>')
+
+    return "<html><body><table>\n" + "\n".join(rows) + "\n</table></body></html>\n"
+
+
 def check_ages(suite: Suite) -> None:
     registries = FakeRegistries(
         {
@@ -206,6 +236,7 @@ def check_ages(suite: Suite) -> None:
                 "tag_last_pushed": days_ago(20),
             },
             "https://api.github.com/repos/helm/helm/releases/tags/v4.3.1": {"published_at": days_ago(17)},
+            pins.CLOUD_IMAGE.listing: cloud_listing({"20261001": 31, "20261015": 17}),
             "https://api.github.com/repos/kubernetes-sigs/kind/releases/tags/v0.34.0": {
                 "published_at": days_ago(30),
                 "assets": [
@@ -237,6 +268,12 @@ def check_ages(suite: Suite) -> None:
         "so is a PyPI version: an old sdist doesn't vouch for a wheel uploaded yesterday",
         published(pins.Pin("pypi", "flask", "3.1.3")) == NOW - timedelta(days=1)
         and published(pins.Pin("pypi", "gunicorn", "26.2.0")) == NOW - timedelta(days=7),
+    )
+    cloud = "ubuntu-26.04-server-cloudimg-amd64.img"
+    suite.check(
+        "a cloud image's build is as old as the listing says its folder is; one it doesn't list can't be dated",
+        published(pins.Pin("cloud-image", cloud, "20261015")) == NOW - timedelta(days=17)
+        and "lists no release-00000000" in published(pins.Pin("cloud-image", cloud, "00000000")),
     )
     suite.check(
         "a digest the tag has moved on from can't be dated",
@@ -492,15 +529,18 @@ def check_locks(suite: Suite) -> None:
         and "app/src-tauri/rust-toolchain.toml" in runs
         and "uv lock --upgrade --project images/admin" in runs
         and "uv lock --upgrade --project images/build" in runs
+        and "uv lock --upgrade --project images/kvm-plugin" in runs
         and {"uses": "./.github/actions/build-image", "with": {"cache": False}} in refresh["steps"],
         f"Rust {channel}\n{runs}",
     )
     suite.check(
-        "...and the job that proposes it takes only the three lock files, by name, and runs no third-party action",
-        "for file in app/src-tauri/Cargo.lock images/admin/uv.lock images/build/uv.lock; do" in copied
+        "...and the job that proposes it takes only the four lock files, by name, and runs no third-party action",
+        "for file in app/src-tauri/Cargo.lock images/admin/uv.lock images/build/uv.lock images/kvm-plugin/uv.lock; do"
+        in copied
         and all(item.get("uses", "actions/").startswith("actions/") for item in propose["steps"])
         and set(merge.PINS_FILES["pins/locks"])
-        == {"app/src-tauri/Cargo.lock", "images/admin/uv.lock", "images/build/uv.lock"},
+        == {"app/src-tauri/Cargo.lock", "images/admin/uv.lock", "images/build/uv.lock", "images/kvm-plugin/uv.lock"}
+        and set(pins.LOCKS) == set(merge.PINS_FILES["pins/locks"]),
         copied,
     )
 
@@ -519,7 +559,7 @@ def check_python_environments(suite: Suite) -> None:
         pin,
     )
 
-    for directory in ("images/admin", "images/build"):
+    for directory in ("images/admin", "images/build", "images/kvm-plugin"):
         project = tomllib.loads((ROOT / directory / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]
         locked = tomllib.loads((ROOT / directory / "uv.lock").read_text(encoding="utf-8"))
 
@@ -549,6 +589,7 @@ def check_python_environments(suite: Suite) -> None:
     for dockerfile, project in (
         ("images/admin/Dockerfile", "/tmp/admin-python"),
         ("images/build/Dockerfile", "/tmp/build-python"),
+        ("images/kvm-plugin/Dockerfile", "/tmp/kvm-plugin-python"),
     ):
         text = (ROOT / dockerfile).read_text(encoding="utf-8")
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
@@ -593,9 +634,9 @@ def check_python_environments(suite: Suite) -> None:
         for update in updates
     }
     suite.check(
-        "Dependabot moves uv's pin and both locks, a week after a release",
+        "Dependabot moves uv's pin and the images' locks, a week after a release",
         "/images/build/uv" in directories["pip"]
-        and directories["uv"] == {"/images/admin", "/images/build"}
+        and directories["uv"] == {"/images/admin", "/images/build", "/images/kvm-plugin"}
         and cooldowns["pip"] == cooldowns["uv"] == 7,
         str(directories),
     )
@@ -624,7 +665,7 @@ def check_python_environments(suite: Suite) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The build image's vendor binaries
+# The build image's vendor binaries, and the VM's cloud image
 # ---------------------------------------------------------------------------
 
 
@@ -758,6 +799,62 @@ def check_vendor(suite: Suite) -> None:
             "nothing newer: the Dockerfile is left as it is",
             again == 0 and dockerfile.read_text(encoding="utf-8") == text,
         )
+
+    # The VM's cloud image, beside binaries that are as new as they get: its
+    # newest build a week old, with the checksum its SHA256SUMS gives.
+    answers[pins.CLOUD_IMAGE.listing] = cloud_listing({"20260901": 60, "20261015": 17, "20261029": 3})
+    answers[pins.CLOUD_IMAGE.checksums("20261015")] = (
+        "d" * 64
+        + " *ubuntu-26.04-server-cloudimg-amd64-disk-kvm.img\n"
+        + "e" * 64
+        + " *ubuntu-26.04-server-cloudimg-amd64.img\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="hc-vendor-") as temporary:
+        root = Path(temporary)
+        (root / "images/build").mkdir(parents=True)
+        (root / "images/vm").mkdir(parents=True)
+        (root / pins.BUILD_DOCKERFILE).write_text(text, encoding="utf-8")
+        vm_dockerfile = root / pins.VM_DOCKERFILE
+        vm_dockerfile.write_text(
+            "FROM ubuntu AS cloud-image\nARG CLOUD_IMAGE_SERIAL=20260901\nARG CLOUD_IMAGE_SHA256_AMD64=old\n",
+            encoding="utf-8",
+        )
+        message = root / "message.txt"
+
+        code = pins.vendor(True, message, root, registries, NOW)
+        moved = vm_dockerfile.read_text(encoding="utf-8")
+        written = message.read_text(encoding="utf-8")
+        suite.check(
+            "the cloud image moves to its newest build a week old, with the checksum from that build's SHA256SUMS",
+            code == 0
+            and "ARG CLOUD_IMAGE_SERIAL=20261015\n" in moved
+            and f"ARG CLOUD_IMAGE_SHA256_AMD64={'e' * 64}\n" in moved
+            and (root / pins.BUILD_DOCKERFILE).read_text(encoding="utf-8") == text,
+            moved,
+        )
+        suite.check(
+            "...proposed as a newer dated build, which merges itself once CI passes",
+            written.startswith("build(deps): bump the VM's ubuntu-cloud-image\n")
+            and "dependency-version: 20261015" in written
+            and merge.needs_a_person(pins_pull(), [commit_of(written, "github-actions[bot]")]) == ""
+            and pins.VM_DOCKERFILE in merge.PINS_FILES["pins/vendor-binaries"],
+            written,
+        )
+
+    both = [
+        {"name": "helm", "source": "helm/helm", "file": pins.BUILD_DOCKERFILE, "old": "4.3.0", "new": "4.3.1"},
+        {"name": "ubuntu-cloud-image", "source": "Ubuntu", "file": pins.VM_DOCKERFILE, "old": "1", "new": "2"},
+    ]
+    for update in both:
+        update["published"] = NOW
+    suite.check(
+        "...and named beside the binaries when both move",
+        pins.commit_message(both).startswith(
+            "build(deps): bump the build image's helm and the VM's ubuntu-cloud-image\n"
+        ),
+        pins.commit_message(both),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1029,7 +1126,7 @@ def run_checks(suite: Suite) -> None:
     suite.section("the Python environments")
     check_python_environments(suite)
 
-    suite.section("the build image's vendor binaries")
+    suite.section("the build image's vendor binaries, and the VM's cloud image")
     check_vendor(suite)
 
     suite.section("which updates merge themselves")

@@ -139,7 +139,8 @@ A change is complete when all of these are true:
   commit.
 - Pin what you add (image tags, chart versions, actions) where something
   moves it: Dependabot, or `maintenance/pins.py` for the build image's
-  vendor binaries ([docs/development.md](docs/development.md#dependencies)).
+  vendor binaries and the VM's cloud image
+  ([docs/development.md](docs/development.md#dependencies)).
   Nothing that builds HardCode is taken before it is a week old: CI's Pin
   ages job fails a pull request with a younger pin. Don't pin by hand, and
   don't merge an action's update without reading it; the patch and minor

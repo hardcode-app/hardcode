@@ -181,6 +181,7 @@ release to be found first:
 | The images: the Dockerfiles' bases (Ubuntu's dated builds, and Docker's `docker:dind-rootless` under the Docker sidecar, `images/docker`), the same Docker image as the chart's `docker.image`, CoreDNS (`compose.yaml` and the chart's `coredns.image`), and the BuildKit every image builder runs (`.github/buildkit/Dockerfile`, which no one builds) | Dependabot, weekly, one pull request for all of them |
 | The Rust the release's macOS and Windows builds use (`app/src-tauri/rust-toolchain.toml`) | Dependabot, weekly |
 | The build image's vendor binaries: kind, kubectl, helm, OSV-Scanner, the Tauri CLI | `maintenance/pins.py vendor`, weekly ([`dependencies.yml`](../.github/workflows/dependencies.yml)), as the `pins/vendor-binaries` pull request, with each publisher's checksums |
+| The VM's guest: Ubuntu 26.04's cloud image, one dated build of it (`images/vm/Dockerfile`: the build's serial and the image's SHA-256) | `maintenance/pins.py vendor`, in the same pull request: the newest build a week old, as cloud-images.ubuntu.com lists them, with the checksum from that build's `SHA256SUMS`. The image's build checks the download against the pin, and `SHA256SUMS` against Canonical's signature (`gpgv`, with the cloud images' key from the base image's `ubuntu-keyring`) |
 | The AppImage's tools (AppRun, linuxdeploy and its AppImage plugin), pinned by checksum in the build image at the release tags the Tauri CLI names | a person, with the Tauri CLI: `app/build.sh bundle` fails if the CLI fetches a tool that isn't pinned (but Tauri's GStreamer plugin, which the CLI itself pins by SHA-256, so it moves with the CLI) |
 | Everything the lock files pull in, indirect crates and Python packages included, which Dependabot doesn't move | the lock refresh, nightly ([`dependencies.yml`](../.github/workflows/dependencies.yml)), as the `pins/locks` pull request: `cargo update` with a week's `min-publish-age` (`app/src-tauri/.cargo/config.toml`), on the Rust `app/src-tauri/rust-toolchain.toml` pins (1.100 or later, where Cargo has it), and `uv lock --upgrade` with each project's `exclude-newer` |
 | The Python the release's macOS and Windows builds use | uv: the newest 3.14 the pinned uv knows, checked against the hash uv carries, so it moves with uv |
@@ -189,7 +190,7 @@ release to be found first:
 days old (its `cooldown`; security updates aren't held back), and so does
 the vendor binaries' workflow. CI's *Pin ages* job then looks up every pin a
 pull request changes where it was published (crates.io, PyPI, Docker Hub,
-GitHub's releases), the crates and Python packages a lock file update
+GitHub's releases, cloud-images.ubuntu.com), the crates and Python packages a lock file update
 pulls in included, and
 fails if one is younger than a week or can't be dated
 (`maintenance/pins.py ages`). A version counts from its newest file: a
@@ -245,7 +246,7 @@ The jobs that act hold a write token, so they run nothing but
 `maintenance/`'s scripts, on the runner's own Python: no build image, no
 cache, no third-party action. The lock refresh runs Cargo, uv and the
 build image, so it is a job of its own that only reads; the job that
-proposes its result takes the three lock files from it by name and nothing
+proposes its result takes the four lock files from it by name and nothing
 else. Pushes and merges made with a workflow's token start no workflow, so
 the vendor binaries' and the lock refresh's jobs start CI on their branches
 themselves; GitHub must also allow workflows to open pull requests
@@ -270,7 +271,7 @@ than in these files; keep it so:
 | Private vulnerability reporting | people report a way out of the sandbox privately (the *Security* tab) |
 | Organisation: public packages | the organisation's *Package creation* setting allows public packages |
 | Pages | built and deployed by GitHub Actions (*Source: GitHub Actions*): the Helm repository's `index.yaml`, and the newest chart until its release carries it. Its `github-pages` environment lets `main` and the `v*` tags deploy, so that a release's run can too |
-| The packages are public | the five images (`hardcode-{vscode,squid,gateway,admin,docker}`) and the chart (`charts/hardcode`), so that a cluster and `helm install` pull them without a token. GHCR makes a package private as it is first pushed, whatever the repository's visibility: a new image is made public by hand once (the organisation's Packages, the package, *Package settings*, *Change visibility*), and until it is the release workflow publishes nothing (`release.py public`) |
+| The packages are public | the seven images (`hardcode-{vscode,squid,gateway,admin,docker,kvm-plugin,vm}`) and the chart (`charts/hardcode`), so that a cluster and `helm install` pull them without a token. GHCR makes a package private as it is first pushed, whatever the repository's visibility: a new image is made public by hand once (the organisation's Packages, the package, *Package settings*, *Change visibility*), and until it is the release workflow publishes nothing (`release.py public`) |
 
 A new CI job that should gate merges goes into the second ruleset's
 required checks, under the job's name.

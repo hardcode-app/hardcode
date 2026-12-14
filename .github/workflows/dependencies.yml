@@ -7,9 +7,10 @@
 # - merge: after every CI run, and daily, merges the updates that may merge
 #   themselves, asks Dependabot to rebase those behind main, and runs a
 #   failed pin-age check again a day later (maintenance/merge.py);
-# - vendor: weekly, proposes the build image's vendor binaries' newest
-#   releases that are a week old, with their publishers' checksums
-#   (maintenance/pins.py vendor), as the pins/vendor-binaries pull request;
+# - vendor: weekly, proposes the build image's vendor binaries' and the VM
+#   image's cloud image's newest releases that are a week old, with their
+#   publishers' checksums (maintenance/pins.py vendor), as the
+#   pins/vendor-binaries pull request;
 # - locks, then locks-propose: nightly, moves everything the lock files pull
 #   in, indirect packages included, to the newest of it a week old, as the
 #   pins/locks pull request. Dependabot moves only what the projects name.
@@ -56,7 +57,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
   vendor:
-    name: The build image's vendor binaries
+    name: The build image's vendor binaries, and the VM's cloud image
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 5 * * 1'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -134,13 +135,14 @@ jobs:
         run: |
           images/build/run.sh uv lock --upgrade --project images/admin
           images/build/run.sh uv lock --upgrade --project images/build
+          images/build/run.sh uv lock --upgrade --project images/kvm-plugin
       - id: changed
         name: What changed
         run: |
           mkdir -p dist/locks/files
           python3 maintenance/pins.py locks HEAD --message dist/locks/message.txt
 
-          for file in app/src-tauri/Cargo.lock images/admin/uv.lock images/build/uv.lock; do
+          for file in app/src-tauri/Cargo.lock images/admin/uv.lock images/build/uv.lock images/kvm-plugin/uv.lock; do
             if ! git diff --quiet -- "$file"; then
               mkdir -p "dist/locks/files/$(dirname "$file")"
               cp "$file" "dist/locks/files/$file"
@@ -157,7 +159,7 @@ jobs:
           path: dist/locks
 
   # The refreshed lock files proposed, as pins/locks made afresh from main.
-  # Only the three lock files are taken from what the refresh handed on, by
+  # Only the four lock files are taken from what the refresh handed on, by
   # name: nothing else it might have written gets near the branch.
   locks-propose:
     name: Propose the refreshed lock files
@@ -180,7 +182,7 @@ jobs:
           path: ${{ runner.temp }}/locks
       - name: Propose them
         run: |
-          for file in app/src-tauri/Cargo.lock images/admin/uv.lock images/build/uv.lock; do
+          for file in app/src-tauri/Cargo.lock images/admin/uv.lock images/build/uv.lock images/kvm-plugin/uv.lock; do
             if [ -f "$RUNNER_TEMP/locks/files/$file" ]; then
               cp "$RUNNER_TEMP/locks/files/$file" "$file"
             fi

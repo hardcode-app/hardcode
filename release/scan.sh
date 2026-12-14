@@ -58,7 +58,7 @@ scan() {
 }
 
 # The lock files: the app's crates, and the Python packages the command, the
-# admin and the build use.
+# admin, the KVM device plugin and the build use.
 scan scan source \
   --offline \
   --format json \
@@ -66,6 +66,7 @@ scan scan source \
   --lockfile /repo/app/src-tauri/Cargo.lock \
   --lockfile /repo/cli/requirements.txt \
   --lockfile /repo/images/admin/uv.lock \
+  --lockfile /repo/images/kvm-plugin/uv.lock \
   --lockfile /repo/images/build/uv.lock \
   --lockfile /repo/images/build/uv/requirements.txt
 
