@@ -51,6 +51,9 @@ DEFAULTS = {
     "forwards": [{"name": "app", "port": 3000}],
     # The chart's own default for the Docker sidecar's clean-up.
     "docker": {"pruneHours": 24},
+    # KVM on the nodes, from the chart's device plugin, as the operator is
+    # given it beside profileDefaults: profiles may have a VM.
+    "kvm": {"devicePlugin": True, "group": 108},
     # Who may reach a profile, as the ingress controller decides it (Traefik
     # middlewares): the whole team, unless a profile is its owner's alone.
     "access": {
@@ -244,6 +247,7 @@ def summarise(obj: dict) -> dict:
         "ssh": sum(1 for entry in enabled if entry.flag == "ssh"),
         "vscodeHost": spec["vscodeHost"],
         "owner": obj["spec"].get("owner", ""),
+        "weakened": spec["weakened"],
     }
 
 
@@ -400,12 +404,16 @@ def main(stage: Path) -> None:
             "access": "priya",
             # A forward of its own, and the shared storybook switched off.
             "forwards": [{"name": "django", "port": 9000}, {"name": "storybook", "enabled": False}],
+            # A VM beside VS Code, with more CPUs and memory than the chart's.
+            "vm": {"enabled": True, "cpus": 4, "memory": "8Gi"},
         },
         "Ready",
         "",
         "2026-09-12T08:00:00Z",
         "10.96.41.7",
     )
+    team_a["status"]["weakened"] = ["kvm"]
+    team_a["status"]["vm"] = {"state": "ready", "message": "the guest's SSH server answers (ssh vm)"}
     team_b = profile_object(
         "team-b",
         {"allowlist": template, "image": "ghcr.io/ourcompany/hardcode-vscode:1.3.2"},
@@ -485,6 +493,28 @@ def main(stage: Path) -> None:
             "hours": effective["docker"]["pruneHours"],
             "default": manifests.prune_hours({}, DEFAULTS),
             "words": prune.words(effective["docker"]["pruneHours"]),
+        },
+        # As the admin's vm_view and devices_view answer.
+        "vm": {
+            "own": team_a["spec"]["vm"],
+            "effective": {key: value for key, value in effective["vm"].items() if key != "problem"},
+            "problem": effective["vm"]["problem"],
+            "state": team_a["status"]["vm"],
+            "devicePlugin": True,
+            "privileged": False,
+            "available": True,
+            "unavailable": "",
+            "warning": manifests.KVM_WARNING,
+            "privilegedWarning": manifests.VM_PRIVILEGED_WARNING,
+            "restarts": manifests.VM_RESTARTS,
+            "ssh": "ssh vm",
+        },
+        "devices": {
+            "asked": effective["devices"],
+            "given": effective["devicesGiven"],
+            "problem": effective["devicesProblem"],
+            "available": True,
+            "warning": manifests.KVM_WARNING,
         },
     }
     catalogue = [

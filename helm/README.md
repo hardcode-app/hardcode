@@ -41,6 +41,7 @@ profiles are isolated from each other and can run different images.
 | `hardcode --all allow …` | `profileDefaults.sharedAllowlist` in the chart's values, or **All allowlists** in the admin UI (the cluster's shared list); profiles made later get both |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts` (PVCs), applied to vscode and docker |
 | `hardcode forward` | `spec.forwards` → an Ingress per forward at the chart's `forwardHostTemplate`; **All forwards** for every profile |
+| `hardcode device on kvm` | `spec.devices: [kvm]`, through the KVM device plugin only |
 | the gateway | `vscodeHost` → an Ingress per profile, and one per forward, or `kubectl port-forward` |
 
 ## Requirements
@@ -154,7 +155,12 @@ name, `forwardHostTemplate` and `forwards` for forwards,
 `sharedAllowlist` for entries every profile has, and `access` for access
 options), `admin.declarative`, `kvm.devicePlugin` and `kvm.group` for
 HardCode's KVM device plugin on the nodes
-([KVM on the nodes](../docs/kubernetes.md#kvm-on-the-nodes)), and
+([KVM on the nodes](../docs/kubernetes.md#kvm-on-the-nodes)),
+`profileDefaults.vm` and `vmResources` for a virtual machine beside VS
+Code, which an admin switches on for a profile
+([A virtual machine](../docs/kubernetes.md#a-virtual-machine-beside-vs-code);
+`vm.privileged` makes its sidecar privileged where the cluster has no
+device plugin), and
 `profiles[]` to create profiles with the chart: every key of an entry but `name` goes into the Profile's spec
 as it is given (any field of the CRD), and an empty or missing
 `allowlist` is the bundled one.
@@ -194,7 +200,7 @@ falls back to the default.
 Every container the operator creates has CPU and memory requests and a
 memory limit of the operator's own unless the chart gives it a
 `resources` block (`profileDefaults.resources`, `.dockerResources`,
-`.squidResources`, `.corednsResources`, and the init containers'
+`.vmResources`, `.squidResources`, `.corednsResources`, and the init containers'
 `.renderAllowlistResources`, `.chownVolumesResources` and
 `.seedHomeResources`); a profile's
 `spec.resources` and `spec.dockerResources` come first. On a cluster that

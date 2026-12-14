@@ -361,6 +361,56 @@ read-only to the pod, so the folder can't be made. That node offers no
 KVM until it has `/dev/mqueue`; or keep the plugin off it with
 `kvm.devicePlugin.nodeSelector`.
 
+### A profile's VM doesn't start: *this cluster gives no KVM*
+
+The profile is in `Error` with `VM not started: this cluster gives no
+KVM`. The chart has neither the KVM device plugin nor its fallback for
+VMs: switch the plugin on ([KVM on the nodes](kubernetes.md#kvm-on-the-nodes)),
+or, knowing what it gives away, `profileDefaults.vm.privileged: true`
+with `kvm.group` ([security](security.md#a-virtual-machine-on-kubernetes)).
+*The chart's fallback … needs kvm.group* means the second without the
+group. A profile's
+`devices: [kvm]` (*device kvm not given*) needs the plugin: it has no
+fallback.
+
+### The VS Code pod stays `Pending`: *no node offers KVM*
+
+The scheduler has no node with KVM to give. See what each node offers:
+
+```sh
+kubectl get nodes -o custom-columns='NODE:.metadata.name,KVM:.status.allocatable.hardcode-app\.github\.io/kvm'
+kubectl -n <ns> logs ds/hardcode-kvm-plugin -c plugin
+```
+
+A node that offers none has no `/dev/kvm` (its CPU's virtualisation is
+off in the firmware, or it is a virtual machine without nested
+virtualisation), or its `/dev/kvm` belongs to another group than
+`kvm.group`, or isn't read-write for it; the plugin's log says which. A
+node that offers some may have all of them in use
+(`kvm.devicePlugin.count`), or be kept from the plugin by
+`kvm.devicePlugin.nodeSelector`.
+
+### The VM is *stopped*
+
+The status's `vm` (and the admin's Settings tab) says why, in the VM
+sidecar's own words, and `kubectl -n <ns> logs <profile>-vscode-0 -c vm`
+has the rest, the guest's console included.
+
+- `/dev/kvm can't be opened read-write … the pod needs kvm.group`: the
+  nodes' `/dev/kvm` belongs to another group than the chart's
+  `kvm.group`. Set it to the number `stat -c %g /dev/kvm` gives on a
+  node.
+- `MEMORY is at least 512Mi`, `SIZE is at least 1Gi`: the profile's or
+  the chart's `vm` asks for less than a guest needs.
+- A message about the disk's volume: the volume is full or can't be
+  written. Grow it with a larger `vm.size`.
+
+### `ssh vm` can't connect
+
+The guest is still booting: the first boot of a new disk takes longest,
+while cloud-init sets it up. The status's `vm` says `ready` once its SSH
+server answers. `ssh vm` works from the VS Code container alone.
+
 ### The allowlist works, but the sandbox reaches anything
 
 The cluster's network plugin (CNI) doesn't enforce NetworkPolicy. The

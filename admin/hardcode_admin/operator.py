@@ -16,6 +16,13 @@ making one, aren't held: they are a stop and a start.
 In declarative mode (the chart's ``admin.declarative``) nothing outside
 the chart shapes a profile: the operator reads no cluster's shared list
 (the ConfigMap ``hardcode-shared``), and treats it as empty.
+
+A profile with a VM gets a sidecar in its VS Code pod (manifests), and from
+the operator its key pair (a Secret, made once with ssh-keygen) and its
+disk (a PVC of its own, grown when its size grows, never shrunk, kept
+while the profile is suspended or the VM off, deleted with the profile).
+Its status says how the VM is (booting, ready or stopped, and why), and
+when no node offers the pod KVM.
 """
 
 from __future__ import annotations
@@ -134,6 +141,65 @@ def generate_ca(name: str, openssl: str = "openssl") -> tuple[str, str]:
         return cert.read_text(encoding="utf-8"), key.read_text(encoding="utf-8")
 
 
+def generate_ssh_key(comment: str, ssh_keygen: str = "ssh-keygen") -> tuple[str, str]:
+    """
+    A new key pair for one profile's VM, made by ssh-keygen (the archive's
+    openssh-client): the private key, in OpenSSH's format, and the public
+    key's line.
+    """
+    with tempfile.TemporaryDirectory(prefix="hc-vm-key-") as directory:
+        key = Path(directory) / "id_ed25519"
+
+        subprocess.run(
+            [ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(key)],
+            check=True,
+            capture_output=True,
+        )
+
+        public = Path(f"{key}.pub")
+        return key.read_text(encoding="utf-8"), public.read_text(encoding="utf-8")
+
+
+def vm_state(pod: Optional[dict]) -> dict:
+    """
+    How the VM is, from its sidecar's status in the VS Code pod: ``state``
+    booting (running, its guest's SSH not answering yet), ready, stopped
+    (with ``message``: why, from its termination message, which the
+    entrypoint writes, or Kubernetes' reason) or pending (the pod not
+    running yet); and ``message`` the words for it.
+    """
+    statuses = ((pod or {}).get("status") or {}).get("containerStatuses") or []
+    status = next((item for item in statuses if item.get("name") == "vm"), None)
+    if status is None:
+        return {"state": "pending", "message": "the VS Code pod isn't running yet"}
+
+    state = status.get("state") or {}
+    if "running" in state:
+        if status.get("ready"):
+            return {"state": "ready", "message": "the guest's SSH server answers (ssh vm)"}
+        return {"state": "booting", "message": "the guest is booting (its SSH server doesn't answer yet)"}
+
+    # Why it stopped: what the entrypoint wrote to /dev/termination-log,
+    # this time or, while it waits to start again, the last.
+    stopped = state.get("terminated") or (status.get("lastState") or {}).get("terminated") or {}
+    waiting = (state.get("waiting") or {}).get("reason", "")
+    why = (stopped.get("message") or "").strip() or stopped.get("reason") or waiting or "not running"
+
+    return {"state": "stopped", "message": why}
+
+
+def unschedulable_for_kvm(pod: Optional[dict]) -> bool:
+    """
+    Whether the scheduler can't place the pod for want of KVM: its
+    PodScheduled condition false, naming the device plugin's resource.
+    """
+    for condition in ((pod or {}).get("status") or {}).get("conditions") or []:
+        if condition.get("type") == "PodScheduled" and condition.get("status") == "False":
+            return manifests.KVM_RESOURCE in (condition.get("message") or "")
+
+    return False
+
+
 def _b64(text: str) -> str:
     return base64.b64encode(text.encode()).decode()
 
@@ -204,10 +270,12 @@ class Operator:
         clock: Callable[[], float] = time.monotonic,
         declarative: bool = False,
         release: str = "",
+        ssh_keygen: str = "ssh-keygen",
     ):
         self.k8s = k8s
         self.defaults = defaults or {}
         self.openssl = openssl
+        self.ssh_keygen = ssh_keygen
         self.clock = clock
         self.declarative = declarative
         self.release = release
@@ -729,6 +797,58 @@ class Operator:
 
         return token
 
+    def _vm_key(self, profile: dict, names: manifests.Names) -> None:
+        """
+        The profile's VM key pair, made the first time its VM is on and
+        never again: the guest's authorized_keys holds its public half.
+        """
+
+        def new_key() -> dict:
+            private, public = generate_ssh_key(f"hardcode-vm-{profile['metadata']['name']}", self.ssh_keygen)
+            return {"id_ed25519": private, "id_ed25519.pub": public}
+
+        self.ensure_secret(profile, names.vm_key, new_key)
+
+    def vm_disk(self, profile: dict, spec: dict) -> list[str]:
+        """
+        The VM's disk: its PVC made when there is none, grown when the size
+        asks for more (where its StorageClass allows), never shrunk; what
+        couldn't be done is said, as notes for the status.
+        """
+        wanted = manifests.vm_disk_claim(profile, spec)
+        namespace = profile["metadata"]["namespace"]
+        collection = f"/api/v1/namespaces/{namespace}/persistentvolumeclaims"
+        path = f"{collection}/{wanted['metadata']['name']}"
+
+        current = self.k8s.get(path)
+        if not current:
+            self.k8s.create(collection, wanted)
+            log.info("profile %s: made the VM's disk %s", profile["metadata"]["name"], wanted["metadata"]["name"])
+            return []
+
+        notes = []
+        size = wanted["spec"]["resources"]["requests"]["storage"]
+        has = (current.get("spec") or {}).get("resources", {}).get("requests", {}).get("storage", "")
+
+        storage_class = wanted["spec"].get("storageClassName")
+        if storage_class and storage_class != (current.get("spec") or {}).get("storageClassName"):
+            notes.append(f"the VM's disk keeps its StorageClass: a volume's can't change to {storage_class}")
+
+        if not has or manifests.quantity_bytes(has) == manifests.quantity_bytes(size):
+            return notes
+
+        if manifests.quantity_bytes(size) < manifests.quantity_bytes(has):
+            notes.append(f"the VM's disk volume stays at {has}: a volume can't shrink to {size}")
+            return notes
+
+        try:
+            self.k8s.merge_patch(path, {"spec": {"resources": {"requests": {"storage": size}}}})
+            log.info("profile %s: the VM's disk volume %s -> %s", profile["metadata"]["name"], has, size)
+        except ApiError as error:
+            notes.append(f"the VM's disk volume stays at {has} (its StorageClass may not allow growing it): {error}")
+
+        return notes
+
     def reconcile(self, profile: dict) -> dict:
         """
         Bring one profile's resources in line with its spec, and return the
@@ -773,6 +893,18 @@ class Operator:
 
         ca_cert = self._proxy_ca(profile, names)
         token = self._vscode_token(profile, names, spec)
+
+        # The VM: its key and its disk before its pod, which mounts them; or
+        # why it has none. A device the profile asks for and can't have the
+        # same.
+        if spec["vm"]["kvm"]:
+            self._vm_key(profile, names)
+            notes += self.vm_disk(profile, spec)
+        elif spec["vm"]["problem"]:
+            errors.append(f"VM not started: {spec['vm']['problem']}")
+
+        if spec["devicesProblem"]:
+            errors.append(f"device {', '.join(spec['devices'])} not given: {spec['devicesProblem']}")
 
         # The DNS Service's address goes into the VS Code container's dnsConfig, so it is
         # looked up first. An existing StatefulSet's claim templates are kept
@@ -1045,6 +1177,13 @@ class Operator:
             return [pod for pod in pods if component_of(pod) == component]
 
         def is_ready(pod: dict) -> bool:
+            # A VS Code pod with a VM is ready for the profile when all but
+            # its VM's sidecar are: a booting guest isn't VS Code offline,
+            # and the VM's state is said on its own.
+            statuses = pod.get("status", {}).get("containerStatuses", [])
+            if any(status.get("name") == "vm" for status in statuses):
+                return all(status.get("ready") for status in statuses if status.get("name") != "vm")
+
             for condition in pod.get("status", {}).get("conditions", []):
                 if condition.get("type") == "Ready":
                     return condition.get("status") == "True"
@@ -1084,6 +1223,11 @@ class Operator:
             if reasons:
                 message += f" ({', '.join(reasons)})"
 
+            # A pod the scheduler can't place for want of KVM, in words
+            # rather than an event: none of the nodes offers it now.
+            if unschedulable_for_kvm(vscode):
+                message += f" (no node offers KVM: no node's device plugin advertises {manifests.KVM_RESOURCE} free)"
+
             # A pod that is ready but on the old policy doesn't count, and says so.
             stale = [
                 component
@@ -1093,11 +1237,25 @@ class Operator:
             if stale:
                 message += f"; {', '.join(stale)} still on the previous policy"
 
+        # The VM's own state, while it has a sidecar: booting, ready or
+        # stopped (and why), apart from the profile's phase.
+        vm = None
+        if spec["vm"]["kvm"] and not spec["suspended"]:
+            vm = vm_state(next(iter(pods_of("vscode")), None))
+            if vm["state"] != "ready":
+                message = "; ".join(part for part in (message, f"VM {vm['state']}: {vm['message']}") if part)
+
         said = (notes or []) + (errors or [])
         if said:
             message = "; ".join(([message] if message else []) + said)
         if errors:
             phase = "Error"
+
+        extra = {}
+        if spec["weakened"]:
+            extra["weakened"] = spec["weakened"]
+        if vm is not None:
+            extra["vm"] = vm
 
         return {
             "observedGeneration": profile["metadata"].get("generation"),
@@ -1110,6 +1268,7 @@ class Operator:
             # The new token last asked for, which VS Code was given with
             # this reconcile.
             "tokenRotatedAt": _token_rotated(profile),
+            **extra,
         }
 
     def set_status(self, name: str, status: dict, previous: Optional[dict] = None) -> None:

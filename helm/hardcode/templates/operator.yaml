@@ -26,10 +26,11 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch]
-  # Volumes are created by the StatefulSet; the operator only grows them.
+  # Volumes are created by the StatefulSet, and the operator grows them; it
+  # creates one itself, a VM's disk, which the Profile owns.
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
-    verbs: [get, list, watch, patch]
+    verbs: [get, list, watch, create, patch]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
@@ -235,7 +236,8 @@ spec:
               The forwards every profile has: {name, port} entries, each
               name once and a DNS label that starts with a letter, each port
               a whole number from 1 to 65535 that isn't the VS Code pod's
-              own (8000, VS Code; 2376, the Docker daemon's TLS API).
+              own (8000, VS Code; 2376, the Docker daemon's TLS API; 2222,
+              the VM's SSH).
             */}}
             {{- $forwardNames := list }}
             {{- range .Values.profileDefaults.forwards }}
@@ -257,8 +259,8 @@ spec:
             {{- if or (lt $port 1) (gt $port 65535) (ne (float64 $port) (float64 .port)) }}
             {{- fail (printf "profileDefaults.forwards: %s's port is a number from 1 to 65535" $forwardName) }}
             {{- end }}
-            {{- if or (eq $port 8000) (eq $port 2376) }}
-            {{- fail (printf "profileDefaults.forwards: %s can't have port %d, the VS Code pod's own (8000 is VS Code, 2376 the Docker daemon's TLS API)" $forwardName $port) }}
+            {{- if or (eq $port 8000) (eq $port 2376) (eq $port 2222) }}
+            {{- fail (printf "profileDefaults.forwards: %s can't have port %d, the VS Code pod's own (8000 is VS Code, 2376 the Docker daemon's TLS API, 2222 the VM's SSH)" $forwardName $port) }}
             {{- end }}
             {{- end }}
             {{- /*
@@ -364,8 +366,55 @@ spec:
             {{- if and $accessDefault (not (hasKey $accessOptions $accessDefault)) }}
             {{- fail (printf "profileDefaults.access.default is %s, which isn't one of profileDefaults.access.options" $accessDefault) }}
             {{- end }}
+            {{- /*
+              The VM: switches are true or false (a quoted "false" would
+              switch it on unnoticed), cpus a whole number from 1 to 255,
+              memory and size Kubernetes sizes. Below 512Mi and 1Gi, which
+              the sidecar refuses, a profile's VM doesn't start and its
+              status says why, as the operator checks those. vmResources is
+              null or a resources block, like the others.
+            */}}
+            {{- $vm := .Values.profileDefaults.vm | default dict }}
+            {{- if not (kindIs "map" $vm) }}
+            {{- fail "profileDefaults.vm is a map: enabled, image, cpus, memory, size, storageClass, privileged" }}
+            {{- end }}
+            {{- range $key := list "enabled" "privileged" }}
+            {{- $switch := index $vm $key }}
+            {{- if and (not (kindIs "invalid" $switch)) (not (kindIs "bool" $switch)) }}
+            {{- fail (printf "profileDefaults.vm.%s is true or false" $key) }}
+            {{- end }}
+            {{- end }}
+            {{- $cpus := $vm.cpus }}
+            {{- if not (kindIs "invalid" $cpus) }}
+            {{- if not (and (or (kindIs "int64" $cpus) (kindIs "float64" $cpus)) (regexMatch "^[0-9]+$" (toString $cpus)) (ge (float64 $cpus) 1.0) (le (float64 $cpus) 255.0)) }}
+            {{- fail "profileDefaults.vm.cpus is a whole number of CPUs from 1 to 255" }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $smallest := dict "memory" "512Mi" "size" "1Gi" }}
+            {{- $size := index $vm $key }}
+            {{- if and (not (kindIs "invalid" $size)) (not (regexMatch "^[0-9]+(\\.[0-9]+)?([KMGTPE]i?)?$" (toString $size))) }}
+            {{- fail (printf "profileDefaults.vm.%s is a size such as 4Gi (the guest needs at least %s)" $key $smallest) }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.profileDefaults.vmResources }}
+            {{- if not (kindIs "map" .) }}
+            {{- fail "profileDefaults.vmResources is a resources block (requests and limits), or null" }}
+            {{- end }}
+            {{- end }}
             - name: PROFILE_DEFAULTS_JSON
               value: {{ .Values.profileDefaults | toJson | quote }}
+            {{- /*
+              KVM on the nodes, for the profiles' VMs and devices: whether
+              the device plugin runs, and the gid that owns /dev/kvm there
+              (kvm-plugin.yaml checks both).
+            */}}
+            {{- if not (kindIs "bool" .Values.kvm.devicePlugin.enabled) }}
+            {{- fail "kvm.devicePlugin.enabled is true or false" }}
+            {{- end }}
+            - name: KVM_DEVICE_PLUGIN
+              value: {{ .Values.kvm.devicePlugin.enabled | ternary "1" "0" | quote }}
+            - name: KVM_GROUP
+              value: {{ if kindIs "invalid" .Values.kvm.group }}""{{ else }}{{ .Values.kvm.group | int64 | quote }}{{ end }}
             {{- with .Values.admin.url }}
             {{- if not (regexMatch "^https?://[^/]" .) }}
             {{- fail "admin.url is the admin UI's address, starting with https://" }}

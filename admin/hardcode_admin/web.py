@@ -222,6 +222,8 @@ EDITABLE_FIELDS = (
     "extraVolumes",
     "extraVolumeMounts",
     "allowlist",
+    "vm",
+    "devices",
 )
 
 # The containers whose memory limit PATCH /api/profiles/<name> may change
@@ -951,6 +953,7 @@ class AdminApi:
             "owner": self.owner_of(profile),
             "outsideDeployment": self.declarative and not manifests.in_release(profile, self.release),
             "access": str((profile.get("spec") or {}).get("access") or ""),
+            "weakened": spec["weakened"],
         }
 
     def vscode_access(self, profile: dict) -> dict:
@@ -1209,6 +1212,111 @@ class AdminApi:
 
         return size
 
+    def vm_settings(self, value: object) -> Optional[dict]:
+        """
+        A profile's VM from a PATCH (``vm``), merged into its own as the
+        other blocks are: any of ``manifests.VM_FIELDS``, each checked,
+        ``None`` for the chart's; or ``None`` for all of the chart's. A VM
+        switched on where the cluster can't give it KVM (no device plugin,
+        and not the chart's privileged fallback either) is refused.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, dict) or not set(value) <= set(manifests.VM_FIELDS):
+            raise HttpError(400, f"vm: an object of {', '.join(manifests.VM_FIELDS)}")
+
+        vm = dict(value)
+        if "enabled" in vm and vm["enabled"] is not None and not isinstance(vm["enabled"], bool):
+            raise HttpError(400, "vm.enabled is true or false")
+
+        cpus = vm.get("cpus")
+        whole = isinstance(cpus, int) and not isinstance(cpus, bool)
+        if cpus is not None and not (whole and 1 <= cpus <= manifests.VM_MAX_CPUS):
+            raise HttpError(400, f"vm.cpus is a whole number of CPUs from 1 to {manifests.VM_MAX_CPUS}")
+
+        for field, smallest, words in (
+            ("memory", manifests.VM_MIN_MEMORY, "512Mi"),
+            ("size", manifests.VM_MIN_SIZE, "1Gi"),
+        ):
+            given = vm.get(field)
+            if given is None:
+                continue
+            given = str(given).strip()
+            if not manifests.is_quantity(given) or manifests.quantity_bytes(given) < smallest:
+                raise HttpError(400, f"vm.{field} is a size such as 4Gi, at least {words}")
+            vm[field] = given
+
+        for field in ("image", "storageClass"):
+            if field in vm:
+                vm[field] = str(vm[field] or "").strip() or None
+
+        kvm, why = manifests.vm_kvm(self.defaults)
+        if vm.get("enabled") is True and not kvm:
+            raise HttpError(400, f"vm: {why}")
+
+        return vm
+
+    def devices_asked(self, value: object) -> Optional[list]:
+        """
+        The devices a PATCH gives the VS Code container (``devices``): a
+        list of ``manifests.DEVICES``, ``[]`` or ``None`` for none. Only
+        through the cluster's device plugin: without it, refused, as the
+        VS Code container is never made privileged for one.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(device in manifests.DEVICES for device in value):
+            raise HttpError(400, f"devices: a list of {', '.join(manifests.DEVICES)}")
+
+        devices = [device for device in manifests.DEVICES if device in value]
+        if devices and not manifests.kvm_settings(self.defaults)["devicePlugin"]:
+            raise HttpError(400, f"devices: {manifests.DEVICE_NO_PLUGIN}")
+
+        return devices or None
+
+    def vm_view(self, profile: dict, spec: dict) -> dict:
+        """
+        A profile's VM as its page shows it, to an admin and to its member
+        alike: its settings (the profile's own, and as it runs), its state
+        from the status (booting, ready, stopped and why), and what the
+        cluster gives: the device plugin, or the chart's privileged
+        fallback (``available``; ``unavailable`` why neither), and the
+        words the switch says.
+        """
+        status = profile.get("status") or {}
+        kvm = manifests.kvm_settings(self.defaults)
+        way, why = manifests.vm_kvm(self.defaults)
+
+        return {
+            "own": (profile.get("spec") or {}).get("vm") or {},
+            "effective": {key: value for key, value in spec["vm"].items() if key != "problem"},
+            "problem": spec["vm"]["problem"],
+            "state": status.get("vm") or {},
+            "devicePlugin": kvm["devicePlugin"],
+            "privileged": spec["vm"]["privileged"],
+            "available": bool(way),
+            "unavailable": why,
+            "warning": manifests.KVM_WARNING,
+            "privilegedWarning": manifests.VM_PRIVILEGED_WARNING,
+            "restarts": manifests.VM_RESTARTS,
+            "ssh": "ssh vm",
+        }
+
+    def devices_view(self, spec: dict) -> dict:
+        """
+        A profile's devices as its page shows them: those it asks for, those
+        it has (through the device plugin), why not, whether the cluster
+        offers them at all (only with its device plugin), and the warning
+        the switch says.
+        """
+        return {
+            "asked": spec["devices"],
+            "given": spec["devicesGiven"],
+            "problem": spec["devicesProblem"],
+            "available": manifests.kvm_settings(self.defaults)["devicePlugin"],
+            "warning": manifests.KVM_WARNING,
+        }
+
     @staticmethod
     def prune_hours(value: object) -> Optional[int]:
         """
@@ -1315,6 +1423,11 @@ class AdminApi:
         docker = spec.get("docker")
         if isinstance(docker, dict) and "pruneHours" in docker:
             docker["pruneHours"] = self.prune_hours(docker["pruneHours"])
+
+        if "vm" in spec:
+            spec["vm"] = self.vm_settings(spec["vm"])
+        if "devices" in spec:
+            spec["devices"] = self.devices_asked(spec["devices"])
 
         if "allowlist" in spec:
             spec["allowlist"] = _with_newline(str(spec["allowlist"] or ""))
@@ -2235,7 +2348,8 @@ class AdminApi:
         may have none. Its ``forwards`` are ``forwards_view``'s. ``prune``
         is the Docker sidecar's clean-up of unused images and build cache,
         with the chart's default (``prune_view``). ``accessOption`` is
-        ``access_option_view``'s.
+        ``access_option_view``'s; ``vm`` and ``devices`` are ``vm_view``'s
+        and ``devices_view``'s, and ``weakened`` what weakens its sandbox.
         """
         user = self.require("full")
         profile = self.own_profile(user, name)
@@ -2269,6 +2383,8 @@ class AdminApi:
                 "requests": requests,
                 "builtInResources": manifests.built_in_resources(self.defaults),
                 "prune": self.prune_view(spec),
+                "vm": self.vm_view(profile, spec),
+                "devices": self.devices_view(spec),
                 "version": profile["metadata"].get("generation"),
             }
         )

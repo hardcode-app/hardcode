@@ -170,8 +170,8 @@ spec:
                     {name, enabled: false} switches it off. A server in the VS Code container, or a port a Docker
                     container publishes, listening on 0.0.0.0. A forward has no token: it is as
                     open as the chart's Ingress annotations, and the profile's access option's,
-                    make it. Not 8000 (VS Code) or 2376
-                    (the Docker daemon); one that can't be served (a host that isn't one, or
+                    make it. Not 8000 (VS Code), 2376 (the Docker daemon) or 2222
+                    (the VM's SSH); one that can't be served (a host that isn't one, or
                     that another profile has) is said in the status.
                   items:
                     type: object
@@ -220,6 +220,40 @@ spec:
                   type: object
                   properties:
                     image: { type: string, description: The CoreDNS image (defaults to the operator's profileDefaults.coredns.image). }
+                # The admin's manifests.VM_FIELDS; there is no privileged here:
+                # the fallback is the chart's alone (profileDefaults.vm.privileged).
+                vm:
+                  type: object
+                  description: >-
+                    A virtual machine beside VS Code: an Ubuntu 26.04 guest run by qemu with KVM in a
+                    sidecar of the VS Code pod, inside the profile's sandbox (its network, NetworkPolicy,
+                    proxy and DNS); ssh vm reaches it from the VS Code container. Each field unset is
+                    the chart's profileDefaults.vm. KVM comes from the chart's device plugin
+                    (kvm.devicePlugin), or its privileged fallback; with neither, the VM doesn't start
+                    and the status says why. Its disk is a PVC of its own, <profile>-vm-disk, grown
+                    (never shrunk) when size grows, kept while the VM is off or the profile suspended,
+                    deleted with the profile. Switching it, or changing cpus, memory or image, restarts
+                    the VS Code pod, and every restart of that pod shuts the guest down cleanly and
+                    boots it again.
+                  properties:
+                    enabled: { type: boolean }
+                    cpus: { type: integer, minimum: 1, maximum: 255, description: The guest's CPUs. }
+                    memory: { type: string, description: "The guest's memory, a size such as 4Gi (at least 512Mi)." }
+                    size: { type: string, description: "The guest's disk, a size such as 50Gi (at least 1Gi); it grows, never shrinks." }
+                    storageClass: { type: string, description: "The disk's StorageClass (empty: the cluster's default); a disk keeps its own." }
+                    image: { type: string, description: The VM sidecar's image (defaults to the operator's profileDefaults.vm.image). }
+                devices:
+                  type: array
+                  x-kubernetes-list-type: set
+                  description: >-
+                    Devices of the node for the VS Code container itself, as the desktop app's
+                    hardcode device on gives them: kvm, /dev/kvm through the chart's KVM device
+                    plugin. Never by making the VS Code container privileged: without the plugin it
+                    isn't given, and the status says so. It weakens the sandbox: code in it can use
+                    the node's kernel virtualisation interface.
+                  items:
+                    type: string
+                    enum: [kvm]
                 resources:
                   type: object
                   description: >-
@@ -234,6 +268,14 @@ spec:
                   description: >-
                     The Docker sidecar's resources, instead of profileDefaults.dockerResources;
                     the same rule for the memory limit.
+                  x-kubernetes-preserve-unknown-fields: true
+                vmResources:
+                  type: object
+                  description: >-
+                    The VM sidecar's resources, instead of profileDefaults.vmResources. While the
+                    chart's builtInResources is on, its memory limit is at least the guest's memory
+                    and 512Mi for qemu, whatever this says (a lower one would kill the guest); with
+                    it off, the block as given.
                   x-kubernetes-preserve-unknown-fields: true
                 env:
                   type: object
@@ -263,3 +305,11 @@ spec:
                 tokenSecret: { type: string }
                 tokenRotatedAt: { type: string }
                 lastReconciled: { type: string }
+                weakened:
+                  type: array
+                  items: { type: string }
+                vm:
+                  type: object
+                  properties:
+                    state: { type: string }
+                    message: { type: string }

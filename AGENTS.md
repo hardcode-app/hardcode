@@ -103,6 +103,12 @@ A change is complete when all of these are true:
   `/dev` read-only (recursively where the node can, its writable
   filesystems hidden everywhere), and neither has any network
   ([docs/security.md](docs/security.md)).
+- A profile's VM sidecar gets KVM from that plugin; the one exception is
+  the chart's own fallback (`profileDefaults.vm.privileged`, with no
+  field in the CRD), which makes that sidecar alone privileged. The VS
+  Code container is never made privileged for a device, and keeps its
+  security settings and resources whatever the VM is. A profile without
+  a VM or devices renders exactly as it did before them.
 - The repository's settings are part of the model: the rulesets on `main`
   and on `v*` tags, immutable releases, actions pinned by commit, approval
   for outside contributors, secret push protection

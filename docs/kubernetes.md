@@ -42,7 +42,8 @@ spec:                                 team-a-squid              Deployment + Ser
 - **Images the cluster can pull.** A released chart points at the images
   that release published on GHCR
   (`ghcr.io/hardcode-app/hardcode-{vscode,squid,gateway,admin}`, and
-  `hardcode-kvm-plugin` with [KVM on the nodes](#kvm-on-the-nodes)).
+  `hardcode-kvm-plugin` with [KVM on the nodes](#kvm-on-the-nodes), and
+  `hardcode-vm` for [a virtual machine](#a-virtual-machine-beside-vs-code)).
   Development builds publish `edge` and `sha-<commit>` tags. To use your
   own, build them from this repository and push them to your registry.
 
@@ -256,10 +257,11 @@ goes takes its Ingress with it, and the last one the Service.
   sign-in in them (or in the access options'), as for VS Code, and narrow
   who may reach the pods
   (`profileDefaults.networkPolicy.ingressFrom`, below).
-- **Not 8000 or 2376**: those are the pod's own (VS Code, and the Docker
-  daemon's TLS API). A forward's name is a-z, 0-9 and `-`, up to 63
-  characters, starting with a letter, so that no host of a forward looks
-  like the ones other tools make of port numbers.
+- **Not 8000, 2376 or 2222**: those are the pod's own (VS Code, the
+  Docker daemon's TLS API, and the VM's SSH server). A forward's name is
+  a-z, 0-9 and `-`, up to 63 characters, starting with a letter, so that
+  no host of a forward looks like the ones other tools make of port
+  numbers.
 - **No two hosts are the same.** `{forward}-{name}` can be read two ways
   (forward `a-b` of profile `c`, forward `a` of profile `b-c`), so the
   operator checks every forward's host against every profile's VS Code
@@ -600,6 +602,98 @@ plugin's pods' network away; it needs none. Nodes that enforce SELinux may
 refuse an unprivileged container the kubelet's directory; the chart has
 no setting for that.
 
+## A virtual machine beside VS Code
+
+An admin can give a profile a virtual machine: Ubuntu 26.04, a whole
+system of its own, for what a container can't do (systemd services, a
+kernel module, a firewall of its own). It runs in a sidecar of the
+profile's VS Code pod (`vm`), with qemu and KVM, so it is inside the same
+sandbox: the same network, NetworkPolicies, proxy and DNS. From VS Code's
+terminal, `ssh vm` signs in to it as `dev`, who may use `sudo`. The
+guest's programs and `apt` go through the profile's proxy and trust its
+certificate, so what the guest reaches is the profile's allowlist; `apt`'s
+Ubuntu mirrors are in every profile's allowlist already.
+
+It needs KVM on the nodes: the device plugin
+([KVM on the nodes](#kvm-on-the-nodes)). Without the plugin, the chart
+can make the VM's sidecar privileged instead, with the node's `/dev/kvm`
+(`profileDefaults.vm.privileged: true`, with `kvm.group` as step 1 there
+finds it, which the sidecar's user needs to open it): only that sidecar,
+never the VS Code container, and the
+[security model](security.md#a-virtual-machine-on-kubernetes) says what
+that gives away. With neither, a VM doesn't start, and the admin's
+switch is greyed out and says why.
+
+Only an admin switches it on, for one profile, on the profile's
+**Settings** tab ([admin](admin.md#settings)), or in its spec; its member
+sees it and how it is, and can't change it.
+`profileDefaults.vm.enabled: true` gives one to every profile that
+doesn't say otherwise.
+
+```yaml
+spec:
+  vm:
+    enabled: true
+    cpus: 4         # the chart's profileDefaults.vm when left out: 2
+    memory: 8Gi     # 4Gi
+    size: 100Gi     # the guest's disk: 50Gi
+```
+
+- **Its disk** is a volume of its own, the PVC `<profile>-vm-disk`, which
+  the operator makes the first time the VM is on: a little larger than
+  `size` (0.5% and 64Mi more, for the disk image's own tables), in
+  `vm.storageClass` or the default StorageClass. A larger `size` grows
+  the volume, where its StorageClass allows that, and the guest's disk at
+  its next start; it never shrinks, and the status says when it can't
+  grow. It stays while the VM is off or the profile suspended, and goes
+  when the profile is deleted.
+- **Every restart of the VS Code pod restarts the VM**: switching it on or
+  off, a change of its CPUs, memory or image, the profile's packages, a
+  new image, a chart upgrade. The guest is shut down cleanly first (the
+  pod gives it 100 of its 120 seconds to stop) and boots again: what is
+  on its disk stays, what was running doesn't. A larger disk restarts
+  nothing.
+- **VS Code doesn't wait for the guest.** The profile is `Ready` when VS
+  Code is, and its Services keep sending to VS Code while the guest
+  boots. The status's `vm` says how the guest is: `booting` until its SSH
+  server answers, `ready`, or `stopped` with why (KVM it can't use, a
+  setting it can't run with, a full volume), `pending` while the pod
+  isn't running; the profile's message says it too, until it is ready.
+- **No node with KVM to spare**: the pod waits (*Pending*), and the
+  status says `no node offers KVM`.
+- **Memory**: the guest has `memory`, and its sidecar counts on top of VS
+  Code's. While the operator gives containers resources of its own
+  (`builtInResources`), the sidecar asks for the guest's memory and is
+  limited to that and 512Mi for qemu itself; `vmResources` (the
+  profile's, or the chart's) can raise the limit, never lower it. With
+  `builtInResources: false`, it gets `vmResources` exactly.
+- **The key**: the operator makes an SSH key pair for each profile the
+  first time its VM is on (the Secret `<profile>-vm-key`), and keeps it.
+  The VS Code container gets the private half, read-only, and the ssh
+  client's settings for `vm`; nothing is written into the home folder.
+  At every boot the guest accepts that key alone. If the key may have
+  been seen by anyone else, give the VM a new disk as well as a new key:
+  whoever had the key had `root` in the guest, and may have left another
+  way in. Switch the VM off, delete its key and its disk
+  (`kubectl delete secret <profile>-vm-key` and
+  `kubectl delete pvc <profile>-vm-disk`), and switch it on again: the
+  operator makes both anew.
+- **Port 2222** is the guest's SSH server, on the pod's own loopback: no
+  forward may use it. No other port of the guest's can be reached from
+  outside it, by a forward either.
+- **KVM in VS Code itself**: `spec.devices: [kvm]` gives the VS Code
+  container `/dev/kvm` from the device plugin, for the Android emulator
+  say, as `hardcode device on kvm` does on your computer. Only through
+  the plugin: the VS Code container is never made privileged for it, and
+  without the plugin the status says why, and the admin doesn't offer it.
+
+A profile with KVM, its VM's or VS Code's, is marked `weakened: kvm` in
+its status and in the admin (`kvm (privileged)` with the fallback). The
+VM's image is `profileDefaults.vm.image` (a released chart: the
+release's `hardcode-vm` on GHCR, for amd64 nodes only); from a checkout,
+build it (`docker build -t <registry>/hardcode-vm images/vm`), push it,
+and name it there.
+
 ## Reference
 
 ### Values
@@ -631,6 +725,9 @@ no setting for that.
 | `profileDefaults.docker.pruneHours` | `24` | clean up unused Docker images and build cache after this many hours: every hour, each Docker sidecar removes the images no container uses (running or stopped) that were built or pulled longer ago than that, and the build cache unused that long (`docker image prune --all` and `docker builder prune --all`, `--filter until=<hours>h`). Never containers, volumes or networks. Nothing else removes them, and the daemon's volume would fill up. The one surprise: an image someone built and hasn't run for that long goes too, and is built again when next needed. A whole number from 1 to 8760; `0`, empty or `null`: never (anything else fails at `helm` time). A profile can set its own (`spec.docker.pruneHours`). Each run is logged in the sidecar's log (`[prune] …`), a failure too. A change restarts the VS Code pod of every profile that takes this one |
 | `profileDefaults.builtInResources` | `true` | whether the operator gives containers resources of its own: its requests and memory limits (below) where nothing is configured, and a memory limit on any block without one. `false` for clusters that run their pods without requests or limits on purpose: each container then gets exactly the block configured for it, and none without one. Give `resources` and `dockerResources` as `null` too, as `values.yaml` sets them ([below](#a-cluster-without-requests-or-limits)) |
 | `profileDefaults.resources`, `.dockerResources` | 250m CPU / 1Gi requests, 8Gi limit; 100m / 256Mi, 4Gi | the VS Code container's and the sidecar's resources (Kubernetes `resources` blocks: requests and limits, CPU and memory). A profile can set its own. While `builtInResources` is on, a profile's without a memory limit gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi) |
+| `profileDefaults.vm.enabled`, `.cpus`, `.memory`, `.size`, `.storageClass`, `.image` | `false`, `2`, `4Gi`, `50Gi`, empty (the default StorageClass), `hardcode-vm:latest` (a released chart: the release's image on GHCR) | the [virtual machine](#a-virtual-machine-beside-vs-code) of a profile that doesn't set its own (`spec.vm`): whether it has one, the guest's CPUs (1 to 255), memory (at least 512Mi) and disk (at least 1Gi), the disk's StorageClass, and the sidecar's image. `enabled` is `true` or `false`, and the rest are checked at `helm` time; a VM whose memory or disk is too small doesn't start, and its status says why |
+| `profileDefaults.vm.privileged` | `false` | without the KVM device plugin, give a VM's sidecar KVM by making it privileged, with the node's `/dev/kvm`; never the VS Code container. Needs `kvm.group` (checked at `helm` time). The profile is marked `weakened: kvm (privileged)` ([security](security.md#a-virtual-machine-on-kubernetes)). Only the chart sets it |
+| `profileDefaults.vmResources` | `null` | the VM sidecar's resources. While `builtInResources` is on, the sidecar asks for the guest's memory unless this asks for something, and its memory limit is never under the guest's memory and 512Mi for qemu, whatever this says; with it off, exactly this. A profile can set its own (`spec.vmResources`) |
 | `profileDefaults.squidResources`, `.corednsResources` | unset: the operator's own, 50m / 128Mi requests and a 512Mi limit; 20m / 32Mi and 128Mi | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart sets them |
 | `profileDefaults.renderAllowlistResources`, `.chownVolumesResources`, `.seedHomeResources` | unset: the operator's own, 10m / 32Mi requests and a 256Mi limit; 10m / 16Mi and 64Mi; 50m / 64Mi and 256Mi | the init containers': `render-allowlist` in squid's and CoreDNS's pods (it checks each policy with squid's own parser), `chown-volumes` in the VS Code pod (it gives the top of each volume to the containers' user at every start), `seed-home` there too (it copies the image's home into a new volume once). Only the chart sets them |
 | `profileDefaults.networkPolicy.enabled` | `true` | the three NetworkPolicies per profile |
@@ -641,7 +738,7 @@ no setting for that.
 | `profileDefaults.vscodeHostTemplate` | empty | every profile's VS Code host, made from its name: `{name}` exactly once, e.g. `hardcode-{name}.example.com` (anything else fails at `helm` time). Set, every profile gets an Ingress at its host and its own `vscodeHost` is ignored; under a wildcard certificate, keep `{name}` in the first part ([Reaching VS Code](#reaching-vs-code)). Empty: each profile's own `vscodeHost`, or none |
 | `profileDefaults.ingressClassName`, `.ingressAnnotations`, `.ingressTLSSecret` | empty | the Ingress a profile with a VS Code host gets, and its forwards (the class always; the annotations and TLS Secret without their own, below) |
 | `profileDefaults.forwardHostTemplate` | empty: no forwards are served | every forward's host, made from its name and the profile's: `{forward}` and `{name}` once each, e.g. `{forward}-{name}.dev.example.com` (anything else fails at `helm` time) ([Forwards](#forwards)) |
-| `profileDefaults.forwards` | `[]` | the forwards every profile has, first: `[{name: app, port: 3000}]`; a name once, a port from 1 to 65535 other than 8000 and 2376 (checked at `helm` time). The cluster's shared forwards and a profile's own come after them |
+| `profileDefaults.forwards` | `[]` | the forwards every profile has, first: `[{name: app, port: 3000}]`; a name once, a port from 1 to 65535 other than 8000, 2376 and 2222 (checked at `helm` time). The cluster's shared forwards and a profile's own come after them |
 | `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
 | `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (when it has none, its `ingressAnnotations`; `{}`: nothing) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
 | `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
@@ -650,7 +747,7 @@ no setting for that.
 | `kvm.devicePlugin.kubeletDir` | `/var/lib/kubelet/device-plugins` | the kubelet's device-plugin directory on the nodes; MicroK8s: `/var/snap/microk8s/common/var/lib/kubelet/device-plugins`. An absolute path ending in `/device-plugins` (anything else fails at `helm` time) |
 | `kvm.devicePlugin.count` | `100` | how many containers on a node may have `/dev/kvm` at once: a whole number from 1 to 1000 |
 | `kvm.devicePlugin.nodeSelector`, `.tolerations` | `{}`, `[]` | the nodes the plugin runs on |
-| `kvm.group` | `null` | the gid that owns `/dev/kvm` on the nodes (`stat -c %g /dev/kvm`); a node whose `/dev/kvm` has another group, or isn't read-write for it, offers no KVM. Required with the plugin: a whole number, not 0 (root's group), checked at `helm` time |
+| `kvm.group` | `null` | the gid that owns `/dev/kvm` on the nodes (`stat -c %g /dev/kvm`); a node whose `/dev/kvm` has another group, or isn't read-write for it, offers no KVM. Required with the plugin and with `profileDefaults.vm.privileged`: a whole number, not 0 (root's group), checked at `helm` time |
 | `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists' |
 
 ### A cluster without requests or limits
@@ -724,6 +821,9 @@ spec:
 | `access` | empty: `profileDefaults.access.default`, or none | the access option its Ingresses get, by name: one of the chart's `profileDefaults.access.options`. A name the chart doesn't have leaves the profile without any Ingress, and its status says so ([access options](#who-may-reach-a-profile-access-options)) |
 | `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`, `docker.pruneHours`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar. `docker.pruneHours`: the profile's own hours for cleaning up unused Docker images and build cache (1 to 8760), `0` for never; unset, the chart's. The admin's Settings tab changes it |
+| `vm` (`enabled`, `cpus`, `memory`, `size`, `storageClass`, `image`) | `profileDefaults.vm` | a [virtual machine](#a-virtual-machine-beside-vs-code) beside VS Code, in a sidecar of its pod, which `ssh vm` reaches. Needs the chart's KVM device plugin, or its privileged fallback; without either it doesn't start, and the status says why. `cpus` 1 to 255, `memory` at least 512Mi, `size` (the guest's disk) at least 1Gi: it grows, never shrinks. Switching it, or changing `cpus`, `memory` or `image`, restarts the VS Code pod and the guest with it. Only an admin changes it in the admin |
+| `devices` | `[]` | devices of the node for the VS Code container itself: `kvm`, `/dev/kvm` through the chart's KVM device plugin. Without the plugin it isn't given (the VS Code container is never made privileged for it), and the status says so. A change restarts the VS Code pod. Only an admin changes it in the admin |
+| `vmResources` | `profileDefaults` | the VM sidecar's resources; while the chart's `builtInResources` is on, its memory limit is never under the guest's memory and 512Mi |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
 | `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount`. The pod has no `fsGroup`, and `chown-volumes` leaves these alone: their files must be readable (and writable, where they should be) by uid 1000 by their own owner and mode, such as a Secret's or ConfigMap's default mode, 0644 |
@@ -744,7 +844,10 @@ made, such as `forward django not served: …` or `Ingresses not applied:
 its access option ryan isn't one of the chart's …`), `observedGeneration`,
 `dnsClusterIP`, `proxyURL`, `vscodeService`, `tokenSecret`,
 `tokenRotatedAt` (when the new token VS Code was last given was asked
-for) and `lastReconciled`. `kubectl get profiles` (short name `hcp`) shows the
+for), `lastReconciled`, `weakened` (what weakens the sandbox: `kvm`, or
+`kvm (privileged)` while a VM's sidecar is privileged for it; absent
+when nothing does) and `vm` (while the profile has a VM: `{state,
+message}`, `state` one of `pending`, `booting`, `ready` and `stopped`). `kubectl get profiles` (short name `hcp`) shows the
 phase, the owner, the image, whether it is suspended, the DNS ClusterIP
 and its age.
 
@@ -967,11 +1070,45 @@ the proxy's certificate. A container that makes HTTPS requests needs
 build needs the certificate copied in. Moving the sidecar to HardCode's
 image comes next.
 
+A profile with a [VM](#a-virtual-machine-beside-vs-code) gets two more
+things before its pod: its **key pair**, the Secret `<profile>-vm-key`
+(an Ed25519 key made once with `ssh-keygen`), and its **disk**, the PVC
+`<profile>-vm-disk`. The operator makes the disk itself, owned by the
+Profile, rather than as a claim template, which an existing StatefulSet
+can't gain; it grows it with a patch, and never shrinks it. The VS Code
+pod then has:
+
+- the `vm` sidecar: uid 1000, every capability dropped, a read-only root,
+  no privilege escalation, and `hardcode-app.github.io/kvm: 1` from the
+  device plugin; with the chart's fallback instead, privileged, with the
+  node's `/dev/kvm` (a hostPath of type `CharDevice`). Its settings are
+  in its environment, the disk's size in the ConfigMap `<profile>-vm`
+  (which the sidecar reads as it starts, so that a larger disk restarts
+  nothing). Its readiness probe waits for the guest's SSH server, and
+  QMP's socket, which controls the VM, is in an emptyDir only the sidecar
+  mounts;
+- `kvm.group` as a supplementary group, and 120 seconds to stop, of which
+  the sidecar gives the guest 100 to shut down;
+- in the VS Code container, the private key, read-only, at
+  `/etc/hardcode/vm`, the ssh client's settings for `vm` at
+  `/etc/ssh/ssh_config.d/05-hardcode-vm.conf` (ahead of the image's
+  proxy settings: ssh takes the first value it reads), and a known-hosts
+  file of its own, in an emptyDir. The container's own security settings
+  and resources stay as they are;
+- VS Code's Service and the forwards' with `publishNotReadyAddresses`, so
+  that a booting guest, which keeps the pod from being ready, never takes
+  VS Code offline.
+
+`spec.devices: [kvm]` gives the `vscode` container the device plugin's
+resource and the pod `kvm.group`, and nothing else. A profile with
+neither renders exactly as it did before them.
+
 NetworkPolicies: the VS Code pod may talk to its squid on 3128 and its
 CoreDNS on 53, and accept 8000 and its forwards' ports (from
 `networkPolicy.ingressFrom`'s peers, or anywhere without them); squid may
 reach `squidEgressCIDR` (minus the exceptions) and kube-system DNS;
-CoreDNS may send DNS anywhere.
+CoreDNS may send DNS anywhere. A VM's guest connects from the VS Code
+pod, through qemu, so the same rules hold for it.
 
 ### RBAC
 
@@ -981,8 +1118,9 @@ credential. Its ServiceAccount has a namespaced Role: full access to
 `profiles` and `profiles/status`, `configmaps`, `secrets`, `services`,
 `deployments`, `statefulsets`, `networkpolicies`, `ingresses`; read access
 to `pods` and `pods/log` (for the blocked-traffic view, and how far a VS
-Code container has got with its extensions); read and patch on
-`persistentvolumeclaims` (to grow volumes). Nothing cluster-wide: install
+Code container has got with its extensions); read, create
+and patch on `persistentvolumeclaims` (to make a VM's disk, and to grow
+volumes). Nothing cluster-wide: install
 one release per namespace.
 
 ### How it maps to Compose
@@ -997,6 +1135,7 @@ one release per namespace.
 | `profiles/<name>/proxy/allowlist.txt` | the `<profile>-allowlist` ConfigMap |
 | `hardcode extension add` / `remove` | `spec.extensions`, on the admin's **Extensions** tab, which also shows how far the installing has got |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts`, applied to vscode and docker |
+| `hardcode device on kvm` | `spec.devices: [kvm]`, through the chart's KVM device plugin only |
 | `hardcode forward` | `spec.forwards`, on the admin's **Forwards** tab (or **All forwards**, for every profile): an Ingress per forward, at the host the chart's `forwardHostTemplate` makes; `kubectl port-forward` to the VS Code pod while the chart has none |
 | the gateway | an Ingress per profile (`vscodeHost`) and per forward, or `kubectl port-forward` |
 | `hardcode down -v` / `profile remove` | `suspended: true` / deleting the Profile |

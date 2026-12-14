@@ -33,8 +33,11 @@ RUN UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never /opt/uv/bin/uv sy
 
 FROM ubuntu:resolute-20261006@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 
+# openssl makes each profile's proxy CA; openssh-client's ssh-keygen each
+# VM's key pair, in OpenSSH's own format, rather than the operator writing
+# that format by hand.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 openssl ca-certificates \
+ && apt-get install -y --no-install-recommends python3 openssl openssh-client ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && userdel --remove ubuntu \
  && useradd --uid 1000 --create-home --shell /usr/sbin/nologin hardcode

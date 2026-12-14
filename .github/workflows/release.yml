@@ -471,6 +471,7 @@ jobs:
               ("image: hardcode-vscode:latest\n", f"image: {prefix}-vscode:{tag}\n"),
               ("squidImage: hardcode-squid:latest\n", f"squidImage: {prefix}-squid:{tag}\n"),
               ("image: hardcode-kvm-plugin:latest\n", f"image: {prefix}-kvm-plugin:{tag}\n"),
+              ("image: hardcode-vm:latest\n", f"image: {prefix}-vm:{tag}\n"),
           )
           for old, new in pointed:
               assert text.count(old) == 1, old

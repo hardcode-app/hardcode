@@ -151,6 +151,32 @@ profileDefaults:
     pruneHours: 24
   coredns:
     image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+  # A virtual machine beside VS Code: an Ubuntu 26.04 guest, run by qemu with
+  # KVM in a sidecar of the profile's VS Code pod, inside its sandbox (the
+  # same network, NetworkPolicy, proxy and DNS). Off for every profile;
+  # only an admin switches it on for one (spec.vm, the admin's Settings
+  # tab). It needs KVM on the nodes: the kvm block below (the device plugin
+  # and kvm.group), or privileged, its fallback. Its disk is a PVC of its
+  # own, <profile>-vm-disk, grown (never shrunk) when size grows, kept
+  # while the VM is off or the profile suspended, deleted with the profile.
+  # Every restart of the VS Code pod shuts the guest down cleanly and boots
+  # it again. A profile can set its own (spec.vm); switching it, or
+  # changing cpus, memory or image, restarts its VS Code pod.
+  vm:
+    enabled: false
+    image: hardcode-vm:latest
+    cpus: 2
+    memory: 4Gi
+    # The guest's disk; its volume is a little larger, for qcow2's tables.
+    size: 50Gi
+    storageClass: ""
+    # Without the device plugin (kvm.devicePlugin.enabled false), give the
+    # VM's sidecar KVM by making it privileged, with the node's /dev/kvm:
+    # only that sidecar, never the VS Code container, and the profile is
+    # marked weakened: kvm (privileged). It needs kvm.group, below, as the
+    # plugin does. Off: a VM can't start without the plugin, and its status
+    # says why. The chart's alone: a profile can't set it.
+    privileged: false
   # The CPU and memory every container the operator creates asks for and is
   # limited to: standard Kubernetes resources blocks (requests and limits).
   # The operator has its own for each, so that a runaway build or proxy is
@@ -179,6 +205,13 @@ profileDefaults:
   dockerResources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { memory: 4Gi }
+  # The VM's sidecar. While builtInResources is true, it asks for the
+  # guest's memory (vm.memory) unless this asks for something, and its
+  # memory limit is at least the guest's memory and 512Mi for qemu itself,
+  # whatever this says: a lower limit would kill a guest that has only
+  # grown into the memory it was given. With it false, exactly this. A
+  # profile can set its own (spec.vmResources).
+  vmResources: null
   # Squid, CoreDNS, and the init containers: the allowlist's renderer
   # (render-allowlist, in squid's and CoreDNS's pods, which checks each
   # policy with squid's own parser), and in the VS Code pod the volumes'
@@ -277,7 +310,8 @@ profileDefaults:
   forwardHostTemplate: ""
   # The forwards every profile has, e.g. [{name: app, port: 3000}]; a
   # profile's own (spec.forwards) are added, and one with the same name
-  # gives that forward another port. Not 8000 (VS Code) or 2376 (Docker).
+  # gives that forward another port. Not 8000 (VS Code), 2376 (Docker) or
+  # 2222 (the VM's SSH).
   forwards: []
   # The forwards' Ingresses' annotations and TLS Secret; empty: the VS Code
   # Ingress's (ingressAnnotations, ingressTLSSecret).
@@ -386,5 +420,6 @@ kvm:
   # The gid that owns /dev/kvm on the nodes (normally root:kvm 0660; stat -c
   # %g /dev/kvm on a node says it). Pods that use KVM get it as a
   # supplementary group, so qemu runs as an unprivileged user. Required with
-  # the device plugin; a whole number, not 0 (root's group).
+  # the device plugin, and with the VMs' privileged fallback
+  # (profileDefaults.vm.privileged); a whole number, not 0 (root's group).
   group: null

@@ -61,8 +61,8 @@ On each start:
    the profile no longer has is removed from authorized_keys at the next
    start. That holds for a guest nobody has tampered with, and no further:
    whoever held the old key had passwordless root in the guest and could
-   have left another way in. For phase B's docs: a key that may have been
-   compromised means a new disk, not only a new key.
+   have left another way in: a key that may have been compromised means
+   a new disk, not only a new key (docs/security.md).
 3. qemu-system-x86_64, with KVM, the disk and the seed as virtio drives,
    user-mode networking (the guest's connections leave from the pod), a
    QMP socket, and qemu's own seccomp sandbox. On SIGTERM,

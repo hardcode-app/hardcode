@@ -30,11 +30,12 @@ ADMIN_SELECTOR = {
 }
 
 # The profileDefaults keys of the containers' resources: the VS Code
-# container's, the Docker sidecar's, squid's, CoreDNS's, and the init
-# containers' (render-allowlist, chown-volumes, seed-home).
+# container's, the Docker sidecar's, the VM sidecar's, squid's, CoreDNS's,
+# and the init containers' (render-allowlist, chown-volumes, seed-home).
 RESOURCE_KEYS = [
     "resources",
     "dockerResources",
+    "vmResources",
     "squidResources",
     "corednsResources",
     "renderAllowlistResources",
@@ -228,8 +229,8 @@ def check_rendered_objects(suite: Suite, documents: list[dict]) -> None:
     )
     claims = next(rule for rule in rules if "persistentvolumeclaims" in rule["resources"])
     suite.check(
-        "the operator may read and resize claims, nothing more",
-        set(claims["verbs"]) == {"get", "list", "watch", "patch"},
+        "the operator may read, resize and make claims (a VM's disk), nothing more",
+        set(claims["verbs"]) == {"get", "list", "watch", "create", "patch"},
         str(claims),
     )
 
@@ -748,6 +749,7 @@ def check_forwards(suite: Suite) -> None:
     for case, (refused, said) in {
         "VS Code's port": ([{"name": "app", "port": 8000}], "the VS Code pod's own"),
         "the Docker daemon's port": ([{"name": "app", "port": 2376}], "the VS Code pod's own"),
+        "the VM's SSH port": ([{"name": "app", "port": 2222}], "2222 the VM's SSH"),
         "a name starting with a digit": ([{"name": "9lives", "port": 3000}], "isn't a forward's name"),
         "a port out of range": ([{"name": "app", "port": 70000}], "a number from 1 to 65535"),
         "a port that isn't a number": ([{"name": "app", "port": "http"}], "a number from 1 to 65535"),
@@ -1133,6 +1135,8 @@ SPEC_SAMPLES = {
     "forwards": [{"name": "django", "port": 9000}, {"name": "app", "enabled": False}],
     "resources": {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {"memory": "12Gi"}},
     "dockerResources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "6Gi"}},
+    "vm": {"enabled": True, "cpus": 4, "memory": "8Gi", "size": "80Gi", "storageClass": "fast", "image": "vm:1"},
+    "vmResources": {"requests": {"cpu": "1", "memory": "8Gi"}, "limits": {"memory": "9Gi"}},
     "env": {"EDITOR": "vim", "TEAM": "a"},
     "extraVolumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "team-a-data"}}],
     "extraVolumeMounts": [{"name": "data", "mountPath": "/data"}],
@@ -1503,6 +1507,97 @@ def check_kvm_plugin(suite: Suite) -> None:
         suite.check(f"refused: {case}", not rendered.ok and message in rendered.text, rendered.text[-500:])
 
 
+def check_vm(suite: Suite) -> None:
+    """
+    The VM: profileDefaults.vm and vmResources handed to the operator as
+    they are, and refused at helm's time unless the switches are true or
+    false, cpus a whole number from 1 to 255, memory and size sizes;
+    kvm.devicePlugin.enabled and kvm.group reaching the operator through
+    its environment, the group required by the privileged fallback as by
+    the plugin; and the CRD's spec.vm, spec.devices and
+    spec.vmResources, with no field for the privileged fallback, which is
+    the chart's alone.
+    """
+    import yaml
+
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    defaults = profile_defaults(documents)
+    suite.check(
+        "the VM is off for every profile by default, unprivileged, with the chart's image and sizes",
+        defaults["vm"]
+        == {
+            "enabled": False,
+            "image": "hardcode-vm:latest",
+            "cpus": 2,
+            "memory": "4Gi",
+            "size": "50Gi",
+            "storageClass": "",
+            "privileged": False,
+        }
+        and defaults.get("vmResources") is None,
+        json.dumps({"vm": defaults.get("vm"), "vmResources": defaults.get("vmResources")}),
+    )
+
+    def kvm_environment(*options: str) -> dict:
+        _, found = render_admin(options=options)
+        variables = {variable["name"]: variable for variable in admin_container(found)["env"]} if found else {}
+        return {name: variables.get(name, {}).get("value") for name in ("KVM_DEVICE_PLUGIN", "KVM_GROUP")}
+
+    suite.check(
+        "the chart's KVM reaches the operator: off and no group by default",
+        kvm_environment() == {"KVM_DEVICE_PLUGIN": "0", "KVM_GROUP": ""},
+        json.dumps(kvm_environment()),
+    )
+    suite.check(
+        "...the device plugin and its group, a large gid from a values file as a whole number",
+        kvm_environment("--set", "kvm.devicePlugin.enabled=true", "--set-json", "kvm.group=1000000")
+        == {"KVM_DEVICE_PLUGIN": "1", "KVM_GROUP": "1000000"},
+        json.dumps(kvm_environment("--set", "kvm.devicePlugin.enabled=true", "--set-json", "kvm.group=1000000")),
+    )
+
+    refused = {
+        "a quoted switch": (("--set-string", "profileDefaults.vm.enabled=true"), "vm.enabled is true or false"),
+        "a quoted fallback": (("--set-string", "profileDefaults.vm.privileged=true"), "vm.privileged is true or false"),
+        "no CPUs": (("--set", "profileDefaults.vm.cpus=0"), "vm.cpus is a whole number"),
+        "too many CPUs": (("--set", "profileDefaults.vm.cpus=256"), "vm.cpus is a whole number"),
+        "half a CPU": (("--set-json", "profileDefaults.vm.cpus=1.5"), "vm.cpus is a whole number"),
+        "a memory that isn't a size": (("--set", "profileDefaults.vm.memory=lots"), "vm.memory is a size"),
+        "a disk in GB": (("--set", "profileDefaults.vm.size=50GB"), "vm.size is a size"),
+        "resources that aren't a block": (("--set", "profileDefaults.vmResources=big"), "vmResources is a resources"),
+        "the privileged fallback without the nodes' group": (
+            ("--set", "profileDefaults.vm.privileged=true"),
+            "kvm.group is required with profileDefaults.vm.privileged",
+        ),
+    }
+    for case, (options, said) in refused.items():
+        rendered, _ = render_admin(options=options)
+        suite.check(f"refused: {case}", not rendered.ok and said in rendered.text, rendered.text[-400:])
+
+    rendered, _ = render_admin(options=("--set", "profileDefaults.vm.privileged=true", "--set", "kvm.group=108"))
+    suite.check("the privileged fallback with the nodes' group renders", rendered.ok, rendered.text[-400:])
+
+    crd = yaml.safe_load((CHART / "crds" / "profiles.hardcode-app.github.io.yaml").read_text(encoding="utf-8"))
+    spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+    suite.check(
+        "the CRD has spec.vm (no privileged: the chart's alone), spec.devices (kvm alone) and spec.vmResources",
+        set(spec["vm"]["properties"]) == {"enabled", "cpus", "memory", "size", "storageClass", "image"}
+        and spec["devices"]["items"]["enum"] == ["kvm"]
+        and spec["vmResources"]["type"] == "object"
+        and "2222" in spec["forwards"]["description"],
+        json.dumps({key: spec.get(key) for key in ("vm", "devices")}, indent=2),
+    )
+
+    rendered, profiles = profiles_rendered(
+        options=("--set-json", 'profiles=[{"name": "vmp", "vm": {"enabled": true}, "devices": ["kvm"]}]'),
+    )
+    suite.check(
+        "a chart profile may have a VM and devices",
+        rendered.ok and profiles[0]["spec"]["vm"] == {"enabled": True} and profiles[0]["spec"]["devices"] == ["kvm"],
+        rendered.text[-400:],
+    )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -1554,6 +1649,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the KVM device plugin")
     check_kvm_plugin(suite)
+
+    suite.section("the VM")
+    check_vm(suite)
 
 
 if __name__ == "__main__":

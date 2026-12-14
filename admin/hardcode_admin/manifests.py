@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import ipaddress
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -69,6 +70,90 @@ RENDER_RESOURCES = {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"me
 CHOWN_RESOURCES = {"requests": {"cpu": "10m", "memory": "16Mi"}, "limits": {"memory": "64Mi"}}
 SEED_RESOURCES = {"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "256Mi"}}
 
+# The VM sidecar (images/vm): the operator's own resources for it, while
+# builtInResources is on, are worked out from the guest's memory
+# (vm_resources): it asks for the guest's memory, and is limited to that
+# and qemu's own overhead above it (VM_OVERHEAD), never to a default that
+# would kill a guest which has only grown into the memory it was given.
+VM_OVERHEAD = 512 * 1024 * 1024
+VM_CPU_REQUEST = "250m"
+
+# The VM's guest, its disk and its shutdown: the chart's defaults are
+# profileDefaults.vm; these stand in where it gives none.
+VM_DEFAULTS = {"image": "hardcode-vm:latest", "cpus": 2, "memory": "4Gi", "size": "50Gi", "storageClass": ""}
+
+# The fields of spec.vm, which the CRD lists too; privileged isn't one: the
+# fallback is the chart's alone (profileDefaults.vm.privileged).
+VM_FIELDS = ("enabled", "cpus", "memory", "size", "storageClass", "image")
+
+# The guest's smallest memory and disk, as the sidecar's entrypoint refuses
+# less (hardcode_vm.Settings), and its most CPUs.
+VM_MIN_MEMORY = 512 * 1024 * 1024
+VM_MIN_SIZE = 1024 * 1024 * 1024
+VM_MAX_CPUS = 255
+
+# The room the disk's volume has above the guest's disk: qcow2's own tables
+# and some to spare, as the sidecar keeps the disk within what the volume
+# holds (hardcode_vm.HEADROOM_FRACTION and HEADROOM_BYTES).
+VM_DISK_HEADROOM_FRACTION = 0.005
+VM_DISK_HEADROOM_BYTES = 64 * 1024 * 1024
+
+# How long the pod gives its containers to stop while the VM is on, and how
+# long of that the sidecar gives the guest to shut down (SHUTDOWN_SECONDS),
+# so that the kubelet's SIGKILL never cuts a clean shutdown short.
+VM_GRACE_SECONDS = 120
+VM_SHUTDOWN_SECONDS = 100
+
+# Where the VS Code container finds what ssh vm needs: the profile's VM key
+# (the private half), the ssh client's configuration for Host vm (a file of
+# Ubuntu's ssh_config.d, named to come before the image's proxy stanza,
+# 10-hardcode-proxy.conf, since ssh takes the first value it reads), and a
+# known-hosts file of its own, in an emptyDir, never the home.
+VM_KEY_DIRECTORY = "/etc/hardcode/vm"
+VM_SSH_CONFIG = "05-hardcode-vm.conf"
+VM_SSH_CONFIG_PATH = f"/etc/ssh/ssh_config.d/{VM_SSH_CONFIG}"
+VM_KNOWN_HOSTS_DIRECTORY = "/run/hardcode/vm-ssh"
+
+# The KVM device plugin's resource (images/kvm-plugin), which a container
+# asks for to be given /dev/kvm.
+KVM_RESOURCE = f"{GROUP}/kvm"
+
+# The devices a profile may give its VS Code container (spec.devices), as the
+# desktop app's hardcode device does; on Kubernetes, only through the device
+# plugin, never by making the VS Code container privileged.
+DEVICES = ("kvm",)
+
+# Why a profile's VM, or a device, can't be given KVM, in the status's words.
+VM_NO_KVM = (
+    "this cluster gives no KVM: the chart's kvm.devicePlugin is off, and so is its fallback, "
+    "profileDefaults.vm.privileged"
+)
+VM_NO_GROUP = (
+    "the chart's fallback, profileDefaults.vm.privileged, needs kvm.group: the gid that owns /dev/kvm on the nodes, "
+    "which the VM's user opens it as"
+)
+DEVICE_NO_PLUGIN = (
+    "this cluster has no KVM device plugin (the chart's kvm.devicePlugin): the VS Code container is never "
+    "made privileged for it"
+)
+
+# What the admin's switch for a profile's VM, and for KVM in its VS Code
+# container, says they give, as hardcode device on kvm says before it
+# switches the device on; and what every restart of the VS Code pod does to
+# a VM, which its dialog says too.
+KVM_WARNING = (
+    "Code in the sandbox can use the node's kernel virtualisation interface (/dev/kvm), to run virtual "
+    "machines. A bug in that interface is a way out of the sandbox, onto the node."
+)
+VM_RESTARTS = (
+    "The VM runs beside VS Code in the profile's pod: every restart of that pod (a change of its packages, "
+    "an image or a chart upgrade, this switch) shuts the guest down cleanly and boots it again."
+)
+VM_PRIVILEGED_WARNING = (
+    "This cluster has no KVM device plugin: the VM's sidecar is a privileged container, with the node's "
+    "/dev/kvm. A way out of qemu is then a way onto the node as root."
+)
+
 # The resource names in REST paths.
 PLURALS = {
     "ConfigMap": "configmaps",
@@ -89,6 +174,7 @@ OPTIONAL_KINDS = {
     "Ingress": "networking.k8s.io/v1",
     "NetworkPolicy": "networking.k8s.io/v1",
     "Service": "v1",
+    "ConfigMap": "v1",
 }
 
 CLAIMS = ("home", "shared", "docker-data")
@@ -114,7 +200,11 @@ FORWARD_NAME_RULE = "a-z, 0-9 and -, up to 63 characters, starting with a letter
 
 # The ports of the VS Code pod that are its own already, and whose they are:
 # no forward may have one.
-RESERVED_PORTS = {8000: "VS Code's own", 2376: "the Docker daemon's TLS API"}
+RESERVED_PORTS = {
+    8000: "VS Code's own",
+    2376: "the Docker daemon's TLS API",
+    2222: "the VM's SSH, on the pod's own loopback",
+}
 
 # Why a profile's forwards aren't served: the cluster serves none.
 FORWARDS_OFF = "this cluster serves no forwards (the chart's profileDefaults.forwardHostTemplate is empty)"
@@ -348,6 +438,30 @@ class Names:
         The PVC a StatefulSet's claim template becomes for its one pod.
         """
         return f"{claim}-{self.vscode}-0"
+
+    @property
+    def vm(self) -> str:
+        """
+        The VM's ConfigMap: its disk's size (SIZE, which the sidecar reads
+        as it starts, so that a larger size restarts nothing) and the ssh
+        client's configuration for Host vm.
+        """
+        return f"{self.profile}-vm"
+
+    @property
+    def vm_key(self) -> str:
+        """
+        The Secret with the profile's VM key pair, made once.
+        """
+        return f"{self.profile}-vm-key"
+
+    @property
+    def vm_disk(self) -> str:
+        """
+        The VM's disk: a PVC of its own, the operator's, not a claim
+        template (those can't change on an existing StatefulSet).
+        """
+        return f"{self.profile}-vm-disk"
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1264,163 @@ def effective_pins(text: str, internal_ranges: str, settings: dict) -> list[dict
     return found
 
 
+def kvm_settings(defaults: Optional[dict] = None) -> dict:
+    """
+    What the chart says of KVM on the nodes, as the operator is given it
+    (``kvm`` in *defaults*, from the chart's kvm block): whether the device
+    plugin runs (``devicePlugin``), and the gid that owns /dev/kvm there
+    (``group``; None when the chart names none).
+    """
+    kvm = (defaults or {}).get("kvm") or {}
+    group = kvm.get("group")
+    whole = isinstance(group, int) and not isinstance(group, bool) and group > 0
+
+    return {"devicePlugin": kvm.get("devicePlugin") is True, "group": group if whole else None}
+
+
+def vm_kvm(defaults: Optional[dict] = None) -> tuple[str, str]:
+    """
+    How a VM gets KVM on this cluster: ``plugin`` (the chart's device
+    plugin), ``privileged`` (its fallback, profileDefaults.vm.privileged,
+    with the nodes' kvm.group, which the sidecar's user needs to open the
+    node's /dev/kvm), or ``""`` with why not.
+    """
+    kvm = kvm_settings(defaults)
+    if kvm["devicePlugin"]:
+        return "plugin", ""
+
+    chart = (defaults or {}).get("vm") if isinstance((defaults or {}).get("vm"), dict) else {}
+    if chart.get("privileged") is not True:
+        return "", VM_NO_KVM
+    if kvm["group"] is None:
+        return "", VM_NO_GROUP
+
+    return "privileged", ""
+
+
+def mebibytes(size: float) -> str:
+    """
+    A number of bytes as a Kubernetes quantity in whole MiB, rounded up.
+    """
+    return f"{math.ceil(size / (1024 * 1024))}Mi"
+
+
+def vm_disk_size(size: str) -> str:
+    """
+    The size of the PVC for a guest disk of *size*: that, and the headroom
+    the sidecar keeps on the volume (qcow2's tables, and some to spare), so
+    that the guest gets all of *size*.
+    """
+    return mebibytes(quantity_bytes(size) * (1 + VM_DISK_HEADROOM_FRACTION) + VM_DISK_HEADROOM_BYTES)
+
+
+def vm_resources(own_resources: bool, configured: Any, memory: str) -> dict:
+    """
+    The VM sidecar's resources: *configured* (the profile's vmResources,
+    else the chart's) as given while the operator adds nothing of its own
+    (``built_in_resources`` off). While it does, the guest's *memory* is
+    asked for (unless *configured* asks for something), and the memory
+    limit is at least that and qemu's overhead (VM_OVERHEAD): never less,
+    which would OOM-kill a guest that has only grown into the memory it
+    was given.
+    """
+    block = copy.deepcopy(configured) if isinstance(configured, dict) else {}
+    if not own_resources:
+        return block
+
+    needed = quantity_bytes(memory) + VM_OVERHEAD
+    requests = dict(block.get("requests") or {"cpu": VM_CPU_REQUEST, "memory": memory})
+    limits = dict(block.get("limits") or {})
+
+    given = str(limits.get("memory") or "")
+    if not is_quantity(given) or quantity_bytes(given) < needed:
+        limits["memory"] = mebibytes(needed)
+
+    # Kubernetes refuses a request above its limit.
+    asked = str(requests.get("memory") or "")
+    if is_quantity(asked) and quantity_bytes(asked) > quantity_bytes(limits["memory"]):
+        requests["memory"] = limits["memory"]
+
+    return {**block, "requests": requests, "limits": limits}
+
+
+def vm_settings(spec: dict, defaults: Optional[dict] = None) -> dict:
+    """
+    The profile's VM, as the operator runs it: spec.vm over the chart's
+    profileDefaults.vm over VM_DEFAULTS, with ``privileged`` the chart's
+    alone (the CRD has no such field), ``kvm`` how the sidecar gets
+    /dev/kvm (``plugin``: the device plugin; ``privileged``: the chart's
+    fallback, a privileged sidecar and the node's /dev/kvm; ``""``: no
+    sidecar, with the VM off, or on and nothing to give it KVM, or with
+    settings it can't run with), and ``problem`` why it has no sidecar
+    while it is on.
+    """
+    own = spec.get("vm") if isinstance(spec.get("vm"), dict) else {}
+    chart = (defaults or {}).get("vm") if isinstance((defaults or {}).get("vm"), dict) else {}
+
+    def pick(key: str) -> Any:
+        for source in (own, chart):
+            if source.get(key) not in (None, ""):
+                return source[key]
+        return VM_DEFAULTS.get(key)
+
+    vm = {
+        "enabled": pick("enabled") is True,
+        "image": str(pick("image")),
+        "cpus": pick("cpus"),
+        "memory": str(pick("memory")),
+        "size": str(pick("size")),
+        "storageClass": str(pick("storageClass") or ""),
+        "privileged": chart.get("privileged") is True,
+        "kvm": "",
+        "problem": "",
+    }
+    if not vm["enabled"]:
+        return vm
+
+    cpus = vm["cpus"]
+    if isinstance(cpus, bool) or not isinstance(cpus, int) or not 1 <= cpus <= VM_MAX_CPUS:
+        vm["problem"] = f"vm.cpus is a whole number of CPUs from 1 to {VM_MAX_CPUS}, not {cpus!r}"
+    elif not is_quantity(vm["memory"]) or quantity_bytes(vm["memory"]) < VM_MIN_MEMORY:
+        vm["problem"] = f"vm.memory is at least 512Mi, a size such as 4Gi, not {vm['memory']!r}"
+    elif not is_quantity(vm["size"]) or quantity_bytes(vm["size"]) < VM_MIN_SIZE:
+        vm["problem"] = f"vm.size is at least 1Gi, a size such as 50Gi, not {vm['size']!r}"
+    else:
+        vm["kvm"], vm["problem"] = vm_kvm(defaults)
+
+    return vm
+
+
+def effective_devices(spec: dict, defaults: Optional[dict] = None) -> tuple[list[str], list[str], str]:
+    """
+    The devices the profile asks for its VS Code container (spec.devices,
+    those HardCode knows), those it is given (through the device plugin,
+    which only then), and why it isn't given those it asks for.
+    """
+    asked = [device for device in DEVICES if device in (spec.get("devices") or [])]
+    if not asked:
+        return [], [], ""
+
+    if not kvm_settings(defaults)["devicePlugin"]:
+        return asked, [], DEVICE_NO_PLUGIN
+
+    return asked, asked, ""
+
+
+def weakened(vm: dict, given: list[str]) -> list[str]:
+    """
+    How the profile's sandbox is weakened, in the words the desktop app's
+    header uses: kvm while a VM sidecar or the VS Code container has
+    /dev/kvm, kvm (privileged) while the VM's sidecar is privileged for it.
+    """
+    if vm["kvm"] == "privileged":
+        return ["kvm (privileged)"]
+    if vm["kvm"] == "plugin" or "kvm" in given:
+        return ["kvm"]
+
+    return []
+
+
 def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     """
     The profile's spec, with the operator's defaults filled in, and
@@ -1169,6 +1440,13 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     else ``{}``: no requests and no limits.
 
     ``docker.pruneHours`` is the profile's, else the chart's (``prune_hours``).
+
+    ``vm`` is its VM (``vm_settings``), ``vmResources`` its sidecar's
+    resources (``vm_resources``), ``devices`` the devices it asks for its
+    VS Code container and ``devicesGiven`` those it gets
+    (``effective_devices``), with ``devicesProblem`` why not; ``kvmGroup``
+    the gid that owns /dev/kvm on the nodes (``kvm_settings``), and
+    ``weakened`` what weakens its sandbox (``weakened``).
 
     ``vscodeHost`` is the host its Ingress gets, from the chart's template
     when there is one (``vscode_host``), and ``vscodeHostNote`` what its
@@ -1209,6 +1487,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     pins = effective_pins(own_allowlist, internal_ranges, lan_config)
     ignored = {pin["name"]: pin["ignored"] for pin in pins if pin["ignored"]}
     vscode_host_name, vscode_host_note = vscode_host(profile, defaults)
+    vm = vm_settings(spec, defaults)
+    devices_asked, devices_given, devices_problem = effective_devices(spec, defaults)
 
     # Who may reach the VS Code pod is the chart's alone, as the CRD has no
     # field for it. A list that isn't one is passed on as it is: the API
@@ -1257,6 +1537,13 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "renderAllowlistResources": resources("renderAllowlistResources", RENDER_RESOURCES),
         "chownVolumesResources": resources("chownVolumesResources", CHOWN_RESOURCES),
         "seedHomeResources": resources("seedHomeResources", SEED_RESOURCES),
+        "vm": vm,
+        "vmResources": vm_resources(own_resources, pick("vmResources"), vm["memory"]) if vm["kvm"] else {},
+        "devices": devices_asked,
+        "devicesGiven": devices_given,
+        "devicesProblem": devices_problem,
+        "kvmGroup": kvm_settings(defaults)["group"],
+        "weakened": weakened(vm, devices_given),
         "env": spec.get("env") or {},
         "extraVolumes": spec.get("extraVolumes") or [],
         "extraVolumeMounts": spec.get("extraVolumeMounts") or [],
@@ -1442,6 +1729,27 @@ class _Build:
         return access_option(self.profile.get("spec") or {}, self.defaults)[0]
 
     @property
+    def vm_on(self) -> bool:
+        """
+        Whether the profile's VS Code pod has a VM sidecar: the VM is on,
+        and the cluster gives it KVM (``vm_settings``).
+        """
+        return bool(self.spec["vm"]["kvm"])
+
+    @property
+    def kvm_group(self) -> list[int]:
+        """
+        The pod's supplementary groups: the gid that owns /dev/kvm on the
+        nodes, while a container of the pod has /dev/kvm (the VM sidecar, or
+        the VS Code container's devices), so that its unprivileged user can
+        open it; none otherwise, and none when the chart names no group.
+        """
+        uses_kvm = self.vm_on or "kvm" in self.spec["devicesGiven"]
+        group = self.spec["kvmGroup"]
+
+        return [group] if uses_kvm and group else []
+
+    @property
     def forward_ports(self) -> list[int]:
         """
         The ports of the VS Code pod the forwards reach, each once: two
@@ -1510,7 +1818,18 @@ def _config_maps(build: _Build) -> list[dict]:
     spec = build.spec
     wanted = langs.extension_list(spec["languages"], spec["extensions"])
 
-    return [
+    vm = []
+    if build.vm_on:
+        vm = [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": build.meta(build.names.vm, "config"),
+                "data": {"size": spec["vm"]["size"], VM_SSH_CONFIG: vm_ssh_config()},
+            }
+        ]
+
+    return vm + [
         {
             "apiVersion": "v1",
             "kind": "ConfigMap",
@@ -1530,6 +1849,29 @@ def _config_maps(build: _Build) -> list[dict]:
             "data": {"ca.pem": build.ctx["caCert"]},
         },
     ]
+
+
+def vm_ssh_config() -> str:
+    """
+    The ssh client's configuration for ``ssh vm`` in the VS Code container:
+    the guest's SSH server on the pod's own loopback, as dev, with the
+    profile's VM key, straight there (not through the proxy, which the
+    image's Host * stanza sends everything else through), and a known-hosts
+    file of its own that takes the guest's host key the first time.
+    """
+    return f"""# HardCode: ssh vm reaches this profile's virtual machine, the VM sidecar of
+# this pod, on the pod's own loopback (the operator's <profile>-vm ConfigMap).
+Host vm
+    HostName 127.0.0.1
+    Port 2222
+    User dev
+    IdentityFile {VM_KEY_DIRECTORY}/id_ed25519
+    IdentitiesOnly yes
+    ProxyCommand none
+    UserKnownHostsFile {VM_KNOWN_HOSTS_DIRECTORY}/known_hosts
+    StrictHostKeyChecking accept-new
+    LogLevel ERROR
+"""
 
 
 def _squid_service(build: _Build) -> dict:
@@ -1681,15 +2023,25 @@ def _coredns_deployment(build: _Build) -> dict:
 
 
 def _vscode_service(build: _Build) -> dict:
+    """
+    VS Code's Service. While the profile has a VM, its pod is ready only
+    once the guest is (the sidecar's readiness check): the Service sends to
+    the pod all the same (publishNotReadyAddresses), so that a booting or
+    rebooting guest never takes VS Code offline.
+    """
+    spec = {
+        "type": "ClusterIP",
+        "selector": build.selector("vscode"),
+        "ports": [{"name": "vscode", "port": 8000, "targetPort": "vscode"}],
+    }
+    if build.vm_on:
+        spec["publishNotReadyAddresses"] = True
+
     return {
         "apiVersion": "v1",
         "kind": "Service",
         "metadata": build.meta(build.names.vscode, "vscode"),
-        "spec": {
-            "type": "ClusterIP",
-            "selector": build.selector("vscode"),
-            "ports": [{"name": "vscode", "port": 8000, "targetPort": "vscode"}],
-        },
+        "spec": spec,
     }
 
 
@@ -1707,17 +2059,21 @@ def _forwards_service(build: _Build) -> Optional[dict]:
         return None
 
     # A Service's port names are at most 15 characters: forward-65535 is 13.
+    spec = {
+        "type": "ClusterIP",
+        "selector": build.selector("vscode"),
+        "ports": [{"name": f"forward-{port}", "port": port, "targetPort": port, "protocol": "TCP"} for port in ports],
+    }
+
+    # As VS Code's: a booting guest doesn't take the forwards offline.
+    if build.vm_on:
+        spec["publishNotReadyAddresses"] = True
+
     return {
         "apiVersion": "v1",
         "kind": "Service",
         "metadata": build.meta(build.names.forwards, "forwards"),
-        "spec": {
-            "type": "ClusterIP",
-            "selector": build.selector("vscode"),
-            "ports": [
-                {"name": f"forward-{port}", "port": port, "targetPort": port, "protocol": "TCP"} for port in ports
-            ],
-        },
+        "spec": spec,
     }
 
 
@@ -1775,7 +2131,27 @@ def _vscode_env(build: _Build) -> list[dict]:
 
 
 def _vscode_container(build: _Build) -> dict:
+    """
+    The VS Code container. Its devices (spec.devices, through the device
+    plugin) are a resource limit, which has the plugin give it /dev/kvm:
+    never privileged. While the profile has a VM, ssh vm works in it with
+    no setup: the profile's VM key, read-only, the ssh client's entry for
+    the VM, and a known-hosts file of its own (``vm_ssh_config``).
+    """
     spec = build.spec
+
+    resources = spec["resources"]
+    if "kvm" in spec["devicesGiven"]:
+        resources = copy.deepcopy(resources)
+        resources.setdefault("limits", {})[KVM_RESOURCE] = "1"
+
+    vm = []
+    if build.vm_on:
+        vm = [
+            {"name": "vm-key", "mountPath": VM_KEY_DIRECTORY, "readOnly": True},
+            {"name": "vm-config", "mountPath": VM_SSH_CONFIG_PATH, "subPath": VM_SSH_CONFIG, "readOnly": True},
+            {"name": "vm-known-hosts", "mountPath": VM_KNOWN_HOSTS_DIRECTORY},
+        ]
 
     return {
         "name": "vscode",
@@ -1786,7 +2162,7 @@ def _vscode_container(build: _Build) -> dict:
         # NET_RAW goes: no raw sockets, so no crafting packets past the proxy.
         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000, "capabilities": {"drop": ["NET_RAW"]}},
         "readinessProbe": {"tcpSocket": {"port": "vscode"}, "periodSeconds": 5},
-        "resources": spec["resources"],
+        "resources": resources,
         "volumeMounts": [
             {"name": "home", "mountPath": build.home},
             {"name": "shared", "mountPath": "/shared"},
@@ -1795,8 +2171,81 @@ def _vscode_container(build: _Build) -> dict:
             {"name": "dshm", "mountPath": "/dev/shm"},
             # A directory, not a subPath: only then does a change reach the pod.
             {"name": "extensions", "mountPath": "/etc/hardcode/extensions", "readOnly": True},
+            *vm,
             *spec["extraVolumeMounts"],
         ],
+    }
+
+
+def _vm_container(build: _Build) -> dict:
+    """
+    The VM sidecar (images/vm, whose entrypoint's header is the contract):
+    qemu with KVM, the guest's disk on its own PVC, a seed of the profile's
+    key, proxy and CA, and the guest's SSH on the pod's loopback alone.
+
+    It runs as uid 1000 with every capability dropped, no privilege
+    escalation and a read-only root. KVM reaches it through the device
+    plugin (a resource limit), with kvm.group as a supplementary group of
+    the pod; or, with the plugin off, through the chart's fallback: a
+    privileged container with the node's /dev/kvm (``vm.kvm``). Its
+    scratch emptyDir, with qemu's QMP socket, is mounted in no other
+    container. The disk's size is read from the profile's VM ConfigMap as
+    it starts, so that a larger one restarts nothing.
+    """
+    spec, names = build.spec, build.names
+    vm = spec["vm"]
+
+    # The runtime's default seccomp profile, which qemu with KVM runs under
+    # (Docker applies it by default, and tests/vm.py boots a guest so);
+    # qemu's own -sandbox narrows it further.
+    security = {
+        "runAsUser": 1000,
+        "runAsGroup": 1000,
+        "runAsNonRoot": True,
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    mounts = [
+        {"name": "vm-disk", "mountPath": "/var/lib/hardcode-vm"},
+        {"name": "vm-run", "mountPath": "/run/hardcode-vm"},
+        {"name": "vm-authorized-keys", "mountPath": "/etc/hardcode-vm/ssh", "readOnly": True},
+        {"name": "proxy-ca", "mountPath": "/etc/hardcode-vm/proxy-ca", "readOnly": True},
+    ]
+    resources = copy.deepcopy(spec["vmResources"])
+
+    if vm["kvm"] == "plugin":
+        resources.setdefault("limits", {})[KVM_RESOURCE] = "1"
+    else:
+        # The fallback: privileged, which rules out allowPrivilegeEscalation
+        # false (the API server refuses the two together); the guest still
+        # runs as uid 1000.
+        del security["allowPrivilegeEscalation"]
+        security["privileged"] = True
+        mounts.append({"name": "kvm", "mountPath": "/dev/kvm"})
+
+    return {
+        "name": "vm",
+        "image": vm["image"],
+        "imagePullPolicy": spec["imagePullPolicy"],
+        "env": [
+            {"name": "CPUS", "value": str(vm["cpus"])},
+            {"name": "MEMORY", "value": vm["memory"]},
+            {"name": "SIZE", "valueFrom": {"configMapKeyRef": {"name": names.vm, "key": "size"}}},
+            {"name": "PROXY_URL", "value": build.proxy_url},
+            {"name": "SHUTDOWN_SECONDS", "value": str(VM_SHUTDOWN_SECONDS)},
+        ],
+        "securityContext": security,
+        # The guest's SSH banner, not the port, which qemu's user-mode
+        # networking takes connections on before the guest listens.
+        "readinessProbe": {
+            "exec": {"command": ["/usr/local/bin/hardcode-vm", "ready"]},
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+        },
+        "resources": resources,
+        "volumeMounts": mounts,
     }
 
 
@@ -1875,6 +2324,11 @@ def _chown_volumes_init(build: _Build) -> dict:
     if spec["docker"]["enabled"]:
         claims.append("docker-data")
 
+    # The VM's disk, a volume of the pod's (not a claim template), whose
+    # sidecar writes the guest's disk as uid 1000.
+    if build.vm_on:
+        claims.append("vm-disk")
+
     mounts = [{"name": claim, "mountPath": f"{CHOWN_MOUNTS}/{claim}"} for claim in claims]
     tops = [mount["mountPath"] for mount in mounts]
 
@@ -1917,6 +2371,10 @@ def _vscode_statefulset(build: _Build) -> dict:
     if spec["docker"]["enabled"]:
         containers.append(_docker_container(build))
 
+    if build.vm_on:
+        containers.append(_vm_container(build))
+        volumes += _vm_volumes(build)
+
     seed_home = {
         "name": "seed-home",
         "image": spec["image"],
@@ -1934,6 +2392,34 @@ def _vscode_statefulset(build: _Build) -> dict:
         "searches": [f"{build.namespace}.svc.cluster.local", "svc.cluster.local", "cluster.local"],
     }
 
+    pod = {
+        "automountServiceAccountToken": False,
+        "imagePullSecrets": spec["imagePullSecrets"],
+        "dnsPolicy": "None",
+        "dnsConfig": dns_config,
+        # No fsGroup: with one, the kubelet goes through every
+        # file of every volume at each start to give it that
+        # group and group rw, Docker's data with its image
+        # layers included, which changes their group and
+        # permissions inside the containers, and takes longer
+        # as the data grows. chown-volumes gives the volumes'
+        # tops to uid 1000 instead.
+        "initContainers": [_chown_volumes_init(build), seed_home],
+        "containers": containers,
+        "volumes": volumes,
+    }
+
+    # The group that may open /dev/kvm, while a container has it. It is the
+    # whole pod's (Kubernetes has supplementary groups per pod only): a
+    # container without /dev/kvm gains nothing by it.
+    if build.kvm_group:
+        pod["securityContext"] = {"supplementalGroups": build.kvm_group}
+
+    # Time for the guest to shut down cleanly when the pod stops, above the
+    # sidecar's own SHUTDOWN_SECONDS.
+    if build.vm_on:
+        pod["terminationGracePeriodSeconds"] = VM_GRACE_SECONDS
+
     return {
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
@@ -1949,25 +2435,77 @@ def _vscode_statefulset(build: _Build) -> dict:
                     # A new token changes the pod template, which restarts the server with it.
                     "annotations": {ANNOTATION_TOKEN_HASH: build.ctx.get("tokenHash", "")},
                 },
-                "spec": {
-                    "automountServiceAccountToken": False,
-                    "imagePullSecrets": spec["imagePullSecrets"],
-                    "dnsPolicy": "None",
-                    "dnsConfig": dns_config,
-                    # No fsGroup: with one, the kubelet goes through every
-                    # file of every volume at each start to give it that
-                    # group and group rw, Docker's data with its image
-                    # layers included, which changes their group and
-                    # permissions inside the containers, and takes longer
-                    # as the data grows. chown-volumes gives the volumes'
-                    # tops to uid 1000 instead.
-                    "initContainers": [_chown_volumes_init(build), seed_home],
-                    "containers": containers,
-                    "volumes": volumes,
-                },
+                "spec": pod,
             },
             "volumeClaimTemplates": claims,
         },
+    }
+
+
+def _vm_volumes(build: _Build) -> list[dict]:
+    """
+    The volumes of the VM sidecar and of ssh vm: the guest's disk (the
+    operator's PVC), the sidecar's scratch emptyDir (its seed and QMP
+    socket), the profile's VM key (its public half to the sidecar as the
+    guest's authorized_keys, its private half to the VS Code container),
+    the VM's ConfigMap (ssh vm's entry), a known-hosts emptyDir, and, for
+    the privileged fallback, the node's /dev/kvm, which must be KVM's
+    character device.
+    """
+    names = build.names
+
+    volumes = [
+        {"name": "vm-disk", "persistentVolumeClaim": {"claimName": names.vm_disk}},
+        {"name": "vm-run", "emptyDir": {"sizeLimit": "64Mi"}},
+        {
+            "name": "vm-authorized-keys",
+            "secret": {
+                "secretName": names.vm_key,
+                "items": [{"key": "id_ed25519.pub", "path": "authorized_keys"}],
+                "defaultMode": 0o444,
+            },
+        },
+        # Readable by the VS Code container's user: the files are root's, and
+        # ssh refuses a key of its own user's that others may read, not one
+        # of root's. Only the pod's own containers can reach the guest's SSH.
+        {
+            "name": "vm-key",
+            "secret": {
+                "secretName": names.vm_key,
+                "items": [{"key": "id_ed25519", "path": "id_ed25519"}],
+                "defaultMode": 0o444,
+            },
+        },
+        {"name": "vm-config", "configMap": {"name": names.vm}},
+        {"name": "vm-known-hosts", "emptyDir": {"sizeLimit": "1Mi"}},
+    ]
+
+    if build.spec["vm"]["kvm"] == "privileged":
+        volumes.append({"name": "kvm", "hostPath": {"path": "/dev/kvm", "type": "CharDevice"}})
+
+    return volumes
+
+
+def vm_disk_claim(profile: dict, spec: dict) -> dict:
+    """
+    The VM's disk: a PVC of its own, owned by the Profile (deleted with
+    it), sized for the guest's disk and its headroom (``vm_disk_size``).
+    Made by the operator, never a StatefulSet's claim template: an
+    existing StatefulSet's can't change.
+    """
+    names = Names(profile["metadata"]["name"])
+    claim_spec: dict = {
+        "accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": vm_disk_size(spec["vm"]["size"])}},
+    }
+    if spec["vm"]["storageClass"]:
+        claim_spec["storageClassName"] = spec["vm"]["storageClass"]
+
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": meta(profile, names.vm_disk, "vm"),
+        "spec": claim_spec,
     }
 
 

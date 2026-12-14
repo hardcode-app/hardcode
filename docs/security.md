@@ -278,6 +278,74 @@ kubelet over the real API.
   supplementary group, and root's group would give them every file it
   may write; the chart refuses it, and so does the plugin.
 
+### A virtual machine on Kubernetes
+
+A profile's virtual machine (`vm`, off by default; only an admin switches
+it on) is Ubuntu 26.04 run by qemu with KVM, in a sidecar of the
+profile's VS Code pod (`images/vm`). It is no stronger a sandbox inside
+the sandbox: code in the guest is as trusted as code in VS Code.
+
+- **The guest is inside the profile's sandbox.** qemu's user-mode
+  networking makes the guest's connections from the pod itself, so the
+  pod's NetworkPolicies, proxy and DNS hold for the guest as they do for
+  VS Code: its only way out is the profile's squid, and its allowlist.
+  The guest's `apt` uses the Ubuntu mirrors every profile's allowlist
+  has; a VM adds no entry.
+- **The guest reaches the pod's loopback**, as `10.0.2.2` (user-mode
+  networking's name for the host): VS Code's port, the Docker daemon's
+  TLS API (2376) and whatever else listens on `127.0.0.1` in the pod. That
+  is what the VS Code container's own processes reach, and nothing more.
+- **Its SSH server is on the pod's loopback alone** (`127.0.0.1:2222`):
+  the pod's containers reach it, and its Services, Ingresses and forwards
+  don't (no forward may have port 2222). No other port of the guest's is
+  reachable from outside it.
+- **With the device plugin, nothing is privileged.** The sidecar runs as
+  uid 1000 with every capability dropped, no privilege escalation, a
+  read-only root and the runtime's default seccomp profile, and with a
+  memory limit unless the chart's `builtInResources` is off; its one
+  device is `/dev/kvm`. qemu adds its own seccomp
+  sandbox (`-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`),
+  so a guest that breaks into qemu can't start a program, change user or
+  change its scheduling, and is still in an unprivileged container of
+  the pod. What remains is KVM itself: a bug in the kernel's KVM is a
+  way onto the node, and the profile is marked `weakened: kvm` in its
+  status and in the admin, which asks before switching a VM on.
+- **QMP, which controls the VM entirely**, is a socket in an emptyDir that
+  only the sidecar mounts: the VS Code container can't reach it.
+- **The privileged fallback.** Without the device plugin, the chart's
+  `profileDefaults.vm.privileged` (off by default, and the chart's alone:
+  a profile can't set it) makes the VM's sidecar privileged, with the
+  node's `/dev/kvm` mounted. A privileged container sees every device of
+  the node, and the container runtime hardly holds it in, so a way out of
+  qemu is then a way onto the node as root. Only that sidecar is privileged:
+  the VS Code container keeps its own settings, and a profile's
+  `devices` never takes this route (without the plugin, it isn't given).
+  The profile is marked `weakened: kvm (privileged)`, and the admin's
+  question before switching a VM on says what that adds.
+- **`kvm.group` is the whole pod's.** Kubernetes gives supplementary
+  groups to a pod, not a container, so while the VM or `devices: kvm` is
+  on, every container of the VS Code pod (VS Code, the Docker sidecar,
+  the init containers) has the group. Only those given `/dev/kvm` can
+  open it; for the others, the group reaches only files that it owns, in
+  their images and volumes.
+- **The key is the profile's, and the guest's root.** The operator makes
+  an Ed25519 key pair for each profile once, with `ssh-keygen`, into the
+  Secret `<profile>-vm-key`. The VS Code container has the private half
+  read-only, mounted from the Secret, never written into the home; the
+  guest accepts that key alone, made so at every boot. That holds for a
+  guest nobody has tampered with, and no further: the key gives `dev`,
+  with `sudo` and no password, so whoever held it could have left
+  another way in. A key that may have leaked means a new disk, not only
+  a new key ([how](kubernetes.md#a-virtual-machine-beside-vs-code)).
+- **The guest's host key is trusted on first use**, into a known-hosts
+  file in memory that each start of the pod begins empty: anything in
+  the pod that could answer on the guest's port in its place could do
+  what the guest can anyway.
+- **The guest's image is pinned.** The cloud image baked into the
+  sidecar is one dated build of Ubuntu's, by serial and SHA-256, checked
+  as the image is built and moved only a week after it is published
+  ([development.md](development.md#dependencies)); qemu is the archive's.
+
 ### The coding agents
 
 - **Claude Code's telemetry and error reporting are off**, and their hosts
@@ -426,8 +494,8 @@ languages while the chart's `profileDefaults.languages` is empty.
   Taking something away is never held back.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
   Docker sidecar, the volumes and extra mounts, the environment, the
-  network policy settings, the Ingress host, the access option and the
-  forwards. A member's
+  network policy settings, the Ingress host, the access option, the
+  forwards, the VM and the devices. A member's
   own profiles, and their copies of them, get the chart's defaults for
   these, as many as their rights allow; a copy keeps its source's
   allowlist, read-write entries included, but not its forwards.
@@ -586,7 +654,9 @@ languages while the chart's `profileDefaults.languages` is empty.
   CVE-2025-23266). Devices are off by default, the app and the command
   ask before switching one on, and the app marks the profile *weakened*
   while one is on. Only the VS Code container gets them, never the
-  containers of the Docker daemon.
+  containers of the Docker daemon. On Kubernetes, a profile's VM and its
+  `devices: [kvm]` do the same with the node's KVM
+  ([above](#a-virtual-machine-on-kubernetes)).
 - **A memory limit you take away weakens the sandbox.** `hardcode limit
   vscode --memory none` (or `docker`) writes `0` for the container's
   memory limit, which Compose takes as none: no `mem_limit` and no

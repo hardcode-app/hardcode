@@ -22,6 +22,10 @@ Configured through the environment:
     RELEASE_NAME            the chart's Helm release, whose profiles are in
                             the deployment's values (declarative mode says
                             so of the others)
+    KVM_DEVICE_PLUGIN=1     the chart's KVM device plugin runs on the nodes
+                            (kvm.devicePlugin.enabled)
+    KVM_GROUP               the gid that owns /dev/kvm on the nodes (kvm.group);
+                            empty for none
     OPERATOR=0, ADMIN=0     run only one half
 """
 
@@ -56,6 +60,22 @@ def portal_url(environment: dict) -> str:
     return url
 
 
+def kvm_settings(environment: dict) -> dict:
+    """
+    The chart's KVM settings from ``KVM_DEVICE_PLUGIN`` and ``KVM_GROUP``, as
+    the operator and the admin read them in the defaults (``kvm``:
+    manifests.kvm_settings): whether the device plugin runs, and the gid
+    that owns /dev/kvm on the nodes (None for none). A group that isn't a
+    whole number above 0 is refused: the chart checks it, and a wrong one
+    would give pods another group.
+    """
+    group = environment.get("KVM_GROUP", "").strip()
+    if group and not (group.isdigit() and int(group) > 0):
+        raise ValueError(f"KVM_GROUP is the gid that owns /dev/kvm on the nodes, a whole number from 1, not {group!r}")
+
+    return {"devicePlugin": environment.get("KVM_DEVICE_PLUGIN", "0") == "1", "group": int(group) if group else None}
+
+
 def build(env: dict | None = None) -> Flask:
     """
     Start the operator (unless switched off) and return the web app.
@@ -68,6 +88,7 @@ def build(env: dict | None = None) -> Flask:
 
     defaults_json = environment.get("PROFILE_DEFAULTS_JSON")
     defaults = json.loads(defaults_json) if defaults_json else {}
+    defaults["kvm"] = kvm_settings(environment)
     declarative = environment.get("DECLARATIVE", "0") == "1"
     release = environment.get("RELEASE_NAME", "")
 

@@ -2,7 +2,8 @@
 The process as the chart configures it (hardcode_admin.wsgi): the
 environment's DECLARATIVE and RELEASE_NAME reach both the admin and the
 operator, so that a mistake in the wiring can't leave declarative mode off
-without anyone noticing. The Kubernetes API is the in-memory fake, and the
+without anyone noticing; and so do KVM_DEVICE_PLUGIN and KVM_GROUP, the
+chart's KVM on the nodes. The Kubernetes API is the in-memory fake, and the
 operator's threads aren't started.
 """
 
@@ -116,6 +117,26 @@ class EnvironmentTests(unittest.TestCase):
 
             self.assertFalse(operator.declarative, environment)
             self.assertIn("cluster.example.com", operator.shared_list("test").allowlist, environment)
+
+
+class KvmTests(EnvironmentTests):
+    """
+    The chart's KVM settings, as the deployment hands them to the admin and
+    the operator.
+    """
+
+    def test_the_plugin_and_the_group_reach_both(self):
+        app, operator = self.build(KVM_DEVICE_PLUGIN="1", KVM_GROUP="108")
+        self.assertEqual(operator.defaults["kvm"], {"devicePlugin": True, "group": 108})
+
+        _, without = self.build()
+        self.assertEqual(without.defaults["kvm"], {"devicePlugin": False, "group": None})
+
+    def test_a_group_that_isnt_one_is_refused(self):
+        for group in ("0", "kvm", "-1"):
+            with self.subTest(group=group):
+                with self.assertRaises(ValueError):
+                    self.wsgi.kvm_settings({"KVM_GROUP": group})
 
 
 if __name__ == "__main__":

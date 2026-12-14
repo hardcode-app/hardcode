@@ -418,6 +418,20 @@ function outsideDeploymentBadge(profile) {
   return ` <span class="badge bad" title="${esc(why)}">not in the deployment's values</span>`;
 }
 
+/**
+ * What weakens a profile's sandbox, as the desktop app's header says it
+ * (weakened: kvm, or kvm (privileged)): a badge, with what it means in
+ * its tooltip; nothing for a profile with none.
+ */
+function weakenedBadge(profile) {
+  if (!(profile.weakened || []).length) {
+    return '';
+  }
+
+  const why = 'Code in this sandbox can use the node\'s kernel virtualisation interface (/dev/kvm): a bug in it is a way out of the sandbox, onto the node.';
+  return ` <span class="badge bad" title="${esc(why)}">weakened: ${esc(profile.weakened.join(', '))}</span>`;
+}
+
 /** The same on the profile's own page: what it means, and what to do about it. */
 function outsideDeploymentNote(profile) {
   if (!profile.outsideDeployment) {
@@ -542,7 +556,7 @@ function profilesView() {
   const rows = matching
     .map(
       (profile) => `<tr class="clickable" data-open="${esc(profile.name)}">
-    <td><b class="mono">${esc(profile.name)}</b>${owner(profile)}</td><td>${phasePill(profile)}${outsideDeploymentBadge(profile)}<div class="muted small">${esc(profile.message)}</div></td>
+    <td><b class="mono">${esc(profile.name)}</b>${owner(profile)}</td><td>${phasePill(profile)}${outsideDeploymentBadge(profile)}${weakenedBadge(profile)}<div class="muted small">${esc(profile.message)}</div></td>
     <td>${languageBadges(profile.languages)}</td>
     <td class="mono small nowrap">${esc(profile.image)}</td><td class="nowrap">${profile.entries} <span class="muted small">(${profile.rw} rw · ${profile.ssh} ssh)</span></td>
     <td class="muted small nowrap">${esc((profile.createdAt || '').slice(0, 10))}</td></tr>`,
@@ -1472,8 +1486,78 @@ function adminSettings(profile) {
       <div class="k">Home volume</div><div><input type="text" class="mono" id="st-home" value="${esc((spec.home && spec.home.size) || '')}" placeholder="${esc(effective.home.size)}" style="width:120px"> <span class="muted small">(an existing volume is grown when its StorageClass allows; it can't shrink)</span></div>
       <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
       <div class="k">Docker clean-up</div><div>${pruneSetting(profile)}</div>
+      <div class="k">Virtual machine</div><div>${vmSetting(profile)}</div>
+      ${kvmDeviceSetting(profile)}
       <div class="k">VS Code memory limit</div><div>${memoryLimitField(profile, 'vscode')}</div>
       <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>`;
+}
+
+/**
+ * How the profile's KVM reaches its VM: the cluster's device plugin, or,
+ * without it, the chart's fallback, a privileged sidecar.
+ */
+function vmKvmWords(vm) {
+  return vm.devicePlugin ? 'KVM from the device plugin' : "a privileged sidecar with the node's /dev/kvm";
+}
+
+/**
+ * The settings' VM: its switch, its CPUs, memory and disk (each empty for
+ * the cluster's default, which the placeholders show), and how it is now.
+ * Where the cluster gives no KVM, the switch is off and says why. Sent only
+ * what changed (changedVm).
+ */
+function vmSetting(profile) {
+  const vm = profile.vm;
+  const effective = vm.effective;
+  const own = vm.own || {};
+
+  const how = vm.available ? ` (${esc(vmKvmWords(vm))})` : '';
+  const tick = `<label class="check"><input type="checkbox" id="st-vm" ${effective.enabled ? 'checked' : ''} ${vm.available ? '' : 'disabled'}> an Ubuntu 26.04 VM beside VS Code${how}; <span class="mono">ssh vm</span> reaches it</label>`;
+
+  const box = (id, value, placeholder, width) =>
+    `<input type="text" class="mono" id="${id}" value="${esc(value || '')}" placeholder="${esc(placeholder)}" style="width:${width}">`;
+  const fields = `<div class="vm-fields">CPUs ${box('st-vm-cpus', own.cpus, effective.cpus, '50px')} memory ${box('st-vm-memory', own.memory, effective.memory, '80px')} disk ${box('st-vm-size', own.size, effective.size, '80px')} <span class="muted small">(the disk grows, never shrinks; a change of CPUs or memory restarts VS Code)</span></div>`;
+
+  const unavailable = vm.available ? '' : `<div class="muted small">${esc(vm.unavailable)}</div>`;
+
+  return `${tick}${fields}${vmStateLine(profile)}${unavailable}`;
+}
+
+/** The VM's state, as the operator last saw it: booting, ready, stopped and why; or why it doesn't start. */
+function vmStateLine(profile) {
+  const vm = profile.vm;
+  if (!vm.effective.enabled) {
+    return '';
+  }
+
+  if (vm.problem) {
+    return `<div class="small" style="color:var(--danger)">not started: ${esc(vm.problem)}</div>`;
+  }
+
+  const state = vm.state || {};
+  if (!state.state) {
+    return '<div class="muted small">starting</div>';
+  }
+
+  return `<div class="small">${esc(state.state)}: ${esc(state.message || '')}</div>`;
+}
+
+/**
+ * The settings' KVM for the VS Code container itself (spec.devices), as the
+ * desktop app's hardcode device on kvm gives it. Offered only where the
+ * cluster has its device plugin: the VS Code container is never made
+ * privileged for it. Without the plugin, a profile that asks for it still
+ * shows that it does, and why it isn't given.
+ */
+function kvmDeviceSetting(profile) {
+  const devices = profile.devices;
+  const asked = devices.asked.includes('kvm');
+  if (!devices.available && !asked) {
+    return '';
+  }
+
+  const problem = devices.problem ? `<div class="small" style="color:var(--danger)">not given: ${esc(devices.problem)}</div>` : '';
+  return `<div class="k">KVM in VS Code</div><div><label class="check"><input type="checkbox" id="st-device-kvm" ${asked ? 'checked' : ''}> /dev/kvm in the VS Code container itself (the Android emulator, say)</label>${problem}</div>`;
 }
 
 /**
@@ -1577,8 +1661,26 @@ function readOnlySettings(profile) {
       <div class="k">Docker sidecar</div><div class="small">${effective.docker.enabled ? 'on' : 'off'}</div>
       <div class="k">Docker clean-up</div><div class="small">${esc(profile.prune.words)}</div>
       <div class="k">Memory limits</div><div class="small">VS Code container <span class="mono">${esc(memoryLimitOf(profile, 'vscode') || 'none')}</span>, Docker sidecar <span class="mono">${esc(memoryLimitOf(profile, 'docker') || 'none')}</span></div>
+      ${readOnlyVm(profile)}
       ${suspended}
       <div class="k"></div><div class="muted small">${esc(who)}</div>`;
+}
+
+/** The VM and KVM in VS Code as they are, for whoever can't change them. */
+function readOnlyVm(profile) {
+  const vm = profile.vm;
+  const effective = vm.effective;
+
+  let row = '<div class="small">off</div>';
+  if (effective.enabled) {
+    const sizes = `${effective.cpus} CPUs, ${effective.memory} memory, a ${effective.size} disk`;
+    row = `<div><div class="small">on: ${esc(sizes)}; <span class="mono">ssh vm</span> reaches it</div>${vmStateLine(profile)}</div>`;
+  }
+
+  const devices = profile.devices;
+  const device = devices.asked.includes('kvm') ? `<div class="k">KVM in VS Code</div><div class="small">${devices.given.includes('kvm') ? 'yes: /dev/kvm in the VS Code container' : `asked for, not given: ${esc(devices.problem)}`}</div>` : '';
+
+  return `<div class="k">Virtual machine</div>${row}${device}`;
 }
 
 /** One profile: its tabs, and in the header its phase and what can be done with it. */
@@ -1622,8 +1724,11 @@ function profileView() {
   // Where the deployment defines the profiles, it suspends them too.
   const suspend = isDeclarative() ? '' : `<button class="btn" data-act="toggle-suspend">${profile.suspended ? '▶ Resume' : '■ Suspend'}</button>`;
 
+  const weakened = (profile.weakened || []).length ? `<span class="pill bad">weakened: ${esc(profile.weakened.join(', '))}</span>` : '';
+
   return {
     actions: `<span class="pill ${phaseClass}">${esc(profile.phase)}${profile.suspended ? ' · suspended' : ''}</span>
+      ${weakened}
       ${suspend}
       ${openVscode}
       <button class="btn ghost" data-act="back">← Profiles</button>`,
@@ -2473,6 +2578,82 @@ function changedPruneHours() {
 }
 
 /**
+ * The VM's changes in the settings, as PATCH /api/profiles/<name> takes
+ * them (vm): its switch when it was changed, and each of its CPUs, memory
+ * and disk that differs from the profile's own (empty: null, the
+ * cluster's default again). {} when nothing changed.
+ */
+function changedVm() {
+  const changes = {};
+  const own = state.profile.vm.own || {};
+
+  const tick = $('#st-vm');
+  if (tick && tick.checked !== tick.defaultChecked) {
+    changes.enabled = tick.checked;
+  }
+
+  const fields = { cpus: '#st-vm-cpus', memory: '#st-vm-memory', size: '#st-vm-size' };
+  for (const [field, selector] of Object.entries(fields)) {
+    const box = $(selector);
+    if (!box) {
+      continue;
+    }
+
+    const value = box.value.trim();
+    if (value === String(own[field] || '')) {
+      continue;
+    }
+
+    if (!value) {
+      changes[field] = null;
+    } else if (field === 'cpus') {
+      changes[field] = Number(value);
+    } else {
+      changes[field] = value;
+    }
+  }
+
+  return changes;
+}
+
+/**
+ * Ask before switching KVM on (*what*: the VM, or the VS Code container's
+ * device): what it gives code in the sandbox, as hardcode device on kvm
+ * says; for the VM, what the privileged fallback adds where the cluster
+ * has no device plugin, and that every restart of the VS Code pod shuts
+ * the guest down and boots it again. True to go on.
+ */
+function confirmKvm(profile, what) {
+  const vm = profile.vm;
+  const paragraphs = [vm.warning];
+  let title = 'KVM in the VS Code container?';
+
+  if (what === 'vm') {
+    title = 'A virtual machine for this profile?';
+    if (!vm.devicePlugin) {
+      paragraphs.push(vm.privilegedWarning);
+    }
+    paragraphs.push(vm.restarts);
+  }
+  paragraphs.push("Saving restarts the profile's VS Code pod, and the profile is marked weakened.");
+
+  const html = `<h2>${esc(title)}</h2>${paragraphs.map((text) => `<p>${esc(text)}</p>`).join('')}<div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn danger" id="kvm-yes">Switch it on</button></div>`;
+
+  return new Promise((resolve) => {
+    modal(html, (card) => {
+      card.querySelector('[data-close]').onclick = () => {
+        closeModal();
+        resolve(false);
+      };
+      card.querySelector('#kvm-yes').onclick = () => {
+        closeModal();
+        resolve(true);
+      };
+    });
+  });
+}
+
+/**
  * Ask before taking the memory limit away from the containers *names*
  * says: what that lets code in the sandbox do. Resolves to the answer.
  */
@@ -2711,6 +2892,25 @@ const actions = {
     const home = $('#st-home').value.trim();
     if (home) {
       body.home = { size: home };
+    }
+
+    // The VM and KVM in VS Code, sent only when they changed; switching
+    // either on says first what it gives, as hardcode device on kvm does.
+    const vm = changedVm();
+    if (Object.keys(vm).length) {
+      body.vm = vm;
+    }
+
+    const device = $('#st-device-kvm');
+    if (device && device.checked !== device.defaultChecked) {
+      body.devices = device.checked ? ['kvm'] : [];
+    }
+
+    if (vm.enabled === true && !(await confirmKvm(state.profile, 'vm'))) {
+      return;
+    }
+    if (device && device.checked && !device.defaultChecked && !(await confirmKvm(state.profile, 'device'))) {
+      return;
     }
 
     // The memory limits, sent only when they changed, as the sidecar's box

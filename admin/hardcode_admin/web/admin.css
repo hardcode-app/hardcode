@@ -433,6 +433,16 @@ tr.highlight td:first-child {
     opacity: .45;
 }
 
+/* The VM's CPUs, memory and disk in the settings, on a line under its
+   switch, as the clean-up's hours are. */
+.vm-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    margin: 4px 0;
+}
+
 /* A request's lines for the deployment's values, where it defines the
    profiles: each block of lines with its Copy button beside it. */
 .chart-lines {

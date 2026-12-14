@@ -970,13 +970,15 @@ def check_chart_images(suite: Suite) -> None:
 
     local = re.findall(r"^\s*(?:image|squidImage|repository): hardcode-\S*$", text, re.MULTILINE)
     suite.check(
-        "the packaged chart names the images the run publishes: the admin, VS Code, squid and the KVM device plugin",
+        "the packaged chart names the images the run publishes: the admin, VS Code, squid, the KVM device plugin "
+        "and the VM",
         pointed.ok
         and f"repository: {prefix}-admin\n" in text
         and "tag: sha-2c419ae\n" in text
         and f"image: {prefix}-vscode:sha-2c419ae\n" in text
         and f"squidImage: {prefix}-squid:sha-2c419ae\n" in text
         and f"image: {prefix}-kvm-plugin:sha-2c419ae\n" in text
+        and f"image: {prefix}-vm:sha-2c419ae\n" in text
         and not local,
         pointed.text + "\n".join(local),
     )

@@ -18,7 +18,8 @@ the chart's KVM device plugin starts on the node, built from the checkout:
 both its containers run, it registers with the real kubelet and, with no
 usable /dev/kvm there, advertises nothing; the probe sees the node's /dev
 read-only, its /dev/shm empty and unwritable; and the node's /dev is as it
-was.
+was. A profile with a VM then gets its disk, a PVC of its own, and its pod
+waits, the status saying that no node offers KVM (kind has none to give).
 
     tests/e2e_kind.py                create the cluster "hardcode-e2e", test, delete it
     KEEP_CLUSTER=1 tests/e2e_kind.py leave the cluster for inspection
@@ -985,6 +986,55 @@ def check_kvm_plugin(suite: Suite, kubectl: Kubectl) -> None:
     )
 
 
+def check_vm_profile(suite: Suite, kubectl: Kubectl) -> None:
+    """
+    A profile with a VM, with the device plugin on and no KVM on the node:
+    the operator makes its disk (<profile>-vm-disk, the Profile's), its pod
+    can't be scheduled, and its status says that no node offers KVM, in
+    words; deleting the profile takes the disk.
+    """
+    suite.section("a profile with a VM, where no node offers KVM")
+
+    # The operator learns of the plugin from its environment, which the
+    # upgrade changed: the admin's pod is new.
+    rolled_out = kubectl.rolled_out("hc-hardcode-admin")
+    suite.require("the admin runs with the chart's KVM settings", rolled_out.ok, rolled_out.text)
+
+    name = "e2e-vm"
+    profile = {
+        "apiVersion": "hardcode-app.github.io/v1alpha1",
+        "kind": "Profile",
+        "metadata": {"name": name},
+        "spec": {"vm": {"enabled": True, "size": "2Gi"}},
+    }
+    applied = kubectl("apply", "-f", "-", input=json.dumps(profile))
+    suite.require(f"the profile {name} is created", applied.ok, applied.text)
+
+    disk = f"pvc/{name}-vm-disk"
+    made = harness.wait_until(lambda: kubectl.exists(disk), 120, 3)
+    owner = kubectl.field(disk, "{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}")
+    suite.check(
+        f"its disk, {name}-vm-disk, is made, and is the Profile's",
+        made and owner == f"Profile/{name}",
+        f"exists: {made}, owner: {owner!r}\n{kubectl('get', 'pvc').text}",
+    )
+
+    def message() -> str:
+        return kubectl.field(f"profile/{name}", "{.status.message}")
+
+    said = harness.wait_until(lambda: "no node offers KVM" in message(), 180, 5)
+    phase = kubectl.field(f"pod/{name}-vscode-0", "{.status.phase}")
+    suite.check(
+        "its pod waits, and its status says, in words, that no node offers KVM",
+        said and phase == "Pending",
+        f"pod phase: {phase!r}\nstatus: {message()!r}\n{kubectl('describe', 'pod', f'{name}-vscode-0').tail(15)}",
+    )
+
+    kubectl("delete", "profile", name, "--wait=true", timeout=180)
+    gone = harness.wait_until(lambda: not kubectl.exists(disk), 120, 3)
+    suite.check("deleting the profile takes its disk", gone, kubectl("get", "pvc").text)
+
+
 def run_checks(suite: Suite) -> None:
     with Docker() as docker, kind_cluster(suite) as kubectl:
         load_images(suite, docker)
@@ -1002,6 +1052,7 @@ def run_checks(suite: Suite) -> None:
             check_suspend_and_delete(suite, kubectl, api)
 
         check_kvm_plugin(suite, kubectl)
+        check_vm_profile(suite, kubectl)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,14 @@
 {{- if not (kindIs "bool" $plugin.enabled) }}
 {{- fail "kvm.devicePlugin.enabled is true or false" }}
 {{- end }}
+{{- /*
+  The VMs' privileged fallback gives the sidecar the node's /dev/kvm, which
+  its user (uid 1000) opens as a member of kvm.group, as with the plugin.
+*/}}
+{{- $vmDefaults := .Values.profileDefaults.vm | default dict }}
+{{- if and (kindIs "map" $vmDefaults) (eq (toString $vmDefaults.privileged) "true") (not $plugin.enabled) (not $groupSet) }}
+{{- fail "kvm.group is required with profileDefaults.vm.privileged: the gid that owns /dev/kvm on the nodes, e.g. 108 (stat -c %g /dev/kvm on a node says it)" }}
+{{- end }}
 {{- if $plugin.enabled }}
 {{- if not $groupSet }}
 {{- fail "kvm.group is required with kvm.devicePlugin.enabled: the gid that owns /dev/kvm on the nodes, e.g. 108 (stat -c %g /dev/kvm on a node says it)" }}
