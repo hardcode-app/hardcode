@@ -298,6 +298,20 @@ line, and give every container a memory limit.
 
 ## On Kubernetes
 
+### The admin stops as it starts: *CA cert does not include key usage extension*
+
+The admin's log (`kubectl -n <ns> logs deploy/<release>-admin`) ends with:
+
+```
+ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: CA cert does not include key usage extension
+```
+
+The cluster's own certificate authority (MicroK8s', some other
+distributions', older kubeadm clusters') leaves out a field that newer
+Python insists on, so the admin couldn't reach the Kubernetes API.
+HardCode accepts it from development build `0.1.0-dev.64` on: upgrade the
+chart. Nothing on the cluster needs to change.
+
 ### The profile stays `Pending`
 
 `kubectl -n <ns> get profile <name> -o jsonpath='{.status.message}'` names

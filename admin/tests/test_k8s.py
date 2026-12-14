@@ -1,16 +1,40 @@
 """
-Tests for the Kubernetes API client's credentials and its log reads
-(hardcode_admin.k8s).
+Tests for the Kubernetes API client's credentials, its trust in the
+cluster's CA, and its log reads (hardcode_admin.k8s).
 """
 
+import http.server
 import os
+import shutil
+import ssl
+import subprocess
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 from hardcode_admin import k8s
 from hardcode_admin.k8s import LOG_BYTES, K8s
+
+# A cluster CA as MicroK8s makes it, with OpenSSL's default extensions for a
+# CA: basic constraints and key identifiers, but no keyUsage, which Python's
+# strict verification refuses. (A CA with no extensions at all isn't a CA to
+# OpenSSL, strict or not.)
+CA_CONFIG = """\
+[req]
+distinguished_name = name
+[name]
+[cluster_ca]
+basicConstraints = critical, CA:TRUE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always, issuer
+"""
+
+# The error Python's default context gives for that CA.
+STRICT_ERROR = "CA cert does not include key usage extension"
 
 
 class FakeResponse:
@@ -50,7 +74,7 @@ class TokenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(k8s, "SERVICE_ACCOUNT", account),
-                mock.patch("ssl.create_default_context", return_value=None),
+                mock.patch.object(k8s, "cluster_context", return_value=None),
             ):
                 client = K8s(env={"KUBERNETES_SERVICE_HOST": "10.0.0.1"})
                 self.assertEqual((client.token, client.namespace), ("old-token", "sandbox"))
@@ -70,6 +94,174 @@ class TokenTests(unittest.TestCase):
                     "Bearer rotated-token",
                     "the request carries the token as it is now",
                 )
+
+
+def openssl(folder: Path, *arguments: str) -> None:
+    """
+    Run openssl in *folder*, failing the test with what it said if it fails.
+    """
+    result = subprocess.run(["openssl", *arguments], cwd=folder, capture_output=True, text=True)
+
+    if result.returncode != 0:
+        raise AssertionError(f"openssl {' '.join(arguments)}: {result.stderr}")
+
+
+def make_certificates(folder: Path) -> None:
+    """
+    In *folder*: the cluster's CA (ca.crt), another CA (other.crt), and the
+    API server's certificate for localhost, signed by the first (server.crt
+    and server.key).
+    """
+    (folder / "ca.cnf").write_text(CA_CONFIG, encoding="utf-8")
+    (folder / "server.ext").write_text("subjectAltName = DNS:localhost, IP:127.0.0.1\n", encoding="utf-8")
+    new_key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+
+    for name in ("ca", "other"):
+        openssl(
+            folder,
+            "req",
+            "-x509",
+            "-new",
+            *new_key,
+            "-keyout",
+            f"{name}.key",
+            "-out",
+            f"{name}.crt",
+            "-subj",
+            f"/CN={name}",
+            "-days",
+            "1",
+            "-config",
+            "ca.cnf",
+            "-extensions",
+            "cluster_ca",
+        )
+
+    openssl(
+        folder,
+        "req",
+        "-new",
+        *new_key,
+        "-keyout",
+        "server.key",
+        "-out",
+        "server.csr",
+        "-subj",
+        "/CN=localhost",
+        "-config",
+        "ca.cnf",
+    )
+    openssl(
+        folder,
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-CA",
+        "ca.crt",
+        "-CAkey",
+        "ca.key",
+        "-set_serial",
+        "2",
+        "-days",
+        "1",
+        "-out",
+        "server.crt",
+        "-extfile",
+        "server.ext",
+    )
+
+
+class EmptyObjectHandler(http.server.BaseHTTPRequestHandler):
+    """
+    An API server that answers every GET with an empty JSON object.
+    """
+
+    def do_GET(self):
+        """
+        ``{}``, as JSON.
+        """
+        body = b"{}"
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *arguments):
+        """
+        Nothing: the tests' results say what happened.
+        """
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class ClusterCaTests(unittest.TestCase):
+    """
+    The API server's certificate, from a cluster CA without keyUsage (as
+    MicroK8s' is): trusted, as the cluster's own clients trust it, while
+    any other CA's is still refused.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.folder = Path(cls.temporary.name)
+        make_certificates(cls.folder)
+
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cls.folder / "server.crt", cls.folder / "server.key")
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EmptyObjectHandler)
+        cls.server.socket = tls.wrap_socket(cls.server.socket, server_side=True)
+        cls.url = f"https://localhost:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.temporary.cleanup()
+
+    def setUp(self):
+        # Straight to the server, whatever proxy the environment names.
+        patcher = mock.patch.dict(os.environ, {"no_proxy": "*"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def client(self, ca_file: str) -> K8s:
+        """
+        A client for the test's server that trusts *ca_file* alone.
+        """
+        return K8s(base=self.url, token="token", ca_file=str(self.folder / ca_file), namespace="sandbox")
+
+    def test_only_the_strict_checks_are_off(self):
+        context = k8s.cluster_context(str(self.folder / "ca.crt"))
+
+        self.assertFalse(context.verify_flags & ssl.VERIFY_X509_STRICT)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_python_on_its_own_refuses_this_ca(self):
+        # The CA reproduces what the client guards against: Python's own
+        # default context, strict from 3.13 on, refuses it.
+        context = ssl.create_default_context(cafile=str(self.folder / "ca.crt"))
+        if not context.verify_flags & ssl.VERIFY_X509_STRICT:
+            self.skipTest("this Python doesn't verify strictly by default")
+
+        with self.assertRaises(urllib.error.URLError) as raised:
+            urllib.request.urlopen(self.url + "/version", context=context, timeout=10)
+
+        self.assertIn(STRICT_ERROR, str(raised.exception.reason))
+
+    def test_the_cluster_ca_is_trusted(self):
+        self.assertEqual(self.client("ca.crt").request("GET", "/version"), (200, {}))
+
+    def test_another_ca_is_refused(self):
+        with self.assertRaises(urllib.error.URLError) as raised:
+            self.client("other.crt").request("GET", "/version")
+
+        self.assertIsInstance(raised.exception.reason, ssl.SSLCertVerificationError)
 
 
 class LogTests(unittest.TestCase):

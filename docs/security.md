@@ -328,6 +328,13 @@ languages while the chart's `profileDefaults.languages` is empty.
 - **The SMTP login is a Secret's**, given to the admin's container as its
   environment; with `starttls` or `tls` the server's certificate is
   checked.
+- **The admin trusts the Kubernetes API by the cluster's own CA**, the
+  service account's `ca.crt` and nothing else, and checks the server's
+  name. Python's extra strict checks (`VERIFY_X509_STRICT`, the default
+  from 3.13) are off for that connection alone: some clusters' CAs
+  (MicroK8s', older kubeadm ones) lack the `keyUsage` field they insist
+  on, and every other client of the cluster trusts them as they are. The
+  SMTP server's certificate is checked strictly.
 
 ### HardCode's own releases
 

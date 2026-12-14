@@ -27,6 +27,25 @@ SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 LOG_BYTES = 16 * 1024 * 1024
 
 
+def cluster_context(ca_file: str) -> ssl.SSLContext:
+    """
+    A TLS context for the API server that trusts the cluster's CA alone.
+
+    Python 3.13 and later verify strictly by default (VERIFY_X509_STRICT),
+    which refuses a CA certificate without a keyUsage extension, and
+    MicroK8s', some distributions' and older kubeadm clusters' CAs have
+    none: the admin would die on its first request. The cluster can't
+    change its CA without re-issuing every certificate on every node, so
+    only those extra checks are off. The chain is still verified against
+    the cluster's CA, and the server's name still checked. Here alone:
+    mail.py's SMTP servers have public CAs, which pass the strict checks.
+    """
+    context = ssl.create_default_context(cafile=ca_file)
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+
+    return context
+
+
 class ApiError(Exception):
     """
     A request the API server answered with an error status.
@@ -82,7 +101,7 @@ class K8s:
         self._token = token or ""
         self._token_stamp: Optional[float] = None
         self.namespace = namespace or "default"
-        self.context = ssl.create_default_context(cafile=ca_file) if ca_file else None
+        self.context = cluster_context(ca_file) if ca_file else None
 
     @property
     def token(self) -> str:
