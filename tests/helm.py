@@ -17,6 +17,14 @@ BOOTSTRAP_ADMIN = ["--set", "admin.email=a@b.co", "--set", "admin.password=secre
 # The languages team-a is declared with.
 TEAM_A_LANGUAGES = ["python", "go"]
 
+# The labels the admin's Deployment and Service find its pod by, in the
+# release "hc".
+ADMIN_SELECTOR = {
+    "app.kubernetes.io/name": "hardcode",
+    "app.kubernetes.io/instance": "hc",
+    "app.kubernetes.io/component": "admin",
+}
+
 # The profileDefaults keys of the containers' resources: the VS Code
 # container's, the Docker sidecar's, squid's, CoreDNS's, and the init
 # containers' (render-allowlist, seed-home).
@@ -463,6 +471,74 @@ def check_resources(suite: Suite) -> None:
     )
 
 
+def admin_labels(documents: list[dict]) -> dict:
+    """
+    The admin pod's labels in the rendered *documents*: the ones its
+    Deployment and its Service select it by, and the ones the pod itself
+    carries.
+    """
+    deployment = next(document for document in documents if document["kind"] == "Deployment")
+    service = next(document for document in documents if document["kind"] == "Service")
+
+    return {
+        "deployment": deployment["spec"]["selector"]["matchLabels"],
+        "service": service["spec"]["selector"],
+        "pod": deployment["spec"]["template"]["metadata"]["labels"],
+    }
+
+
+def check_pod_labels(suite: Suite) -> None:
+    """
+    The cluster's own labels on the admin's pod (admin.podLabels), for its
+    NetworkPolicies: on the pod alone, never in the Deployment's selector
+    (which can't change, so helm upgrade would fail) or the Service's; and
+    never one of the selector's own, which would take the pod away from
+    both.
+    """
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+
+    default = admin_labels(documents)
+    suite.check(
+        "by default, the admin's pod carries the selector's labels and nothing else",
+        default["pod"] == default["deployment"] == default["service"] == ADMIN_SELECTOR,
+        json.dumps(default, indent=2),
+    )
+
+    rendered, documents = render_admin("admin.podLabels.app=hardcode-admin")
+    suite.require("the admin renders with a label of the cluster's own", rendered.ok, rendered.text)
+
+    labelled = admin_labels(documents)
+    suite.check(
+        "the cluster's own label is on the admin's pod",
+        labelled["pod"] == {**ADMIN_SELECTOR, "app": "hardcode-admin"},
+        json.dumps(labelled, indent=2),
+    )
+    suite.check(
+        "the Deployment's and the Service's selectors are unchanged",
+        labelled["deployment"] == default["deployment"] and labelled["service"] == default["service"],
+        json.dumps(labelled, indent=2),
+    )
+
+    # A label's value is a string; --set makes 1 a number, which the API
+    # server would refuse.
+    rendered, documents = render_admin("admin.podLabels.tier=1")
+    suite.check(
+        "a number is given as a string, as a label's value is",
+        rendered.ok and admin_labels(documents)["pod"].get("tier") == "1",
+        rendered.text,
+    )
+
+    for key in ADMIN_SELECTOR:
+        label = json.dumps({key: "other"})
+        rendered, _ = render_admin(options=("--set-json", f"admin.podLabels={label}"))
+        suite.check(
+            f"a label the admin's pod is found by is refused: {key}",
+            not rendered.ok and f"admin.podLabels can't set {key}" in rendered.text,
+            rendered.text,
+        )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -484,6 +560,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the containers' resources")
     check_resources(suite)
+
+    suite.section("the admin pod's labels")
+    check_pod_labels(suite)
 
 
 if __name__ == "__main__":

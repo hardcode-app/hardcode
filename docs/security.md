@@ -456,9 +456,13 @@ languages while the chart's `profileDefaults.languages` is empty.
 - **The admin's login throttle keys on the client address.** Behind a
   proxy, it believes `X-Forwarded-For` only from the addresses in
   `admin.trustedProxies`, read from the right, so a client can't pick its
-  own; set them, or every client looks like the proxy. Password hashing
-  is limited to two at a time, so a burst of sign-ins can't exhaust the
-  admin's memory; it can make sign-ins wait.
+  own; set them, or every client looks like the proxy. Anything that
+  reaches the admin's pod directly from a listed address is believed just
+  the same, so on a cluster a NetworkPolicy of your own should let only
+  the proxies in (`admin.podLabels` gives the pod a label to select it
+  by); listing the whole pod network without one trusts every pod in the
+  cluster. Password hashing is limited to two at a time, so a burst of
+  sign-ins can't exhaust the admin's memory; it can make sign-ins wait.
 - **The app's updates are as trustworthy as the signing key.** Whoever
   holds it, and can publish a release in the project's repository, can
   ship an update every installed app accepts; keep it offline, with a

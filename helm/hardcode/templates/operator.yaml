@@ -116,6 +116,20 @@ spec:
     metadata:
       labels:
         {{- include "hardcode.adminSelector" . | nindent 8 }}
+        {{- /*
+          admin.podLabels: the cluster's own labels, for its NetworkPolicies
+          to select the admin's pod by. Never one of the selector's: the
+          Deployment and the Service would lose the pod, and the key would
+          be in the YAML twice. Each value is quoted, as a label's is a
+          string (--set admin.podLabels.tier=1 gives a number).
+        */}}
+        {{- $selector := include "hardcode.adminSelector" . | fromYaml }}
+        {{- range $key, $value := .Values.admin.podLabels }}
+        {{- if hasKey $selector $key }}
+        {{- fail (printf "admin.podLabels can't set %s: the admin's Deployment and Service find its pod by that label" $key) }}
+        {{- end }}
+        {{ $key | quote }}: {{ $value | toString | quote }}
+        {{- end }}
       annotations:
         checksum/defaults: {{ .Values.profileDefaults | toJson | sha256sum }}
     spec:

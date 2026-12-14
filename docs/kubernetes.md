@@ -160,7 +160,13 @@ On a cluster, also:
 - **Put TLS and a sign-in in front of every VS Code Ingress**, and TLS on
   the admin UI's.
 - **Set `admin.trustedProxies`** to your Ingress controller's addresses,
-  so the admin's sign-in throttle sees real client addresses.
+  so the admin's sign-in throttle sees real client addresses. Then let
+  only the Ingress controller reach the admin's pod, with a NetworkPolicy
+  of your own: anything that reaches the pod directly from an address in
+  that list is believed just the same, and can make up the address the
+  throttle sees (when the list is the pod network, that is every pod in
+  the cluster). `admin.podLabels` gives the pod a label for your policy
+  to select it by.
 - **Mind the nodes.** Kubernetes lets a pod reach the node it runs on
   whatever the policies say, so node-local services (a metadata endpoint,
   a node-level DNS cache, the kubelet) need a node firewall or a CNI with
@@ -208,8 +214,9 @@ The [security model](security.md#not-covered) lists every limit.
 | `admin.service.type`, `.port` | `ClusterIP`, `80` | |
 | `admin.ingress.enabled`, `.className`, `.annotations`, `.host`, `.tls` | off | an Ingress for the admin UI; put TLS on it |
 | `admin.cookieSecure` | `auto` | `auto`: the session cookie is `Secure` when the request came over HTTPS, to the admin itself or to a proxy that says so (`X-Forwarded-Proto`); `always`; `never` (plain-HTTP port-forward) |
-| `admin.trustedProxies` | `[]` | addresses/CIDRs (the Ingress controller's pods or nodes) whose `X-Forwarded-For` the login throttle believes, read from the right (the first address none of them added is the client); from anyone else the header is ignored |
+| `admin.trustedProxies` | `[]` | addresses/CIDRs (the Ingress controller's pods or nodes) whose `X-Forwarded-For` the login throttle believes, read from the right (the first address none of them added is the client); from anyone else the header is ignored. Once it is set, let only those proxies reach the admin's pod ([Keeping a team's sandboxes safe](#keeping-a-teams-sandboxes-safe)) |
 | `admin.resources`, `.nodeSelector`, `.tolerations` | 96Mi request / 256Mi limit | `admin.resources: null` for no requests or limits (not `{}`: Helm merges an empty block with the defaults) |
+| `admin.podLabels` | `{}` | labels of your own on the admin's pod (operator and UI), for your NetworkPolicies to select it by, e.g. `{app: hardcode-admin}`. Only on the pod: its Deployment and Service keep selecting it by `app.kubernetes.io/name`, `/instance` and `/component`, which the chart won't let you set here. The pods the operator creates for profiles don't get them |
 | `imagePullSecrets` | `[]` | for the admin image |
 | `profileDefaults.image`, `.squidImage`, `.docker.image`, `.coredns.image` | `hardcode-vscode:latest`, `hardcode-squid:latest` (a released chart: the release's images on GHCR), `docker:29.9.2-dind-rootless`, `coredns/coredns:1.15.0` (each by digest) | images every profile uses unless its spec says otherwise. The last two are pinned by digest and Dependabot moves them (Docker's together with `images/docker`'s base, CoreDNS with `compose.yaml`'s), and the operator has no copy of its own: a profile whose Docker sidecar or CoreDNS has no image is reported with an error. The Docker sidecar here is still Docker's own image, so its containers and builds don't trust the proxy's CA by themselves (see below); HardCode's sidecar image, which Compose runs, comes to Kubernetes next |
 | `profileDefaults.imagePullPolicy`, `.imagePullSecrets` | `IfNotPresent`, `[]` | |

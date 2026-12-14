@@ -66,6 +66,11 @@ admin:
     limits: { memory: 256Mi }
   nodeSelector: {}
   tolerations: []
+  # Labels of your own on the admin's pod, for a NetworkPolicy of yours to
+  # select it by (e.g. { app: hardcode-admin }). Not the three
+  # app.kubernetes.io/ labels its Deployment and Service find it by
+  # (name, instance, component): the chart refuses those.
+  podLabels: {}
 imagePullSecrets: []
 
 # Defaults every Profile inherits unless its spec says otherwise.
