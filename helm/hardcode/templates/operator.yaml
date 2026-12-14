@@ -293,6 +293,16 @@ spec:
             {{- fail "profileDefaults.sharedAllowlist is text in the allowlist's own format, one entry a line (sharedAllowlist: |, then the lines)" }}
             {{- end }}
             {{- /*
+              What the operator is given: the profileDefaults as they are,
+              but for the shared list's github:OWNER/REPO lines, each
+              written as the repository's two entries
+              (hardcode.githubEntries), as a profile's are.
+            */}}
+            {{- $profileDefaults := deepCopy .Values.profileDefaults }}
+            {{- if $sharedAllowlist }}
+            {{- $_ := set $profileDefaults "sharedAllowlist" (include "hardcode.githubEntries" (dict "text" $sharedAllowlist "where" "profileDefaults.sharedAllowlist")) }}
+            {{- end }}
+            {{- /*
               Access options: named sets of Ingress annotations a profile
               picks by name. access has default and options, nothing else
               (a misspelt key would quietly leave every profile without
@@ -365,7 +375,7 @@ spec:
             {{- fail (printf "profileDefaults.access.default is %s, which isn't one of profileDefaults.access.options" $accessDefault) }}
             {{- end }}
             - name: PROFILE_DEFAULTS_JSON
-              value: {{ .Values.profileDefaults | toJson | quote }}
+              value: {{ $profileDefaults | toJson | quote }}
             {{- with .Values.admin.url }}
             {{- if not (regexMatch "^https?://[^/]" .) }}
             {{- fail "admin.url is the admin UI's address, starting with https://" }}

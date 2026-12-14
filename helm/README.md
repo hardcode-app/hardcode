@@ -104,7 +104,8 @@ Ingress, each one's status says why, and the admin UI tells admins
   as text), blocked traffic from its squid and CoreDNS pods with one-click
   allow, its forwards (a server in the sandbox at an address of its own;
   admins add and switch them), the VS Code URL and token, settings (image,
-  host, access option, volume size, Docker sidecar, suspend), delete.
+  host, access option, volume size, Docker sidecar, Secrets for its
+  environment, suspend), delete.
 - **Requests**: members' requests for allowlist entries, to approve or deny
   (emailed to every admin when `admin.smtp` is set).
 - **All allowlists** and **All forwards**: the entries and the forwards
@@ -155,7 +156,12 @@ name, `forwardHostTemplate` and `forwards` for forwards,
 options), `admin.declarative`, and `profiles[]` to create profiles with
 the chart: every key of an entry but `name` goes into the Profile's spec
 as it is given (any field of the CRD), and an empty or missing
-`allowlist` is the bundled one.
+`allowlist` is the bundled one. In a profile's `allowlist` and in
+`sharedAllowlist`, a `github:OWNER/REPO` line (read-only or `rw`) is
+one GitHub repository's two entries. A profile's `envFrom` names Secrets,
+each labelled `hardcode-app.github.io/profile: <name>`, whose keys become
+its VS Code container's environment
+([Secrets in a profile's environment](../docs/kubernetes.md#secrets-in-a-profiles-environment)).
 
 **Access options** decide who may reach each profile through your
 Ingress controller, without HardCode ever handling an address: each is a

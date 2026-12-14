@@ -400,6 +400,8 @@ def main(stage: Path) -> None:
             "access": "priya",
             # A forward of its own, and the shared storybook switched off.
             "forwards": [{"name": "django", "port": 9000}, {"name": "storybook", "enabled": False}],
+            # Its tokens from a Secret labelled for it.
+            "envFrom": [{"secret": "team-a-dev"}],
         },
         "Ready",
         "",

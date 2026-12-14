@@ -238,6 +238,35 @@ spec:
                 env:
                   type: object
                   additionalProperties: { type: string }
+                # The pattern and maxLength are the admin's
+                # manifests.SECRET_NAME and SECRET_NAME_MAX; the admin's
+                # tests check both.
+                envFrom:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [secret]
+                  maxItems: 20
+                  description: >-
+                    Secrets in the profile's namespace whose keys become environment
+                    variables of the VS Code container, and of no other container (envFrom
+                    with a secretRef each). Only a Secret labelled
+                    hardcode-app.github.io/profile with the profile's name is used: for
+                    any other, or one that doesn't exist yet, the operator leaves the VS
+                    Code pod as it is (every other change of it waits), and the profile's
+                    status names the Secret and says why. A variable the
+                    container's env sets (the operator's, and spec.env) keeps that value; of
+                    two Secrets with the same key, the later wins. A change of this list
+                    restarts the VS Code pod; a change of a Secret's data reaches it at its
+                    next start. Only admins and the chart set it.
+                  items:
+                    type: object
+                    required: [secret]
+                    properties:
+                      secret:
+                        type: string
+                        description: The Secret's name.
+                        maxLength: 253
+                        pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
                 extraVolumes:
                   type: array
                   items: { type: object, x-kubernetes-preserve-unknown-fields: true }

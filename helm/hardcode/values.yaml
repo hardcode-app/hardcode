@@ -115,13 +115,18 @@ profileDefaults:
   # admins' shared list (All allowlists, the ConfigMap hardcode-shared,
   # ignored while admin.declarative is true), then its own. A profile
   # switches one of these off with an "off <entry>" line in its own
-  # allowlist, as it does one HardCode provides. The operator checks each
-  # line with the proxy's rules: a line that isn't an entry is left out
-  # (never given to the proxy) and said in every profile's status, and
-  # "off" and "lan" lines here are ignored, as they belong to a profile.
+  # allowlist, as it does one HardCode provides. A github:OWNER/REPO line,
+  # read-only or rw, is that GitHub repository's two entries (git's
+  # address for it and GitHub's API for it), as `hardcode allow` writes
+  # them; one that isn't a repository fails the release. The operator
+  # checks each other line with the proxy's rules: a line that isn't an
+  # entry is left out (never given to the proxy) and said in every
+  # profile's status, and "off" and "lan" lines here are ignored, as they
+  # belong to a profile.
   # sharedAllowlist: |
   #   registry.example.com
   #   git.example.com/our-team   rw
+  #   github:our-org/shared-tool
   sharedAllowlist: ""
   upstreamDNS: /etc/resolv.conf
   home: { size: 20Gi, storageClass: "" }
@@ -328,16 +333,27 @@ profileDefaults:
 # unless admin.declarative is true). Every key of an entry but name goes
 # into the Profile's spec as it is given: any field of a Profile's spec
 # (see the CRD, crds/profiles.hardcode-app.github.io.yaml), such as user,
-# home, shared, docker, resources, dockerResources, env, extraVolumes,
-# extraVolumeMounts, networkPolicy, imagePullSecrets, clientRanges or
-# access, and the API server checks them against the CRD as Helm applies
-# them. A key the chart leaves out is the profile's default.
+# home, shared, docker, resources, dockerResources, env, envFrom,
+# extraVolumes, extraVolumeMounts, networkPolicy, imagePullSecrets,
+# clientRanges or access, and the API server checks them against the CRD
+# as Helm applies them. A key the chart leaves out is the profile's
+# default.
 # allowlist: the profile's own part (its own entries, and "off <entry>" for
 # provided ones it switches off); empty or left out means the bundled one
 # (files/allowlist.txt, the template's); pass the repo's with
-# --set-file profiles[0].allowlist=template/allowlist.txt. The
-# operator adds the entries HardCode provides to the profile's languages,
-# and profileDefaults.sharedAllowlist.
+# --set-file profiles[0].allowlist=template/allowlist.txt. A
+# github:OWNER/REPO line, read-only or rw, is written into the Profile as
+# that GitHub repository's two entries, as `hardcode allow` writes them
+# ("off github:OWNER/REPO" as their two off lines); one that isn't a
+# repository fails the release. The operator adds the entries HardCode
+# provides to the profile's languages, and profileDefaults.sharedAllowlist.
+# envFrom: Secrets in the release's namespace whose keys become the VS Code
+# container's environment, e.g. [{secret: ryan-dev}], for tokens and keys
+# that shouldn't be in these values. Each must carry the label
+# hardcode-app.github.io/profile: <the profile's name>; for any other, or
+# one that doesn't exist yet, the operator leaves the VS Code pod as it is
+# and the profile's status says why. A change of a Secret's values reaches
+# the container at its next start.
 # languages: left out means profileDefaults.languages (or all of them); an
 # empty list means none.
 # extensions: VS Code extensions of the profile's own (publisher.name).
@@ -359,4 +375,5 @@ profiles: []
 #    vscodeHost: ""
 #    access: ""             # e.g. developers, from profileDefaults.access.options
 #    forwards: []           # e.g. [{name: django, port: 9000}]
+#    envFrom: []            # e.g. [{secret: default-dev}], labelled for the profile
 #    suspended: false

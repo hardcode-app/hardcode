@@ -329,5 +329,50 @@ class DryRunTests(unittest.TestCase):
         self.assertNotIn("dryRun", self.create()["url"])
 
 
+class MetadataTests(unittest.TestCase):
+    """
+    An object's metadata alone (get_metadata), as the operator reads the
+    Secrets a profile's spec.envFrom names: PartialObjectMetadata is asked
+    for, and whatever else a server sends is dropped.
+    """
+
+    SECRET = "/api/v1/namespaces/ns/secrets/p-dev"
+
+    def get_metadata(self, status: int, body: bytes) -> tuple[dict, object]:
+        """
+        What the request asked for, and what get_metadata gave, when the
+        API server answers with *status* and *body*.
+        """
+        client = K8s(env={"K8S_API": "http://127.0.0.1:8001", "K8S_NAMESPACE": "ns"})
+        seen: dict = {}
+
+        def answer(request, **_):
+            seen["accept"] = request.get_header("Accept")
+            seen["method"] = request.get_method()
+            response = FakeResponse(request, seen)
+            response.status = status
+            response.read = lambda: body
+            return response
+
+        with mock.patch("urllib.request.urlopen", side_effect=answer):
+            return seen, client.get_metadata(self.SECRET)
+
+    def test_only_the_metadata_is_asked_for(self):
+        body = b'{"kind": "PartialObjectMetadata", "metadata": {"name": "p-dev", "labels": {"a": "b"}}}'
+        seen, found = self.get_metadata(200, body)
+
+        self.assertEqual(seen["method"], "GET")
+        self.assertTrue(seen["accept"].startswith("application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"))
+        self.assertEqual(found, {"metadata": {"name": "p-dev", "labels": {"a": "b"}}})
+
+    def test_whatever_else_comes_is_dropped(self):
+        body = b'{"kind": "Secret", "metadata": {"name": "p-dev"}, "data": {"TOKEN": "c2VjcmV0"}}'
+
+        self.assertEqual(self.get_metadata(200, body)[1], {"metadata": {"name": "p-dev"}})
+
+    def test_none_for_a_missing_one(self):
+        self.assertIsNone(self.get_metadata(404, b'{"kind": "Status"}')[1])
+
+
 if __name__ == "__main__":
     unittest.main()

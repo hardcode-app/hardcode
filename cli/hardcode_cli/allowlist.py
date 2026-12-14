@@ -84,6 +84,21 @@ SHARED_SECTION = "Shared"
 # is: it stands for the repository's two entries (github_entries).
 _GITHUB_REPOSITORY = re.compile(r"^github:([a-z0-9](?:[a-z0-9-]{0,38}))/([a-z0-9._-]{1,100})$", re.IGNORECASE)
 
+# Why a github:OWNER/REPO can't be allowed, or a line of one written by hand
+# (expand_github) can't be read. The chart says the same as it renders one
+# (hardcode.githubEntries in helm/hardcode/templates/_helpers.tpl).
+GITHUB_ONE_REPOSITORY = "github: takes one repository, as OWNER/REPO in its address on GitHub"
+GITHUB_OVER_HTTPS = "github: is git and GitHub's API over HTTPS: read-only, or rw to push"
+GITHUB_FLAG = "github:OWNER/REPO takes rw after it, or nothing for read-only"
+GITHUB_OFF_FLAG = "off github:OWNER/REPO takes nothing after it"
+
+# What expand_github counts as space, around and between a line's words:
+# ASCII's alone, as the chart's Go regular expressions do (\s), so that the
+# two read every line alike. A comment is trimmed of any space, Unicode's
+# too, as format_entry writes it and the chart's trim does.
+_ASCII_SPACE = "\t\n\f\r "
+_ASCII_WORD = re.compile(r"[^\t\n\f\r ]+")
+
 
 class AllowlistError(ValueError):
     """
@@ -866,21 +881,105 @@ def github_entries(entry: str) -> Optional[list[str]]:
     The entries ``github:OWNER/REPO`` stands for: git's address for the
     repository (which ends in ``.git``), and GitHub's API for it. ``None``
     when *entry* isn't one.
+
+    A name of dots alone, before or after its ``.git``, is no repository:
+    as a path, ``.`` and ``..`` are what the proxy refuses.
     """
     if not entry.strip().lower().startswith("github:"):
         return None
 
     match = _GITHUB_REPOSITORY.match(entry.strip())
     if not match or match.group(2).strip(".") == "":
-        raise AllowlistError("github: takes one repository, as OWNER/REPO in its address on GitHub")
+        raise AllowlistError(GITHUB_ONE_REPOSITORY)
 
     owner, repository = match.groups()
     if repository.lower().endswith(".git"):
         repository = repository[: -len(".git")]
-    if not repository:
-        raise AllowlistError("github: takes one repository, as OWNER/REPO in its address on GitHub")
+    if repository in ("", ".", ".."):
+        raise AllowlistError(GITHUB_ONE_REPOSITORY)
 
     return [f"github.com/{owner}/{repository}.git", f"api.github.com/repos/{owner}/{repository}"]
+
+
+def allow_problem(entry: str, flag: str = "") -> Optional[str]:
+    """
+    Why ``allow`` would refuse *entry* with *flag*, as typed into a form or
+    on the command line, or ``None`` when it wouldn't: ``validate``'s rules,
+    and for ``github:OWNER/REPO`` its own (one repository, over HTTPS) and
+    those of the two entries it stands for.
+    """
+    try:
+        entries = github_entries(entry)
+    except AllowlistError as error:
+        return str(error)
+
+    if entries is None:
+        return validate(entry, flag)
+    if flag == "ssh":
+        return GITHUB_OVER_HTTPS
+
+    problems = [validate(one, flag) for one in entries]
+
+    return next((problem for problem in problems if problem), None)
+
+
+def expand_github(text: str) -> str:
+    """
+    *text*, an allowlist written by hand (a chart's values, the admin's
+    text editor), with each ``github:OWNER/REPO`` line, read-only or
+    ``rw``, written as the repository's two entries (``github_entries``)
+    with that access, and each ``off github:OWNER/REPO`` line as their two
+    ``off`` lines: what ``allow`` and ``switch`` write for it. Each keeps
+    the line's indentation and comment. Every other line is left as it is,
+    a commented-out ``github:`` line too, which is a comment.
+
+    ``AllowlistError`` for a ``github:`` line that isn't one repository,
+    read-only or ``rw`` (an ``off`` line takes nothing after it), naming
+    the line. The chart does the same as it renders its lists
+    (``hardcode.githubEntries`` in ``helm/hardcode/templates/_helpers.tpl``),
+    and ``tests/helm.py`` checks that the two agree. Spaces between and
+    before the words are ASCII's alone, as the chart's are: a line indented
+    with another space is left as it is, and is no entry. A comment is
+    trimmed of any space.
+    """
+    expanded = []
+
+    # Split on newlines alone, and joined again the same way, so that a
+    # text without a github: line comes back exactly as it was.
+    for line in text.split("\n"):
+        indent = line[: len(line) - len(line.lstrip(_ASCII_SPACE))]
+        body, _, comment = line[len(indent) :].partition("#")
+        words = _ASCII_WORD.findall(body)
+
+        off = len(words) > 1 and words[0] == OFF
+        if off:
+            words = words[1:]
+
+        # A comment, a blank line, or an entry of another kind.
+        if not words or not words[0].lower().startswith("github:"):
+            expanded.append(line)
+            continue
+
+        written = line.strip(_ASCII_SPACE)
+        flag = words[1] if len(words) > 1 else ""
+
+        if off and len(words) > 1:
+            raise AllowlistError(f"'{written}': {GITHUB_OFF_FLAG}")
+        if flag == "ssh":
+            raise AllowlistError(f"'{written}': {GITHUB_OVER_HTTPS}")
+        if len(words) > 2 or flag not in ("", "rw"):
+            raise AllowlistError(f"'{written}': {GITHUB_FLAG}")
+
+        try:
+            entries = github_entries(words[0])
+        except AllowlistError as error:
+            raise AllowlistError(f"'{written}': {error}") from error
+
+        prefix = f"{OFF} " if off else ""
+        for one in entries:
+            expanded.append(indent + format_entry(prefix + canonical(one), flag, comment.strip()))
+
+    return "\n".join(expanded)
 
 
 def _for_each_github_entry(text: str, entry: str, flag: str, edit) -> Optional[tuple[str, str]]:
@@ -897,7 +996,7 @@ def _for_each_github_entry(text: str, entry: str, flag: str, edit) -> Optional[t
         return None
 
     if flag == "ssh":
-        raise AllowlistError("github: is git and GitHub's API over HTTPS: read-only, or rw to push")
+        raise AllowlistError(GITHUB_OVER_HTTPS)
 
     messages = []
     for one in entries:

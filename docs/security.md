@@ -354,12 +354,38 @@ languages while the chart's `profileDefaults.languages` is empty.
   that an admin switched off needs the rights it opens.
   Taking something away is never held back.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
-  Docker sidecar, the volumes and extra mounts, the environment, the
-  network policy settings, the Ingress host, the access option and the
-  forwards. A member's
+  Docker sidecar, the volumes and extra mounts, the environment (and the
+  Secrets it is taken from), the network policy settings, the Ingress
+  host, the access option and the forwards. A member's
   own profiles, and their copies of them, get the chart's defaults for
   these, as many as their rights allow; a copy keeps its source's
   allowlist, read-write entries included, but not its forwards.
+- **A profile's environment takes only the Secrets labelled for it.** An admin, or the
+  chart, can give a profile's VS Code container environment variables from
+  Secrets in the namespace (`spec.envFrom`), so that a token or a key
+  isn't kept in the Profile. The operator uses a Secret only when it
+  carries the label `hardcode-app.github.io/profile` with that profile's
+  name, and never one of its own (the proxy CA's key, the VS Code token),
+  which carry that label too: whoever may write a profile's spec could
+  otherwise give the sandbox any Secret of the namespace, the admin's
+  accounts or another profile's. For any other, the VS Code pod is left as
+  it is, and the status names the Secret and why; so too for one that
+  doesn't exist yet, since Kubernetes reads a Secret as the container
+  starts, without asking anyone, and would read whatever is made under
+  that name later (the operator's own Secrets for a profile made later
+  among them). The label is the permission, so whoever may label Secrets
+  in the namespace decides what each profile may read. The operator asks
+  for the Secrets' metadata alone, never their data, and the admin UI and
+  API show their names, never a value. The check is the operator's, at
+  each pass: a Secret whose label is taken away later stays named in the
+  pod, read again at each restart, and so does one deleted, whatever is
+  made under its name next; so take one out of `envFrom` to stop a
+  profile reading it ([Kubernetes](kubernetes.md#secrets-in-a-profiles-environment)).
+  Its keys reach the VS Code container alone, and can't change the
+  variables HardCode sets there (the proxy, the token): Kubernetes gives
+  a container's `env` precedence over `envFrom`. The rule is `envFrom`'s:
+  `extraVolumes`, which only admins and the chart set too, mount what
+  they name as it is, a Secret of the namespace included.
 - **The cluster's shared list is an admin's.** Its entries and forwards
   (the ConfigMap `hardcode-shared`) reach every profile, those made later
   and members' included, so only an admin adds or removes them; a profile

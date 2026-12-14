@@ -596,10 +596,11 @@ def check_forwards(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
     )
 
 
-def check_members(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
+def check_members(suite: Suite, kubectl: Kubectl, api: AdminApi) -> AdminApi:
     """
     A member, given team-b: they see it and nothing else, and an entry they
-    ask for waits in the requests Secret until the admin approves it.
+    ask for waits in the requests Secret until the admin approves it. The
+    member's client, signed in, for the checks after.
     """
     rights = {"profiles": 1, "allowlist": "ask", "rw": False, "ssh": False, "lan": False}
     reply = api.call("POST", "/api/users", {"email": MEMBER_EMAIL, "password": MEMBER_PASSWORD, "rights": rights})
@@ -641,6 +642,8 @@ def check_members(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
 
     states = [request["state"] for request in member.call("GET", "/api/requests")["reply"]]
     suite.check("the member sees it approved", states == ["approved"], str(states))
+
+    return member
 
 
 def check_policies_enforced(suite: Suite, kubectl: Kubectl) -> None:
@@ -821,6 +824,68 @@ def check_docker_sidecar(suite: Suite, kubectl: Kubectl) -> None:
     kubectl("delete", "profile", DOCKER_PROFILE, "--wait=false")
 
 
+def check_env_from(suite: Suite, kubectl: Kubectl, api: AdminApi, member: AdminApi) -> None:
+    """
+    Secrets for team-b's VS Code container's environment (spec.envFrom),
+    given through the API: one labelled for team-b reaches the VS Code
+    container, and no other; one without the label leaves the
+    StatefulSet as it was, and the status says why. The operator reads
+    each Secret's metadata alone, as PartialObjectMetadata, which only a
+    real API server can show it does. Its *member*, signed in, can't set
+    them.
+    """
+    suite.section("Secrets for the VS Code container's environment")
+
+    label = "hardcode-app.github.io/profile"
+    created = [
+        kubectl("create", "secret", "generic", "team-b-dev", "--from-literal=E2E_SECRET=from-the-secret"),
+        kubectl("label", "secret", "team-b-dev", f"{label}=team-b"),
+        kubectl("create", "secret", "generic", "e2e-unlabelled", "--from-literal=E2E_SECRET=nobodys"),
+    ]
+    suite.require("the Secrets are made", all(output.ok for output in created), created[-1].text)
+
+    def secrets_of(container: str) -> str:
+        path = f'{{.spec.template.spec.containers[?(@.name=="{container}")].envFrom[*].secretRef.name}}'
+        return kubectl.field("sts/team-b-vscode", path)
+
+    reply = api.call("PATCH", "/api/profiles/team-b", {"envFrom": [{"secret": "team-b-dev"}]})
+    suite.check("an admin gives team-b its Secret", "error" not in reply, str(reply))
+    suite.check(
+        "...and the operator gives it to the VS Code container",
+        harness.wait_until(lambda: secrets_of("vscode") == "team-b-dev", 60, 2),
+        kubectl("get", "profile", "team-b", "-o", "jsonpath={.status.message}").text,
+    )
+    suite.check("...and not to the Docker sidecar", secrets_of("docker") == "", secrets_of("docker"))
+
+    template = kubectl.field("sts/team-b-vscode", "{.spec.template}")
+    reply = api.call("PATCH", "/api/profiles/team-b", {"envFrom": [{"secret": "e2e-unlabelled"}]})
+    suite.check("an admin names a Secret that isn't labelled for team-b", "error" not in reply, str(reply))
+
+    def refused() -> bool:
+        message = kubectl.field("profile/team-b", "{.status.message}")
+        return f"the Secret e2e-unlabelled isn't labelled {label}: team-b" in message
+
+    suite.check(
+        "...which the status says, by its name",
+        harness.wait_until(refused, 60, 2),
+        kubectl.field("profile/team-b", "{.status.message}"),
+    )
+    suite.check(
+        "...and the VS Code StatefulSet is left as it was",
+        kubectl.field("sts/team-b-vscode", "{.spec.template}") == template,
+    )
+
+    reply = member.call("PATCH", "/api/profiles/team-b", {"envFrom": []})
+    suite.check("a member can't change them", "only an admin can change envFrom" in str(reply), str(reply))
+
+    reply = api.call("PATCH", "/api/profiles/team-b", {"envFrom": []})
+    suite.check(
+        "taken away, the VS Code container has none",
+        harness.wait_until(lambda: secrets_of("vscode") == "", 60, 2),
+        str(reply),
+    )
+
+
 def check_suspend_and_delete(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
     suite.section("suspend and delete")
 
@@ -846,9 +911,10 @@ def run_checks(suite: Suite) -> None:
             check_reconciled(suite, kubectl)
             check_profiles_through_api(suite, kubectl, api)
             check_forwards(suite, kubectl, api)
-            check_members(suite, kubectl, api)
+            member = check_members(suite, kubectl, api)
             check_policies_enforced(suite, kubectl)
             check_docker_sidecar(suite, kubectl)
+            check_env_from(suite, kubectl, api, member)
             check_suspend_and_delete(suite, kubectl, api)
 
 

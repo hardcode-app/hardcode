@@ -1120,6 +1120,132 @@ def check_shared_allowlist(suite: Suite) -> None:
         )
 
 
+# github:OWNER/REPO lines as the chart's lists may have them, and lines
+# around them: each is given to the chart and to the CLI's expand_github,
+# which must agree on what it becomes, or both refuse it.
+GITHUB_LINES = [
+    "github:acme/tool",
+    "github:acme/tool rw",
+    "  GitHub:Acme/Tool.git   rw   # our tool",
+    "\tgithub:acme/tool\trw\t#\ttabs",
+    "github:acme/tool#no space",
+    "off github:acme/tool",
+    "off github:acme/tool   # not here",
+    "github:a-b-c/x_y.z-1",
+    "github:acme/.dotfiles",
+    "github:acme/....git",
+    "github:acme/tool.git.git",
+    "# github:acme/tool",
+    "#github:acme/tool rw",
+    "github.com/acme/tool.git    rw",
+    "off pypi.org",
+    "",
+    # Spaces are ASCII's alone, in both: another space before a line leaves
+    # it as it is, and one in a comment is the comment's.
+    "\u00a0github:acme/tool",
+    "\u2003github:acme/tool rw",
+    "github:acme/tool rw  # note\u00a0",
+    # Refused:
+    "github:acme",
+    "github:",
+    "github:acme/tool/more",
+    "github:-acme/tool",
+    "github:" + "a" * 40 + "/tool",
+    "github:acme/" + "x" * 101,
+    "github:acme/tool!",
+    "github:acme/.",
+    "github:acme/..",
+    "github:acme/...",
+    "github:acme/.git",
+    "github:acme/..git",
+    "github:acme/...git",
+    "github:acme/tool ssh",
+    "github:acme/tool ro",
+    "github:acme/tool rw more",
+    "off github:acme/tool rw",
+    "off github:acme/tool ssh",
+    "github:acme/tool\u00a0rw",
+    "github:acme/tool rw\u00a0",
+]
+
+
+def check_github_lines(suite: Suite) -> None:
+    """
+    github:OWNER/REPO lines in the chart's lists, a profile's allowlist and
+    profileDefaults.sharedAllowlist: the chart writes each as the
+    repository's two entries (hardcode.githubEntries), as the admin's text
+    editor does with the CLI's expand_github, which is the same rule
+    written in Python. Every line of GITHUB_LINES goes through both: the
+    same text, or both refuse it, the chart with the CLI's words and where
+    the line is.
+    """
+    sys.path[:0] = [str(ROOT / "cli")]
+    from hardcode_cli import allowlist
+
+    disagree = []
+    expanded_lines = []
+
+    # A line after each, as a YAML block (allowlist: |) keeps one newline
+    # at its end and no more.
+    for line in GITHUB_LINES:
+        text = f"pypi.org\n{line}\nexample.com\n"
+        try:
+            expected = allowlist.expand_github(text)
+            refusal = ""
+        except allowlist.AllowlistError as error:
+            expected = None
+            refusal = str(error)
+
+        profiles = json.dumps([{"name": "p", "allowlist": text}])
+        rendered, documents = profiles_rendered(options=("--set-json", f"profiles={profiles}"))
+
+        if expected is None:
+            said = f"profiles: p's allowlist: {refusal}"
+            if rendered.ok or said not in rendered.text:
+                disagree.append(f"{line!r}: the CLI refuses it ({refusal}); the chart: {rendered.text.strip()[-300:]}")
+            continue
+
+        expanded_lines.append(line)
+        got = documents[0]["spec"]["allowlist"] if rendered.ok else rendered.text.strip()[-300:]
+        if got != expected:
+            disagree.append(f"{line!r}: the CLI writes {expected!r}; the chart {got!r}")
+
+    suite.check(
+        f"a profile's allowlist: the chart and the CLI agree on all {len(GITHUB_LINES)} lines",
+        not disagree,
+        "\n".join(disagree),
+    )
+
+    # The shared list: the lines both take, together, as the operator is
+    # given them; and one that isn't one repository fails the release.
+    shared = "".join(f"{line}\n" for line in expanded_lines)
+    rendered, documents = render_admin(options=("--set-json", f"profileDefaults.sharedAllowlist={json.dumps(shared)}"))
+    given = profile_defaults(documents).get("sharedAllowlist") if rendered.ok else rendered.text
+    suite.check(
+        "the chart's shared list: the operator is given what the CLI writes",
+        given == allowlist.expand_github(shared),
+        f"{given!r}\n{allowlist.expand_github(shared)!r}",
+    )
+
+    bad = "registry.example.com\ngithub:acme rw\n"
+    rendered, _ = render_admin(options=("--set-json", f"profileDefaults.sharedAllowlist={json.dumps(bad)}"))
+    suite.check(
+        "the chart's shared list: a github: line that isn't one repository fails the release, saying where",
+        not rendered.ok
+        and "profileDefaults.sharedAllowlist: 'github:acme rw': github: takes one repository" in rendered.text,
+        rendered.text,
+    )
+
+    # A profile's allowlist is read line by line: anything but text is
+    # refused, saying what it should be.
+    rendered, _ = profiles_rendered(options=("--set-json", 'profiles=[{"name": "p", "allowlist": ["x"]}]'))
+    suite.check(
+        "a profile's allowlist that isn't text is refused",
+        not rendered.ok and "profiles: p's allowlist is text in the allowlist's own format" in rendered.text,
+        rendered.text,
+    )
+
+
 # A chart profile with every field of a Profile's spec: the values the
 # sample-maker (spec_sample) can't make from the CRD's schema alone, by
 # field. A string with a pattern needs one here, as does a list of them, so
@@ -1134,6 +1260,7 @@ SPEC_SAMPLES = {
     "resources": {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {"memory": "12Gi"}},
     "dockerResources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "6Gi"}},
     "env": {"EDITOR": "vim", "TEAM": "a"},
+    "envFrom": [{"secret": "team-a-dev"}, {"secret": "team-a.tokens"}],
     "extraVolumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "team-a-data"}}],
     "extraVolumeMounts": [{"name": "data", "mountPath": "/data"}],
 }
@@ -1329,6 +1456,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("a chart profile's spec, as given")
     check_profile_passthrough(suite)
+
+    suite.section("github:OWNER/REPO in the chart's lists")
+    check_github_lines(suite)
 
 
 if __name__ == "__main__":

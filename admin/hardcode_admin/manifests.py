@@ -157,6 +157,13 @@ CRD_WITHOUT_ACCESS = (
     "apply the chart's CRD with kubectl apply -f crds/"
 )
 
+# What the admin says when the cluster's Profile CRD dropped the Secrets an
+# admin gave a profile's environment.
+CRD_WITHOUT_ENV_FROM = (
+    "the cluster's Profile CRD is older than this chart (it has no spec.envFrom): "
+    "apply the chart's CRD with kubectl apply -f crds/"
+)
+
 # What a profile's status and the admin say of a profile the deployment
 # doesn't define, while it defines the profiles (declarative mode): one
 # made in the admin UI or with kubectl, before or besides the chart.
@@ -164,6 +171,39 @@ NOT_IN_DEPLOYMENT = (
     "not in the deployment's values: it was made outside the chart's profiles[]; "
     "add it there, or delete it with kubectl"
 )
+
+# A Secret's name, as a profile's spec.envFrom names one: a DNS subdomain,
+# up to 253 characters, as Kubernetes names Secrets. The CRD has the same
+# rule.
+SECRET_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+SECRET_NAME_MAX = 253
+
+# Why the operator leaves a profile's VS Code pod as it is, said once after
+# the Secrets of its spec.envFrom it may not use.
+ENV_FROM_HELD = (
+    "the VS Code pod is left as it is, and every other change of it waits, "
+    "until each exists, labelled for this profile, or is taken out of envFrom"
+)
+
+# What a held profile's status adds while a new VS Code token waits with
+# everything else.
+TOKEN_HELD = "the new VS Code token waits too: VS Code keeps the one it has"
+
+
+@dataclass(frozen=True)
+class SecretCheck:
+    """
+    What the operator found of one Secret a profile's spec.envFrom names
+    (``secret``): ``state`` ``ok``, ``missing`` or ``refused`` (the profile
+    may not use it), and ``reason``, the words its status says them in
+    (``""`` for ``ok``). Either of the last two leaves the VS Code pod as
+    it is.
+    """
+
+    secret: str
+    state: str
+    reason: str = ""
+
 
 # Squid's private networks to stay out of, unless the chart says otherwise:
 # RFC 1918, shared address space, link-local (cloud metadata) and loopback.
@@ -1078,6 +1118,82 @@ def effective_packages(spec: dict) -> list[str]:
     return list(dict.fromkeys(name for name in named if packages.PACKAGE_NAME.match(name)))
 
 
+def is_secret_name(name: Any) -> bool:
+    """
+    Whether *name* is a Secret's name (``SECRET_NAME``, ``SECRET_NAME_MAX``).
+    """
+    return isinstance(name, str) and len(name) <= SECRET_NAME_MAX and bool(SECRET_NAME.match(name))
+
+
+def env_from_secrets(spec: dict) -> list[str]:
+    """
+    The Secrets a profile's VS Code container takes environment variables
+    from (``spec.envFrom``, each ``{secret: <name>}``), by name, in their
+    order and without repeats. Anything else is left out, as the CRD
+    refuses it.
+    """
+    listed = spec.get("envFrom") or []
+    if not isinstance(listed, list):
+        return []
+
+    named = [item.get("secret") for item in listed if isinstance(item, dict)]
+
+    return list(dict.fromkeys(name for name in named if is_secret_name(name)))
+
+
+def check_env_from_secret(profile_name: str, secret: str, found: Optional[dict]) -> SecretCheck:
+    """
+    Whether the profile *profile_name* may take its VS Code container's
+    environment from the Secret *secret*, whose metadata alone
+    (``K8s.get_metadata``'s; ``None`` while there is no such Secret) is
+    *found*. Its data is never read for this.
+
+    It may when the Secret carries the label ``LABEL_PROFILE`` with the
+    profile's name: whoever may write a profile's spec.envFrom (an admin,
+    the chart) could otherwise give the sandbox any Secret of the
+    namespace, the admin's accounts or another profile's token. Never one
+    of the operator's own (``MANAGED_BY``): they carry the profile's label
+    too, and one of them is the key of its proxy's CA.
+
+    A Secret that doesn't exist yet is ``missing``, and holds the pod as a
+    refused one does: Kubernetes reads a Secret as the container starts,
+    without asking anyone, so a pod given one that doesn't exist would
+    start with whatever is made under that name later (another profile's
+    token, as the operator makes it), labelled or not.
+    """
+    if found is None:
+        reason = f"the Secret {secret} doesn't exist yet: make it with the label {LABEL_PROFILE}: {profile_name}"
+        return SecretCheck(secret, "missing", reason)
+
+    labels = (found.get("metadata") or {}).get("labels") or {}
+    marked = labels.get(LABEL_PROFILE)
+
+    if labels.get(MANAGED_BY) == OPERATOR:
+        reason = f"the Secret {secret} is one of the operator's own, which no profile takes its environment from"
+    elif marked is None:
+        reason = f"the Secret {secret} isn't labelled {LABEL_PROFILE}: {profile_name}"
+    elif marked != profile_name:
+        reason = f"the Secret {secret} is labelled for the profile {marked}, not this one"
+    else:
+        return SecretCheck(secret, "ok")
+
+    return SecretCheck(secret, "refused", reason)
+
+
+def env_from_report(checks: list[SecretCheck]) -> list[str]:
+    """
+    What a profile's status says of its spec.envFrom (*checks*, one per
+    Secret), as errors: the Secrets that don't exist yet and those it may
+    not use, which leave its VS Code pod as it is, in one sentence;
+    nothing when it may use them all.
+    """
+    held = [check.reason for check in checks if check.state != "ok"]
+    if not held:
+        return []
+
+    return [f"envFrom: {'; '.join(held)}: {ENV_FROM_HELD}"]
+
+
 def lan_settings(defaults: Optional[dict] = None) -> dict:
     """
     Whether this cluster lets a profile's names reach an address on its
@@ -1170,6 +1286,9 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
 
     ``docker.pruneHours`` is the profile's, else the chart's (``prune_hours``).
 
+    ``envFrom`` names the Secrets the VS Code container takes environment
+    variables from (``env_from_secrets``): names only, never their data.
+
     ``vscodeHost`` is the host its Ingress gets, from the chart's template
     when there is one (``vscode_host``), and ``vscodeHostNote`` what its
     status says about that. ``forwards`` are its forwards
@@ -1258,6 +1377,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "chownVolumesResources": resources("chownVolumesResources", CHOWN_RESOURCES),
         "seedHomeResources": resources("seedHomeResources", SEED_RESOURCES),
         "env": spec.get("env") or {},
+        "envFrom": env_from_secrets(spec),
         "extraVolumes": spec.get("extraVolumes") or [],
         "extraVolumeMounts": spec.get("extraVolumeMounts") or [],
         "vscodeHost": vscode_host_name,
@@ -1775,13 +1895,27 @@ def _vscode_env(build: _Build) -> list[dict]:
 
 
 def _vscode_container(build: _Build) -> dict:
+    """
+    The VS Code container. With Secrets in the profile's spec.envFrom, it
+    takes each one's keys as environment variables (``envFrom``), it alone
+    of the pod's and the profile's containers. Kubernetes gives ``env``
+    precedence over ``envFrom``: a variable the operator sets (the proxy,
+    the token) or the profile's own ``env`` sets keeps that value whatever
+    a Secret has, and of two Secrets with the same key, the later wins.
+    Without any, the key isn't there, and the pod is as it was.
+    """
     spec = build.spec
+
+    env_from = {}
+    if spec["envFrom"]:
+        env_from = {"envFrom": [{"secretRef": {"name": secret}} for secret in spec["envFrom"]]}
 
     return {
         "name": "vscode",
         "image": spec["image"],
         "imagePullPolicy": spec["imagePullPolicy"],
         "ports": [{"name": "vscode", "containerPort": 8000}],
+        **env_from,
         "env": _vscode_env(build),
         # NET_RAW goes: no raw sockets, so no crafting packets past the proxy.
         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000, "capabilities": {"drop": ["NET_RAW"]}},

@@ -211,7 +211,7 @@ def edit_allowlist(text: str, op: str, entry: str, flag: str, chart: str = "") -
         return edit(text, entry, flag)
 
     if flag == "ssh":
-        raise allowlist.AllowlistError("github: is git and GitHub's API over HTTPS: read-only, or rw to push")
+        raise allowlist.AllowlistError(allowlist.GITHUB_OVER_HTTPS)
 
     messages = []
     for one in entries:

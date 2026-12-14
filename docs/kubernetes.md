@@ -333,7 +333,12 @@ next pass (a minute at most), the operator brings every profile's
 allowlist up to the new version's entries and logs what changed.
 
 A CRD older than the chart drops the fields it doesn't know as a profile
-is written, `spec.access` among them, and a profile meant for a narrow
+is written. Of `spec.envFrom`, the admin says so as an admin saves it
+(`the cluster's Profile CRD is older than this chart (it has no
+spec.envFrom)`), and the VS Code container goes without the Secrets until
+the CRD is applied and they are given again; the chart's `profiles[]`
+are written by Helm, which says nothing, so apply the CRD before a
+release whose profiles have `envFrom`. Of `spec.access`, a profile meant for a narrow
 [access option](#who-may-reach-a-profile-access-options) would quietly
 get the default. So while the chart has access options, the operator
 checks the installed CRD as it starts and at every pass: it asks the API
@@ -455,6 +460,78 @@ To make the chart's values the only source of every profile:
 4. **Delete the cluster's shared list**, if there is one: it is ignored
    anyway (`kubectl -n hardcode delete configmap hardcode-shared`).
 
+## Secrets in a profile's environment
+
+A profile's VS Code container can take environment variables from
+Kubernetes Secrets: a Vault token, an SSH private key, an API key. A
+profile's `env` holds plain values in the Profile itself, readable by
+anything that can read Profiles (and, from the chart's values, kept in the
+Helm release); `envFrom` names Secrets instead, and the values stay in
+them.
+
+1. Make the Secret in the release's namespace, labelled for the profile:
+
+   ```sh
+   kubectl -n hardcode create secret generic ryan-dev \
+     --from-literal=VAULT_TOKEN=… --from-file=SSH_PRIVATE_KEY=id_ed25519
+   kubectl -n hardcode label secret ryan-dev hardcode-app.github.io/profile=ryan
+   ```
+
+2. Name it in the profile: in the chart's values,
+
+   ```yaml
+   profiles:
+     - name: ryan
+       envFrom:
+         - secret: ryan-dev
+   ```
+
+   or on the admin UI's **Settings** tab (**Environment from Secrets**),
+   or in `spec.envFrom` with `kubectl edit profile ryan`.
+
+Each key of the Secret becomes a variable of the VS Code container, and of
+no other container: not the Docker sidecar's, the proxy's or the DNS
+server's. Kubernetes gives a container's own `env` precedence over
+`envFrom`, so a variable HardCode sets (the proxy, the VS Code token, the
+CA bundle) or the profile's `env` sets keeps that value; of two Secrets
+with the same key, the one named later wins.
+
+- **Only Secrets labelled for the profile.** The operator uses a Secret
+  only when it carries the label `hardcode-app.github.io/profile` with the
+  profile's name, and never one of its own (the proxy CA's, the VS Code
+  token's), which carry that label too. For any other, such as the
+  admin's accounts, another profile's Secret or one without the label, it
+  leaves the VS Code pod as it is, and every other change of it waits (a
+  new image, a new token: VS Code keeps the one it has, and the status
+  says so), until the Secret is labelled or taken out of `envFrom`. The
+  status says which and why: `envFrom: the Secret vault isn't labelled
+  hardcode-app.github.io/profile: ryan: the VS Code pod is left as it is
+  …`, in `Error`. The rest of the profile, its allowlist say, is still
+  applied, and a suspended profile is still stopped; one resumed stays
+  stopped until then.
+- **A Secret that doesn't exist yet** holds the pod the same way, and the
+  status says so (`the Secret ryan-dev doesn't exist yet: make it with the
+  label …`). Kubernetes reads a Secret as the container starts, without
+  asking anyone, so a pod that named one before it existed would start
+  with whatever is made under that name later, labelled or not: another
+  profile's token, as the operator makes it, say.
+- **The operator looks again at every pass**, within a minute: a Secret
+  made, or labelled, is given to the pod then.
+- **A change of `envFrom` restarts the VS Code pod.** A change of a
+  Secret's values doesn't: the container gets them at its next start (a
+  change that restarts the pod, a new token, a restart of its own), as
+  Kubernetes gives Secrets to `envFrom`.
+- **To stop a profile using a Secret**, take it out of `envFrom`. Taking
+  the label away leaves the VS Code pod as it is, the Secret still named
+  in it, and a container that restarts reads it again; so does deleting
+  the Secret, and a container that restarts then reads whatever is made
+  under its name next, labelled or not.
+- **Only admins and the chart set it.** Members see the Secrets' names on
+  the Settings tab, never their values: neither the admin UI nor its API
+  reads a Secret for this, and the operator reads their metadata alone.
+  In declarative mode it comes through `profiles[]`, like every other
+  field.
+
 ## Keeping a team's sandboxes safe
 
 Everything in [Staying safe](staying-safe.md) applies to each sandbox.
@@ -483,6 +560,11 @@ On a cluster, also:
   annotations by name. One that names an option the chart doesn't have
   gets no Ingress at all, never the default's
   ([access options](#who-may-reach-a-profile-access-options)).
+- **Put a profile's secrets in Secrets labelled for it** (`spec.envFrom`),
+  not in its `env`, which anything that can read Profiles reads. The
+  label is the permission: whoever may label Secrets in the namespace
+  decides what each profile may read, so label a Secret for the one
+  profile that needs it ([Secrets in a profile's environment](#secrets-in-a-profiles-environment)).
 - **Define the profiles in code** (`admin.declarative: true`) when the
   chart is deployed from infrastructure code: nothing but the chart's
   values can then change a profile, or what every profile has
@@ -553,7 +635,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.image`, `.squidImage`, `.docker.image`, `.coredns.image` | `hardcode-vscode:latest`, `hardcode-squid:latest` (a released chart: the release's images on GHCR), `docker:29.9.2-dind-rootless`, `coredns/coredns:1.15.0` (each by digest) | images every profile uses unless its spec says otherwise. The last two are pinned by digest and Dependabot moves them (Docker's together with `images/docker`'s base, CoreDNS with `compose.yaml`'s), and the operator has no copy of its own: a profile whose Docker sidecar or CoreDNS has no image is reported with an error. The Docker sidecar here is still Docker's own image, so its containers and builds don't trust the proxy's CA by themselves (see below); HardCode's sidecar image, which Compose runs, comes to Kubernetes next |
 | `profileDefaults.imagePullPolicy`, `.imagePullSecrets` | `IfNotPresent`, `[]` | |
 | `profileDefaults.languages` | `[]` (all of them) | the languages and tools of a profile that doesn't list its own (`spec.languages`); see [Languages on Kubernetes](#languages-on-kubernetes) |
-| `profileDefaults.sharedAllowlist` | empty | allowlist entries every profile has, those made later too, in the allowlist's own form (a `\|` block): after HardCode's entries and before the cluster's shared list and the profile's own. A profile switches one off with `off <entry>`. A line that isn't an entry is left out and said in every profile's status ([The cluster's shared list](#the-clusters-shared-list)) |
+| `profileDefaults.sharedAllowlist` | empty | allowlist entries every profile has, those made later too, in the allowlist's own form (a `\|` block): after HardCode's entries and before the cluster's shared list and the profile's own. A profile switches one off with `off <entry>`. A `github:OWNER/REPO` line, read-only or `rw`, is that repository's two entries, as `hardcode allow` writes them; one that isn't a repository fails at `helm` time. Any other line that isn't an entry is left out and said in every profile's status ([The cluster's shared list](#the-clusters-shared-list)) |
 | `profileDefaults.upstreamDNS` | `/etc/resolv.conf` | where allowlisted names resolve (the node's resolvers), or IPs |
 | `profileDefaults.home`, `.shared`, `.docker` | sizes 20Gi / 5Gi / 30Gi, default StorageClass; `docker.enabled: true`, `docker.privileged: true` | volumes and the Docker sidecar |
 | `profileDefaults.docker.pruneHours` | `24` | clean up unused Docker images and build cache after this many hours: every hour, each Docker sidecar removes the images no container uses (running or stopped) that were built or pulled longer ago than that, and the build cache unused that long (`docker image prune --all` and `docker builder prune --all`, `--filter until=<hours>h`). Never containers, volumes or networks. Nothing else removes them, and the daemon's volume would fill up. The one surprise: an image someone built and hasn't run for that long goes too, and is built again when next needed. A whole number from 1 to 8760; `0`, empty or `null`: never (anything else fails at `helm` time). A profile can set its own (`spec.docker.pruneHours`). Each run is logged in the sidecar's log (`[prune] …`), a failure too. A change restarts the VS Code pod of every profile that takes this one |
@@ -573,7 +655,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
 | `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (when it has none, its `ingressAnnotations`; `{}`: nothing) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
 | `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
-| `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists' |
+| `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists'. In it, a `github:OWNER/REPO` line, read-only or `rw`, is written into the Profile as that repository's two entries, `github.com/OWNER/REPO.git` and `api.github.com/repos/OWNER/REPO` (as `hardcode allow github:OWNER/REPO` writes them), and `off github:OWNER/REPO` as their two `off` lines; one that isn't a repository fails at `helm` time ([GitHub](github.md)) |
 
 ### A cluster without requests or limits
 
@@ -628,6 +710,8 @@ spec:
     - { name: django, port: 9000 }
     - { name: app, enabled: false } # one of the chart's or the cluster's, switched off here
   home: { size: 50Gi }
+  envFrom:
+    - secret: team-a-dev          # labelled hardcode-app.github.io/profile: team-a
 ```
 
 | `spec.` field | Default | Meaning |
@@ -647,7 +731,8 @@ spec:
 | `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`, `docker.pruneHours`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar. `docker.pruneHours`: the profile's own hours for cleaning up unused Docker images and build cache (1 to 8760), `0` for never; unset, the chart's. The admin's Settings tab changes it |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
-| `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead |
+| `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead. Plain values, in the Profile itself: a secret belongs in `envFrom` |
+| `envFrom` | `[]` | Secrets in the namespace whose keys become environment variables of the VS Code container, and of no other container: `[{secret: team-a-dev}]`, up to 20, each once. Only a Secret labelled `hardcode-app.github.io/profile` with the profile's name is used, never one of the operator's own: for any other, or one that doesn't exist yet, the operator leaves the VS Code pod as it is, and the status names the Secret and why. A variable `env` or the operator sets keeps that value. A change restarts the VS Code pod; a change of a Secret's values reaches it at its next start ([Secrets in a profile's environment](#secrets-in-a-profiles-environment)). Only admins and the chart set it |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount`. The pod has no `fsGroup`, and `chown-volumes` leaves these alone: their files must be readable (and writable, where they should be) by uid 1000 by their own owner and mode, such as a Secret's or ConfigMap's default mode, 0644 |
 | `networkPolicy.enabled`, `.squidEgressCIDR`, `.squidEgressExcept` | `profileDefaults` | |
 
@@ -744,7 +829,10 @@ The chart has a list of entries of its own, `profileDefaults.sharedAllowlist`,
 in the same form, which changes only with the chart's values: every
 profile's proxy gets it under *Shared by the chart*, after HardCode's
 entries and before the ConfigMap's. A profile switches one of its entries
-off in the same way. The operator checks it with the proxy's own rules: a
+off in the same way. A `github:OWNER/REPO` line in it, read-only or `rw`,
+is that GitHub repository's two entries: the chart writes them as it
+renders, and fails on one that isn't a repository. The operator checks
+the list with the proxy's own rules: a
 line that isn't an entry is left out of every proxy's rules and said in
 every profile's status (`the chart's profileDefaults.sharedAllowlist: …`),
 and its `off` and `lan` lines are ignored, as they belong in a profile's
@@ -774,6 +862,12 @@ ConfigMap's, and what is wrong with any of them.
   Ingress, the forwards' Service or NetworkPolicies the profile no longer
   wants (host cleared, a forward gone, policies switched off, an access
   option the chart doesn't have).
+- For each Secret a profile's `spec.envFrom` names, it asks the API
+  server for the Secret's metadata alone (`PartialObjectMetadata`, never
+  its data) and checks its label, after making its own: one the profile
+  may not use, or one that doesn't exist yet, leaves the VS Code
+  StatefulSet unapplied, and the profile in `Error` saying why
+  ([Secrets in a profile's environment](#secrets-in-a-profiles-environment)).
 - It reads the cluster's shared list, the ConfigMap `hardcode-shared`, on
   every pass (never in declarative mode), so a change of it reaches every
   profile, those made later
@@ -900,8 +994,10 @@ CoreDNS may send DNS anywhere.
 The operator reads its service-account token from the projected file each
 time it is used, so the kubelet's rotation never leaves it with an expired
 credential. Its ServiceAccount has a namespaced Role: full access to
-`profiles` and `profiles/status`, `configmaps`, `secrets`, `services`,
-`deployments`, `statefulsets`, `networkpolicies`, `ingresses`; read access
+`profiles` and `profiles/status`, `configmaps`, `secrets` (its own; of
+those a profile's `envFrom` names, it asks for the metadata alone),
+`services`, `deployments`, `statefulsets`, `networkpolicies`,
+`ingresses`; read access
 to `pods` and `pods/log` (for the blocked-traffic view, and how far a VS
 Code container has got with its extensions); read and patch on
 `persistentvolumeclaims` (to grow volumes). Nothing cluster-wide: install

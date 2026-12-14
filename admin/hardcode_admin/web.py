@@ -127,6 +127,10 @@ MAX_PACKAGES = 200
 # Each is an Ingress of its own.
 MAX_FORWARDS = 20
 
+# The Secrets a profile's VS Code container takes its environment from, at
+# most: the CRD's maxItems on spec.envFrom.
+MAX_ENV_FROM = 20
+
 # The header the page's background refresh sends: such a request isn't
 # activity, so it doesn't hold off the session's idle timeout.
 POLL_HEADER = "X-HardCode-Poll"
@@ -216,6 +220,7 @@ EDITABLE_FIELDS = (
     "docker",
     "resources",
     "env",
+    "envFrom",
     "vscodeHost",
     "networkPolicy",
     "upstreamDNS",
@@ -229,6 +234,11 @@ EDITABLE_FIELDS = (
 # theirs in a profile's spec, and their name. A pod has no process limit per
 # container, so there is none to change.
 MEMORY_LIMITS = {"vscode": ("resources", "VS Code container"), "docker": ("dockerResources", "Docker sidecar")}
+
+# How a PATCH gives the VS Code container its environment from Secrets, and
+# what a Secret's name is, as the refusals say.
+ENV_FROM_SHAPE = "envFrom is a list of {secret: <name>}, a Secret in this namespace each"
+SECRET_NAME_RULE = "a-z, 0-9, - and ., up to 253 characters, starting and ending with a letter or digit"
 
 # What a member may change with PATCH /api/profiles/<name> on a profile of
 # theirs; everything else in EDITABLE_FIELDS, the memory limits and the
@@ -1027,6 +1037,21 @@ class AdminApi:
         if wanted and kept != wanted:
             raise HttpError(500, f"access: {manifests.CRD_WITHOUT_ACCESS}; the profile was written without it")
 
+    @staticmethod
+    def check_env_from_kept(asked: dict, written: dict) -> None:
+        """
+        Refuse (500) a write that gave a profile Secrets for its VS Code
+        container's environment (*asked*'s ``envFrom``) the API server
+        didn't keep (*written*): its Profile CRD is older than the chart,
+        and drops spec.envFrom, so the container would quietly go without
+        them.
+        """
+        wanted = asked.get("envFrom")
+        kept = (written.get("spec") or {}).get("envFrom")
+
+        if wanted and kept != wanted:
+            raise HttpError(500, f"envFrom: {manifests.CRD_WITHOUT_ENV_FROM}; the profile was written without it")
+
     def access_option_name(self, value: object) -> Optional[str]:
         """
         An access option's name from a request, as an admin picks it: one
@@ -1131,8 +1156,9 @@ class AdminApi:
         if flag not in allowlist.FLAGS:
             raise HttpError(400, "flag must be rw, ssh or nothing")
 
+        # github:OWNER/REPO is taken too: allow writes its two entries.
         if op == "add":
-            problem = allowlist.validate(entry, flag)
+            problem = allowlist.allow_problem(entry, flag)
             if problem:
                 raise HttpError(400, problem)
 
@@ -1316,13 +1342,60 @@ class AdminApi:
         if isinstance(docker, dict) and "pruneHours" in docker:
             docker["pruneHours"] = self.prune_hours(docker["pruneHours"])
 
+        # The Secrets the VS Code container takes its environment from, by
+        # name: the operator checks each one's label, and nothing here
+        # reads them.
+        if "envFrom" in spec:
+            spec["envFrom"] = self.env_from(spec["envFrom"])
+
+        # The whole allowlist, as the text editor sends it: a github:OWNER/REPO
+        # line is written as its two entries, as the form's Add writes them.
         if "allowlist" in spec:
-            spec["allowlist"] = _with_newline(str(spec["allowlist"] or ""))
+            try:
+                spec["allowlist"] = allowlist.expand_github(_with_newline(str(spec["allowlist"] or "")))
+            except allowlist.AllowlistError as error:
+                raise HttpError(400, f"invalid entry: {error}") from error
+
             invalid = next((entry for entry in allowlist.parse(spec["allowlist"]) if entry.invalid), None)
             if invalid:
                 raise HttpError(400, f"invalid entry: {invalid.entry}")
 
         return spec
+
+    @staticmethod
+    def env_from(value: object) -> Optional[list[dict]]:
+        """
+        The Secrets a PATCH gives the VS Code container its environment
+        from (``envFrom``), as the spec has them: a list of ``{secret:
+        <name>}``, each a Secret's name, and each once; ``None``, which
+        takes the field away, for an empty list or ``None``. 400 for
+        anything else.
+
+        The Secrets aren't looked at here, let alone read: the operator
+        checks each one's label (``manifests.check_env_from_secret``) by
+        its metadata alone.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise HttpError(400, ENV_FROM_SHAPE)
+        if len(value) > MAX_ENV_FROM:
+            raise HttpError(400, f"envFrom: at most {MAX_ENV_FROM} Secrets")
+
+        names: list[str] = []
+        for item in value:
+            if not isinstance(item, dict) or set(item) != {"secret"}:
+                raise HttpError(400, ENV_FROM_SHAPE)
+
+            name = item["secret"]
+            if not manifests.is_secret_name(name):
+                raise HttpError(400, f"envFrom: {json.dumps(name)} isn't a Secret's name: {SECRET_NAME_RULE}")
+            if name in names:
+                raise HttpError(400, f"envFrom names the Secret {name} twice")
+
+            names.append(name)
+
+        return [{"secret": name} for name in names] or None
 
     @staticmethod
     def memory_limits_asked(data: dict) -> dict:
@@ -2107,7 +2180,8 @@ class AdminApi:
         An admin may give it an ``owner``, an account's email, and an
         ``access`` option (``access_option_name``); a copy never takes its
         source's, so that an empty choice is the chart's default, as the
-        dialog says. A member's is their own,
+        dialog says, nor its ``envFrom``, whose Secrets are labelled for the
+        source alone. A member's is their own,
         and only as many as their rights allow; they copy only their own
         profiles, and only what they may set themselves (``MEMBER_COPIED``),
         and can't give it an image, a host, an owner or an access option.
@@ -2184,6 +2258,10 @@ class AdminApi:
                 spec.pop("vscodeToken", None)
                 spec.pop("owner", None)
                 spec.pop("access", None)
+
+                # Nor its source's Secrets: each is labelled for one
+                # profile, and the copy could use none of them.
+                spec.pop("envFrom", None)
 
             if source and not admin:
                 source_spec = source.get("spec") or {}
@@ -2288,7 +2366,9 @@ class AdminApi:
         empty: nobody's) and an ``access`` option (``access_option_name``;
         empty: the chart's default), and change the VS Code container's and
         the Docker sidecar's memory limits (``memoryLimit``:
-        ``memory_limit_patch``). A member may change only ``MEMBER_EDITABLE``.
+        ``memory_limit_patch``), and the Secrets it takes environment
+        variables from (``envFrom``: ``env_from``). A member may change only
+        ``MEMBER_EDITABLE``.
         """
         user = self.require("full")
         self.own_profile(user, name)
@@ -2326,6 +2406,7 @@ class AdminApi:
             try:
                 updated = self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, {"spec": patch}))
                 self.check_access_kept(patch, updated)
+                self.check_env_from_kept(patch, updated)
                 restarts = manifests.restarts(profile, updated, self.defaults)
                 return self.respond({**self.summarise(updated), **self.restarting(restarts, updated)})
             except ApiError as error:

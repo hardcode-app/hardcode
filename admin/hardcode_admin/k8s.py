@@ -21,6 +21,12 @@ from typing import Any, Callable, Optional
 # Where the kubelet mounts a pod's service account credentials.
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
+# What get_metadata asks the API server for: an object's metadata alone, as
+# PartialObjectMetadata, never its body (a Secret's data). Plain JSON after
+# it is what a server that can't answer that way sends instead, which
+# get_metadata then cuts down to the metadata itself.
+METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json"
+
 # The most of a container's log one read returns. The sandbox writes what
 # squid logs just by making requests; the kubelet rotates logs at 10 MiB by
 # default, so this only cuts in on a node that keeps more.
@@ -125,8 +131,8 @@ class K8s:
         self._token = value
         self.token_file = None
 
-    def _headers(self) -> dict:
-        headers = {"Accept": "application/json"}
+    def _headers(self, accept: str = "application/json") -> dict:
+        headers = {"Accept": accept}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
@@ -143,16 +149,19 @@ class K8s:
         query: Optional[dict] = None,
         raw: bool = False,
         timeout: float = 30,
+        accept: str = "application/json",
     ) -> tuple[int, Any]:
         """
         Send a request and return the status and the body: parsed as JSON,
-        or the text as it came with *raw* (or when it isn't JSON).
+        or the text as it came with *raw* (or when it isn't JSON). *accept*
+        is the answer's form asked for (``METADATA_ONLY`` for an object's
+        metadata alone).
         """
         url = self.base + path
         if query:
             url += "?" + urllib.parse.urlencode({key: value for key, value in query.items() if value is not None})
 
-        headers = self._headers()
+        headers = self._headers(accept)
         data = None
         if body is not None:
             data = (body if isinstance(body, str) else json.dumps(body)).encode()
@@ -198,6 +207,25 @@ class K8s:
             raise self._error(status, body, f"GET {path}")
 
         return body
+
+    def get_metadata(self, path: str) -> Optional[dict]:
+        """
+        One object's metadata alone (its name, labels, annotations, owners),
+        as ``{"metadata": ...}``, or ``None`` when it doesn't exist: the API
+        server is asked for PartialObjectMetadata, so that a Secret's data
+        never reaches the admin. Should a server send the whole object
+        anyway, all but its metadata is dropped here, before anything reads
+        it.
+        """
+        status, body = self.request("GET", path, accept=METADATA_ONLY)
+
+        if status == 404:
+            return None
+        if status >= 300:
+            raise self._error(status, body, f"GET {path}")
+
+        metadata = body.get("metadata") if isinstance(body, dict) else None
+        return {"metadata": metadata or {}}
 
     def list(self, path: str, query: Optional[dict] = None) -> list[dict]:
         """

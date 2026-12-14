@@ -65,6 +65,10 @@ class FakeK8s:
     for a deletion. ``refuse`` maps a kind to the
     status its applies fail with.
 
+    Every whole object read is recorded in ``reads`` (its path), and
+    every metadata-only read (``get_metadata``) in ``metadata_reads``: a
+    test can tell that a Secret's data was never asked for.
+
     ``profile_crd_lacks`` names the fields of a Profile's spec the
     installed CRD doesn't have (an older one's): the fake drops them from a
     Profile created or patched, as the API server prunes them. A create
@@ -82,6 +86,8 @@ class FakeK8s:
         self.applied: list[str] = []
         self.deleted: list[str] = []
         self.patched: list[str] = []
+        self.reads: list[str] = []
+        self.metadata_reads: list[str] = []
         self.before_patch = None
         self.before_delete = None
         self.refuse: dict[str, int] = {}
@@ -106,7 +112,19 @@ class FakeK8s:
         return f"uid-{self._uids}"
 
     def get(self, path: str):
+        self.reads.append(path)
         return copy.deepcopy(self.store.get(path))
+
+    def get_metadata(self, path: str):
+        """
+        An object's metadata alone, as ``{"metadata": ...}``, or ``None``:
+        what the real client asks the API server for as
+        PartialObjectMetadata.
+        """
+        self.metadata_reads.append(path)
+        stored = self.store.get(path)
+
+        return {"metadata": copy.deepcopy(stored["metadata"])} if stored else None
 
     def list(self, path: str, query: dict | None = None) -> list[dict]:
         """

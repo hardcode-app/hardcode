@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hardcode_admin import approvals, totp
+from hardcode_admin import approvals, totp, web
 from hardcode_admin.auth import ADMIN, MEMBER, Users
 from hardcode_admin.mail import Mailer, SmtpSettings
 from hardcode_admin.web import REQUESTS_SECRET, SecretStore, create_app
@@ -171,6 +171,7 @@ class OwnProfilesTests(MemberTestCase):
             ("resources", {"limits": {"memory": "64Gi"}}),
             ("memoryLimit", {"vscode": "64Gi"}),
             ("env", {"X": "1"}),
+            ("envFrom", [{"secret": "mine-dev"}]),
             ("extraVolumes", []),
             ("allowlist", "example.com\n"),
             ("owner", ""),
@@ -889,6 +890,214 @@ class PeopleTests(MemberTestCase):
 
         self.assertEqual(self.admin.delete("/api/users/member%40example.com", headers=JSON).status_code, 200)
         self.assertEqual(self.admin.get("/api/profiles/mine").json["owner"], MEMBER_EMAIL)
+
+
+class EnvFromTests(MemberTestCase):
+    """
+    The Secrets a profile's VS Code container takes its environment from
+    (spec.envFrom): an admin's to set, by name, and a member's to see by
+    name. Neither the API nor the page ever reads a Secret for them.
+    """
+
+    SECRETS = "/api/v1/namespaces/test/secrets"
+
+    def setUp(self):
+        super().setUp()
+
+        # A Secret labelled for the profile, with a value nobody here may see.
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "mine-dev", "labels": {"hardcode-app.github.io/profile": "mine"}},
+            "data": {"VAULT_TOKEN": "cy52ZXJ5LXNlY3JldA=="},
+        }
+        self.k8s.create(self.SECRETS, secret)
+
+    def test_an_admin_sets_them(self):
+        # That a change restarts VS Code is RestartsTests' (it needs the
+        # chart's pinned images, which these tests' defaults don't have).
+        self.profile("mine")
+
+        response = self.admin.patch("/api/profiles/mine", json={"envFrom": [{"secret": "mine-dev"}]})
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.stored_spec("mine")["envFrom"], [{"secret": "mine-dev"}])
+
+        # An empty list, or none, takes them away.
+        for nothing in ([], None):
+            self.admin.patch("/api/profiles/mine", json={"envFrom": [{"secret": "mine-dev"}]})
+            taken = self.admin.patch("/api/profiles/mine", json={"envFrom": nothing})
+            self.assertEqual(taken.status_code, 200)
+            self.assertNotIn("envFrom", self.stored_spec("mine"), nothing)
+
+    def test_a_member_sees_the_names_and_cant_set_them(self):
+        member = self.member()
+        self.profile("mine", owner=MEMBER_EMAIL)
+        self.admin.patch("/api/profiles/mine", json={"envFrom": [{"secret": "mine-dev"}]})
+
+        refused = member.patch("/api/profiles/mine", json={"envFrom": []})
+        self.assertEqual(refused.status_code, 403)
+        self.assertIn("only an admin can change envFrom", refused.json["error"])
+        self.assertEqual(self.stored_spec("mine")["envFrom"], [{"secret": "mine-dev"}])
+
+        shown = member.get("/api/profiles/mine").json
+        self.assertEqual(shown["spec"]["envFrom"], [{"secret": "mine-dev"}])
+        self.assertEqual(shown["spec"]["effective"]["envFrom"], ["mine-dev"])
+
+    def test_the_api_never_reads_a_secret(self):
+        member = self.member()
+        self.profile("mine", owner=MEMBER_EMAIL)
+        self.admin.patch("/api/profiles/mine", json={"envFrom": [{"secret": "mine-dev"}]})
+
+        pages = [
+            self.admin.get("/api/profiles/mine"),
+            self.admin.get("/api/profiles"),
+            member.get("/api/profiles/mine"),
+            member.get("/api/profiles"),
+        ]
+
+        secret = f"{self.SECRETS}/mine-dev"
+        self.assertNotIn(secret, self.k8s.reads + self.k8s.metadata_reads)
+        for page in pages:
+            self.assertEqual(page.status_code, 200)
+            self.assertNotIn("c52ZXJ5", page.get_data(as_text=True), "its value, encoded or not, is never there")
+            self.assertNotIn("very-secret", page.get_data(as_text=True))
+
+    def test_only_secrets_names_once_each(self):
+        self.profile("mine")
+
+        cases = {
+            "not a list": {"secret": "mine-dev"},
+            "a name alone": ["mine-dev"],
+            "another key": [{"secret": "mine-dev", "prefix": "X_"}],
+            "not a name": [{"secret": "Mine_Dev"}],
+            "too long": [{"secret": "x" * 254}],
+            "a number": [{"secret": 7}],
+            "twice": [{"secret": "mine-dev"}, {"secret": "mine-dev"}],
+            "too many": [{"secret": f"mine-{number}"} for number in range(web.MAX_ENV_FROM + 1)],
+        }
+
+        for case, value in cases.items():
+            with self.subTest(case=case):
+                response = self.admin.patch("/api/profiles/mine", json={"envFrom": value})
+                self.assertEqual(response.status_code, 400, response.json)
+                self.assertIn("envFrom", response.json["error"])
+
+        self.assertNotIn("envFrom", self.stored_spec("mine"))
+
+    def test_a_crd_that_drops_them_is_said(self):
+        # Helm doesn't upgrade a CRD: an older one prunes spec.envFrom as
+        # the profile is written, and the container would go without.
+        self.profile("mine")
+        self.k8s.profile_crd_lacks = {"envFrom"}
+
+        response = self.admin.patch("/api/profiles/mine", json={"envFrom": [{"secret": "mine-dev"}]})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("it has no spec.envFrom", response.json["error"])
+        self.assertIn("kubectl apply -f crds/", response.json["error"])
+
+    def test_a_copy_takes_none_of_its_sources(self):
+        self.profile("mine")
+        self.admin.patch("/api/profiles/mine", json={"envFrom": [{"secret": "mine-dev"}], "env": {"X": "1"}})
+
+        copied = self.admin.post("/api/profiles", json={"name": "copy", "from": "mine"})
+
+        self.assertEqual(copied.status_code, 201)
+        self.assertNotIn("envFrom", self.stored_spec("copy"), "each Secret is labelled for one profile")
+        self.assertEqual(self.stored_spec("copy")["env"], {"X": "1"})
+
+
+class GithubRepositoryTests(MemberTestCase):
+    """
+    github:OWNER/REPO in the admin: the Allowlist tab's form, a member's
+    edit and request, All allowlists, and the text editor all take it, and
+    write the repository's two entries.
+    """
+
+    ENTRIES = ["github.com/acme/tool.git", "api.github.com/repos/acme/tool"]
+
+    def flags(self, name):
+        """
+        Each of the repository's entries in *name*'s own allowlist, with
+        its flag.
+        """
+        entries = self.admin.get(f"/api/profiles/{name}").json["allowlist"]
+        return {entry["entry"]: entry["flag"] for entry in entries if entry["entry"] in self.ENTRIES}
+
+    def test_an_admin_adds_one(self):
+        self.profile("mine")
+
+        response = self.allowlist(self.admin, "mine", op="add", entry="github:Acme/Tool", flag="rw")
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.flags("mine"), {entry: "rw" for entry in self.ENTRIES})
+        self.assertNotIn("github:", self.stored_spec("mine")["allowlist"], "never written as it is")
+
+    def test_one_that_isnt_one_repository_is_refused(self):
+        self.profile("mine")
+
+        for entry, flag, words in [
+            ("github:acme", "rw", "one repository, as OWNER/REPO"),
+            ("github:acme/tool/more", "", "one repository, as OWNER/REPO"),
+            ("github:acme/..", "", "one repository, as OWNER/REPO"),
+            ("github:acme/tool", "ssh", "over HTTPS"),
+        ]:
+            with self.subTest(entry=entry, flag=flag):
+                response = self.allowlist(self.admin, "mine", op="add", entry=entry, flag=flag)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(words, response.json["error"])
+
+    def test_a_member_with_the_rights_adds_one(self):
+        member = self.member(allowlist="edit", rw=True)
+        self.profile("mine", owner=MEMBER_EMAIL)
+
+        response = self.allowlist(member, "mine", op="add", entry="github:acme/tool", flag="rw")
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.flags("mine"), {entry: "rw" for entry in self.ENTRIES})
+
+    def test_a_member_asks_and_an_approval_writes_both(self):
+        member = self.member(allowlist="ask")
+        self.profile("mine", owner=MEMBER_EMAIL)
+
+        asked = self.allowlist(member, "mine", op="add", entry="github:acme/tool", flag="", reason="our tool")
+        self.assertEqual(asked.status_code, 202, asked.json)
+        self.assertEqual(self.flags("mine"), {})
+
+        approved = self.admin.post(f"/api/requests/{asked.json['request']['id']}/approve", json={})
+        self.assertEqual(approved.status_code, 200, approved.json)
+        self.assertEqual(self.flags("mine"), {entry: "" for entry in self.ENTRIES})
+
+    def test_all_allowlists_takes_one(self):
+        response = self.admin.post("/api/shared/allowlist", json={"op": "add", "entry": "github:acme/tool"})
+
+        self.assertEqual(response.status_code, 200, response.json)
+        listed = self.admin.get("/api/shared").json["allowlist"]
+        self.assertEqual([entry["entry"] for entry in listed], self.ENTRIES)
+
+    def test_the_text_editor_writes_its_two_entries(self):
+        self.profile("mine")
+        text = "example.com\ngithub:acme/tool rw   # our tool\noff github:acme/shared\n"
+
+        response = self.admin.patch("/api/profiles/mine", json={"allowlist": text})
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(
+            self.own_lines("mine"),
+            [
+                "example.com",
+                "github.com/acme/tool.git    rw     # our tool",
+                "api.github.com/repos/acme/tool rw  # our tool",
+                "off github.com/acme/shared.git",
+                "off api.github.com/repos/acme/shared",
+            ],
+        )
+
+        refused = self.admin.patch("/api/profiles/mine", json={"allowlist": "github:acme rw\n"})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("'github:acme rw': github: takes one repository", refused.json["error"])
+        self.assertIn("github.com/acme/tool.git", self.stored_spec("mine")["allowlist"], "left as it was")
 
 
 class NoMailTests(unittest.TestCase):

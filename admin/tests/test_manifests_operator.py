@@ -2602,12 +2602,288 @@ class RestartsTests(unittest.TestCase):
     def test_packages_restart_vscode(self):
         self.assertEqual(manifests.restarts(self.before, self.after(packages=["jq"]), self.defaults), ["vscode"])
 
+    def test_secrets_for_the_environment_restart_vscode(self):
+        secrets = self.after(envFrom=[{"secret": "p5-dev"}])
+
+        self.assertEqual(manifests.restarts(self.before, secrets, self.defaults), ["vscode"])
+        self.assertEqual(manifests.restarts(secrets, self.before, self.defaults), ["vscode"], "and taking them away")
+
     def test_suspending_and_nothing_restart_nothing(self):
         self.assertEqual(manifests.restarts(self.before, self.after(suspended=True), self.defaults), [])
         self.assertEqual(manifests.restarts(self.before, profile("p5"), self.defaults), [])
 
     def test_nothing_is_said_without_the_charts_images(self):
         self.assertEqual(manifests.restarts(self.before, self.after(packages=["jq"]), {"image": "img:1"}), [])
+
+
+class EnvFromRenderTests(unittest.TestCase):
+    """
+    spec.envFrom: Secrets whose keys become the VS Code container's
+    environment, and no other container's.
+    """
+
+    CTX = {"dnsClusterIP": "10.96.0.5", "caCert": "CERT", "allowlistHash": "h", "tokenHash": "t"}
+
+    def containers(self, spec):
+        """
+        Every container of a profile with *spec*, by (workload, container).
+        """
+        return containers_of(manifests.render(profile("p", spec), chart_defaults(), self.CTX))
+
+    def test_only_the_vscode_container_takes_the_secrets(self):
+        containers = self.containers({"envFrom": [{"secret": "p-dev"}, {"secret": "p-tokens"}]})
+
+        self.assertEqual(
+            containers[("p-vscode", "vscode")]["envFrom"],
+            [{"secretRef": {"name": "p-dev"}}, {"secretRef": {"name": "p-tokens"}}],
+            "in the profile's order: of two with the same key, the later wins",
+        )
+
+        others = [key for key, container in containers.items() if "envFrom" in container and key[1] != "vscode"]
+        self.assertEqual(others, [], "not Docker, squid, CoreDNS or any init container")
+        self.assertIn(("p-vscode", "docker"), containers)
+        self.assertIn(("p-squid", "squid"), containers)
+        self.assertIn(("p-coredns", "coredns"), containers)
+
+    def test_the_containers_own_environment_still_wins(self):
+        # Kubernetes gives env precedence over envFrom: the operator's
+        # variables and the profile's own keep their values.
+        vscode = self.containers({"envFrom": [{"secret": "p-dev"}], "env": {"EDITOR": "vim"}})[("p-vscode", "vscode")]
+
+        self.assertEqual(env_of(vscode)["EDITOR"], "vim")
+        self.assertIn("HTTPS_PROXY", env_of(vscode))
+        self.assertEqual(vscode["envFrom"], [{"secretRef": {"name": "p-dev"}}])
+
+    def test_without_secrets_the_container_is_as_it_was(self):
+        for spec in ({}, {"envFrom": []}, {"envFrom": None}):
+            with self.subTest(spec=spec):
+                self.assertNotIn("envFrom", self.containers(spec)[("p-vscode", "vscode")])
+
+    def test_names_only_once_and_only_names(self):
+        listed = [
+            {"secret": "a"},
+            {"secret": "a"},
+            {"secret": "Not_A_Name"},
+            {"secret": "x" * 254},
+            {"secret": 7},
+            "b",
+            {"other": "c"},
+            {"secret": "b.c-d"},
+        ]
+
+        self.assertEqual(manifests.env_from_secrets({"envFrom": listed}), ["a", "b.c-d"])
+        self.assertEqual(manifests.env_from_secrets({"envFrom": "a"}), [])
+        self.assertEqual(manifests.effective_spec(profile("p", {"envFrom": listed}))["envFrom"], ["a", "b.c-d"])
+
+
+class EnvFromOperatorTests(unittest.TestCase):
+    """
+    The operator's check of each Secret a profile's spec.envFrom names: it
+    must exist, be labelled for the profile, by the label the operator
+    gives its own objects, and not be one of the operator's own. Anything
+    else leaves the VS Code pod as it is, and says why. Only the Secrets'
+    metadata is read.
+    """
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.operator = Operator(self.k8s, chart_defaults({"image": "img:1"}))
+        self.k8s.create(PROFILES, profile("p3"))
+
+    def secret(self, name, labels=None):
+        """
+        A Secret of the namespace, with a value no test may ever see.
+        """
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": name, "labels": labels or {}},
+            "data": {"VAULT_TOKEN": base64.b64encode(b"s.very-secret").decode()},
+        }
+        self.k8s.create(SECRETS, secret)
+
+    def reconcile_with(self, envfrom, **spec):
+        """
+        Give p3 *envfrom* (and *spec*), reconcile it, and return its status.
+        """
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"envFrom": envfrom, **spec}})
+        return self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+    def vscode(self):
+        return pod_spec(self.k8s.get(STS))["containers"][0]
+
+    def test_a_secret_labelled_for_the_profile_is_used(self):
+        self.secret("p3-dev", {manifests.LABEL_PROFILE: "p3"})
+
+        status = self.reconcile_with([{"secret": "p3-dev"}])
+
+        self.assertEqual(self.vscode()["envFrom"], [{"secretRef": {"name": "p3-dev"}}])
+        self.assertNotEqual(status["phase"], "Error")
+        self.assertNotIn("envFrom", status["message"])
+
+    def test_only_the_secrets_metadata_is_read(self):
+        self.secret("p3-dev", {manifests.LABEL_PROFILE: "p3"})
+        self.reconcile_with([{"secret": "p3-dev"}])
+
+        self.assertIn(f"{SECRETS}/p3-dev", self.k8s.metadata_reads)
+        self.assertNotIn(f"{SECRETS}/p3-dev", self.k8s.reads, "never the Secret itself, with its data")
+        self.assertNotIn("very-secret", str(self.k8s.get(f"{PROFILES}/p3")["status"]))
+
+    def held(self, secret, labels, because):
+        """
+        p3 running without Secrets, then given *secret* (labelled *labels*,
+        or missing with None): its VS Code StatefulSet is left exactly as it
+        was, the rest is applied, and its status says *because*.
+        """
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+        before = self.k8s.get(STS)
+        if labels is not None:
+            self.secret(secret, labels)
+
+        # An allowlist change at the same time is still applied.
+        status = self.reconcile_with([{"secret": secret}], allowlist="pypi.org\nexample.com\n")
+
+        self.assertEqual(self.k8s.get(STS), before, "the VS Code pod is left as it is")
+        self.assertIn("example.com", self.k8s.get(f"{CONFIGMAPS}/p3-allowlist")["data"]["allowlist.txt"])
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn(f"envFrom: {because}", status["message"])
+        self.assertIn(manifests.ENV_FROM_HELD, status["message"])
+
+    def test_a_secret_without_the_label_is_refused(self):
+        self.held("vault", {}, f"the Secret vault isn't labelled {manifests.LABEL_PROFILE}: p3")
+
+    def test_another_profiles_secret_is_refused(self):
+        self.held(
+            "p4-dev",
+            {manifests.LABEL_PROFILE: "p4"},
+            "the Secret p4-dev is labelled for the profile p4, not this one",
+        )
+
+    def test_the_operators_own_secrets_are_refused(self):
+        # The proxy CA's key and the token carry the profile's label too.
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+        own = self.k8s.get(f"{SECRETS}/p3-proxy-ca")["metadata"]["labels"]
+        self.assertEqual(own[manifests.LABEL_PROFILE], "p3")
+
+        for name in ("p3-proxy-ca", "p3-vscode-token"):
+            with self.subTest(secret=name):
+                before = self.k8s.get(STS)
+                status = self.reconcile_with([{"secret": name}])
+
+                self.assertEqual(self.k8s.get(STS), before)
+                self.assertEqual(status["phase"], "Error")
+                self.assertIn(f"the Secret {name} is one of the operator's own", status["message"])
+
+    def test_one_refused_holds_the_others_too(self):
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+        before = self.k8s.get(STS)
+        self.secret("p3-dev", {manifests.LABEL_PROFILE: "p3"})
+        self.secret("hardcode-admin-users", {"app.kubernetes.io/name": "hardcode-admin"})
+
+        status = self.reconcile_with([{"secret": "p3-dev"}, {"secret": "hardcode-admin-users"}])
+
+        self.assertEqual(self.k8s.get(STS), before)
+        self.assertIn("the Secret hardcode-admin-users isn't labelled", status["message"])
+        self.assertNotIn("the Secret p3-dev", status["message"], "only the ones it may not use are named")
+
+    def test_a_new_profile_with_a_refused_secret_gets_no_vscode_pod(self):
+        self.secret("vault")
+        status = self.reconcile_with([{"secret": "vault"}])
+
+        self.assertIsNone(self.k8s.get(STS))
+        self.assertTrue(self.k8s.get(f"{DEPLOYMENTS}/p3-squid"), "the rest of it is made")
+        self.assertEqual(status["phase"], "Error")
+
+    def test_a_missing_secret_holds_the_pod_until_it_is_made_labelled(self):
+        # Kubernetes would read whatever is made under the name later,
+        # labelled or not: the pod waits here instead.
+        self.held(
+            "p3-later",
+            None,
+            f"the Secret p3-later doesn't exist yet: make it with the label {manifests.LABEL_PROFILE}: p3",
+        )
+
+        self.secret("p3-later", {manifests.LABEL_PROFILE: "p3"})
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+        self.assertEqual(self.vscode()["envFrom"], [{"secretRef": {"name": "p3-later"}}])
+        self.assertNotIn("envFrom", status["message"])
+
+    def test_a_new_profile_never_gets_its_own_operators_secrets(self):
+        # Named before the operator makes them: missing on the first pass,
+        # the operator's own on every one after.
+        envfrom = [{"secret": "n1-proxy-ca"}, {"secret": "n1-vscode-token"}]
+        self.k8s.create(PROFILES, profile("n1", {"envFrom": envfrom}))
+
+        for attempt in range(2):
+            status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/n1"))
+
+            self.assertIsNone(self.k8s.get(f"{STATEFULSETS}/n1-vscode"), attempt)
+            self.assertEqual(status["phase"], "Error")
+            self.assertIn("the Secret n1-proxy-ca is one of the operator's own", status["message"])
+            self.assertIn("the Secret n1-vscode-token is one of the operator's own", status["message"])
+
+    def test_another_profiles_token_named_before_it_exists_never_reaches_the_pod(self):
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+        before = self.k8s.get(STS)
+
+        self.assertIn("doesn't exist yet", self.reconcile_with([{"secret": "p4-vscode-token"}])["message"])
+
+        self.k8s.create(PROFILES, profile("p4"))
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p4"))
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+        self.assertEqual(self.k8s.get(STS), before)
+        self.assertIn("the Secret p4-vscode-token is one of the operator's own", status["message"])
+
+    def test_a_new_token_waits_while_the_pod_is_held(self):
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+        self.secret("vault")
+        self.reconcile_with([{"secret": "vault"}])
+        before = self.k8s.get(STS)
+
+        asked = {"metadata": {"annotations": {manifests.ANNOTATION_TOKEN_ROTATED: "2026-12-14T10:00:00Z"}}}
+        self.k8s.merge_patch(f"{PROFILES}/p3", asked)
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+        self.assertEqual(self.k8s.get(STS), before, "VS Code keeps the token it has")
+        self.assertEqual(status["tokenRotatedAt"], "", "so the new one isn't recorded as given")
+        self.assertIn(manifests.TOKEN_HELD, status["message"])
+
+        # Labelled, the pod gets the Secret and the token together.
+        self.k8s.merge_patch(f"{SECRETS}/vault", {"metadata": {"labels": {manifests.LABEL_PROFILE: "p3"}}})
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+        self.assertEqual(status["tokenRotatedAt"], "2026-12-14T10:00:00Z")
+        self.assertNotEqual(self.k8s.get(STS)["spec"]["template"], before["spec"]["template"])
+        self.assertNotIn(manifests.TOKEN_HELD, status["message"])
+
+    def test_labelling_it_lets_it_through(self):
+        self.secret("vault")
+        self.assertEqual(self.reconcile_with([{"secret": "vault"}])["phase"], "Error")
+
+        self.k8s.merge_patch(f"{SECRETS}/vault", {"metadata": {"labels": {manifests.LABEL_PROFILE: "p3"}}})
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+        self.assertEqual(self.vscode()["envFrom"], [{"secretRef": {"name": "vault"}}])
+        self.assertNotIn("envFrom", status["message"])
+
+    def test_held_it_still_suspends(self):
+        self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+        self.assertEqual(self.k8s.get(STS)["spec"]["replicas"], 1)
+        template = self.k8s.get(STS)["spec"]["template"]
+        self.secret("vault")
+
+        status = self.reconcile_with([{"secret": "vault"}], suspended=True)
+
+        self.assertEqual(self.k8s.get(STS)["spec"]["replicas"], 0, "no pod gives nothing away")
+        self.assertEqual(self.k8s.get(STS)["spec"]["template"], template, "and nothing else of it changes")
+        self.assertIn("vscode scaled to 0", status["message"])
+
+        # Resumed while still held, it stays stopped: the pod is left as it is.
+        status = self.reconcile_with([{"secret": "vault"}], suspended=False)
+        self.assertEqual(self.k8s.get(STS)["spec"]["replicas"], 0)
+        self.assertEqual(status["phase"], "Error")
 
 
 class ChangeHoldTests(unittest.TestCase):

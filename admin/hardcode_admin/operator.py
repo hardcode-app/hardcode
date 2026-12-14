@@ -774,6 +774,18 @@ class Operator:
         ca_cert = self._proxy_ca(profile, names)
         token = self._vscode_token(profile, names, spec)
 
+        # The Secrets the VS Code container takes its environment from
+        # (spec.envFrom), by their metadata alone, once the operator's own
+        # exist (they are never one of them). One the profile may not use,
+        # or one that doesn't exist yet, leaves its VS Code pod as it is:
+        # its StatefulSet isn't applied, whatever else changed, until each
+        # exists, labelled for it, or is taken out. A new token waits too.
+        secret_checks = self.check_env_from(profile, spec)
+        hold_vscode = any(check.state != "ok" for check in secret_checks)
+        errors += manifests.env_from_report(secret_checks)
+        if hold_vscode and _token_asked(profile):
+            errors.append(manifests.TOKEN_HELD)
+
         # The DNS Service's address goes into the VS Code container's dnsConfig, so it is
         # looked up first. An existing StatefulSet's claim templates are kept
         # as they are, since they can't change.
@@ -795,6 +807,7 @@ class Operator:
             "existingClaims": (statefulset or {}).get("spec", {}).get("volumeClaimTemplates"),
             "takenHosts": self.taken_hosts(profile, spec, defaults, ingresses),
             "vscodeHostTaken": manifests.vscode_host_taken(profile, defaults, ingresses),
+            "vscodeHeld": hold_vscode,
         }
         objects = manifests.render(profile, defaults, ctx)
 
@@ -807,8 +820,16 @@ class Operator:
             objects = manifests.render(profile, defaults, ctx)
 
         for obj in objects:
-            if obj["kind"] != "Ingress":
-                self.k8s.apply(manifests.path_for(obj), obj)
+            if obj["kind"] == "Ingress":
+                continue
+            if hold_vscode and obj["kind"] == "StatefulSet":
+                continue
+
+            self.k8s.apply(manifests.path_for(obj), obj)
+
+        # Held, a suspended profile is still stopped: no pod gives nothing away.
+        if hold_vscode and spec["suspended"]:
+            self.stop_held(profile, names, statefulset)
 
         # The Ingresses last, and each on its own: the API may refuse one for
         # reasons of its own (a host name it doesn't like), and that mustn't
@@ -857,6 +878,39 @@ class Operator:
         self.set_status(name, status, previous=profile.get("status"))
 
         return status
+
+    def check_env_from(self, profile: dict, spec: dict) -> list[manifests.SecretCheck]:
+        """
+        What the operator finds of each Secret the profile's spec.envFrom
+        names (its effective *spec*'s ``envFrom``), as
+        ``manifests.check_env_from_secret`` says it. Only their metadata is
+        asked for (``K8s.get_metadata``): their data never reaches the
+        operator.
+        """
+        name = profile["metadata"]["name"]
+        namespace = profile["metadata"]["namespace"]
+        checks = []
+
+        for secret in spec["envFrom"]:
+            found = self.k8s.get_metadata(f"/api/v1/namespaces/{namespace}/secrets/{secret}")
+            checks.append(manifests.check_env_from_secret(name, secret, found))
+
+        return checks
+
+    def stop_held(self, profile: dict, names: manifests.Names, statefulset: Optional[dict]) -> None:
+        """
+        Scale the VS Code StatefulSet of a suspended profile to 0 while its
+        spec.envFrom names a Secret it may not use, when the StatefulSet
+        isn't already: the rest of it is left as it was (``reconcile``).
+        """
+        if not statefulset or (statefulset.get("spec") or {}).get("replicas") == 0:
+            return
+
+        namespace = profile["metadata"]["namespace"]
+        path = f"/apis/apps/v1/namespaces/{namespace}/statefulsets/{names.vscode}"
+
+        log.info("profile %s: suspended with its VS Code pod held: scaling it to 0", profile["metadata"]["name"])
+        self.k8s.merge_patch(path, {"spec": {"replicas": 0}})
 
     def shared_list(self, namespace: str) -> shared.Shared:
         """
@@ -1027,6 +1081,8 @@ class Operator:
         The profile's status, from its pods: Ready, Pending (and on what),
         Suspended, or Error when something it asked for couldn't be applied
         (*errors*). Its message ends with the *notes* and the *errors*.
+        With *ctx*'s ``vscodeHeld`` (its VS Code StatefulSet wasn't
+        applied), a new token asked for isn't recorded as given.
         """
         namespace = profile["metadata"]["namespace"]
         selector = f"{manifests.LABEL_PROFILE}={profile['metadata']['name']}"
@@ -1099,6 +1155,12 @@ class Operator:
         if errors:
             phase = "Error"
 
+        # A new token asked for is recorded once VS Code has it: not while
+        # its pod is held (reconcile), when it keeps the one it has.
+        rotated = _token_rotated(profile)
+        if ctx.get("vscodeHeld"):
+            rotated = (profile.get("status") or {}).get("tokenRotatedAt", "")
+
         return {
             "observedGeneration": profile["metadata"].get("generation"),
             "phase": phase,
@@ -1109,7 +1171,7 @@ class Operator:
             "tokenSecret": names.token,
             # The new token last asked for, which VS Code was given with
             # this reconcile.
-            "tokenRotatedAt": _token_rotated(profile),
+            "tokenRotatedAt": rotated,
         }
 
     def set_status(self, name: str, status: dict, previous: Optional[dict] = None) -> None:

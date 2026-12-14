@@ -17,6 +17,20 @@ for that repository only.
    Replace `OWNER/REPO` with the repository's owner and name, as they
    appear in its address on GitHub.
 
+   On Kubernetes, the admin UI's Allowlist tab takes `github:OWNER/REPO`
+   the same way, and so does a profile's allowlist in the chart's values,
+   as a line of its own:
+
+   ```yaml
+   profiles:
+     - name: ryan
+       allowlist: |
+         github:OWNER/REPO   rw
+   ```
+
+   Either way, the profile gets the repository's two entries:
+   `github.com/OWNER/REPO.git` and `api.github.com/repos/OWNER/REPO`.
+
 2. **Give the sandbox a token.** In the sandbox's terminal, run:
 
    ```sh

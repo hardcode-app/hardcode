@@ -703,6 +703,115 @@ class GithubRepositoryTests(unittest.TestCase):
         with self.assertRaisesRegex(AllowlistError, "over HTTPS"):
             allowlist.allow("", "github:me/app", "ssh", [])
 
+    def test_a_name_of_dots_is_no_repository(self):
+        # As a path, . and .. are what the proxy refuses: with or without
+        # the .git, a name of dots alone is said to be no repository.
+        for bad in ("github:me/.", "github:me/...", "github:me/..git", "github:me/...git"):
+            with self.assertRaisesRegex(AllowlistError, "one repository, as OWNER/REPO", msg=bad):
+                allowlist.github_entries(bad)
+
+        self.assertEqual(
+            allowlist.github_entries("github:me/.dotfiles"),
+            ["github.com/me/.dotfiles.git", "api.github.com/repos/me/.dotfiles"],
+        )
+
+    def test_a_typed_one_is_checked_as_allow_would(self):
+        cases = {
+            ("github:me/app", "rw"): None,
+            ("github:me/app", ""): None,
+            ("github:me", "rw"): allowlist.GITHUB_ONE_REPOSITORY,
+            ("github:me/app", "ssh"): allowlist.GITHUB_OVER_HTTPS,
+            ("github:me/app", "ro"): "unknown flag 'ro' (rw or ssh; read-only is the default)",
+            ("example.com", ""): None,
+            ("example.com:22", ""): "only ssh entries take a port",
+        }
+
+        for (entry, flag), problem in cases.items():
+            with self.subTest(entry=entry, flag=flag):
+                self.assertEqual(allowlist.allow_problem(entry, flag), problem)
+
+
+class ExpandGithubTests(unittest.TestCase):
+    """
+    ``github:OWNER/REPO`` lines in an allowlist written by hand (the chart's
+    values, the admin's text editor): each written as the repository's two
+    entries, as ``allow`` writes them. The chart does the same, and
+    tests/helm.py checks that the two agree.
+    """
+
+    def test_a_line_is_its_two_entries(self):
+        expanded = allowlist.expand_github("pypi.org\n  GitHub:Me/App.git rw   # our app\n")
+
+        self.assertEqual(
+            expanded,
+            "pypi.org\n"
+            "  github.com/me/app.git       rw     # our app\n"
+            "  api.github.com/repos/me/app rw     # our app\n",
+        )
+
+    def test_it_writes_what_allow_writes(self):
+        def entries(text):
+            return [(item.entry, item.flag, item.enabled, item.invalid) for item in allowlist.parse(text)]
+
+        for flag in ("", "rw"):
+            with self.subTest(flag=flag):
+                written, _ = allowlist.allow("", "github:me/app", flag, [])
+                line = f"github:me/app {flag}".strip()
+
+                self.assertEqual(entries(allowlist.expand_github(line + "\n")), entries(written))
+
+    def test_an_off_line_is_its_two_off_lines(self):
+        expanded = allowlist.expand_github("off github:acme/tool\n")
+        switched_off = [(item.entry, item.off_line, item.invalid) for item in allowlist.parse(expanded)]
+
+        self.assertEqual(
+            switched_off,
+            [("github.com/acme/tool.git", True, False), ("api.github.com/repos/acme/tool", True, False)],
+        )
+
+    def test_every_other_line_is_left_as_it_is(self):
+        lines = [
+            "# github:me/app is a comment",
+            "#github:me/app rw",
+            "pypi.org   rw",
+            "off pypi.org",
+            "",
+            "lan a.example.com 10.0.0.1",
+        ]
+        text = "\n".join(lines)
+
+        self.assertEqual(allowlist.expand_github(text), text, "comments, entries, and the last line's missing newline")
+        self.assertEqual(allowlist.expand_github(""), "")
+
+    def test_spaces_are_asciis_as_the_charts_are(self):
+        # Go's \s is ASCII's: the chart reads these lines so, and so does
+        # this. Indented with another space, a line is left as it is (and
+        # is no entry); another space between the words makes one word.
+        for line in ("\u00a0github:me/app", "\u2003github:me/app rw"):
+            with self.subTest(line=line):
+                self.assertEqual(allowlist.expand_github(line), line)
+
+        with self.assertRaisesRegex(AllowlistError, allowlist.GITHUB_ONE_REPOSITORY):
+            allowlist.expand_github("github:me/app\u00a0rw")
+
+    def test_one_that_isnt_one_repository_is_refused_naming_the_line(self):
+        cases = {
+            "github:me": allowlist.GITHUB_ONE_REPOSITORY,
+            "github:me/app/more rw": allowlist.GITHUB_ONE_REPOSITORY,
+            "github:me/.. rw": allowlist.GITHUB_ONE_REPOSITORY,
+            "github:me/app ssh": allowlist.GITHUB_OVER_HTTPS,
+            "github:me/app ro": allowlist.GITHUB_FLAG,
+            "github:me/app rw more": allowlist.GITHUB_FLAG,
+            "off github:me/app rw": allowlist.GITHUB_OFF_FLAG,
+        }
+
+        for line, problem in cases.items():
+            with self.subTest(line=line):
+                with self.assertRaises(AllowlistError) as raised:
+                    allowlist.expand_github(f"pypi.org\n  {line}  # why\n")
+
+                self.assertEqual(str(raised.exception), f"'{line}  # why': {problem}")
+
 
 class PinTests(unittest.TestCase):
     """

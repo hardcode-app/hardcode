@@ -834,7 +834,7 @@ function allowlistForm() {
   }
 
   return `<div class="card" style="margin-bottom:14px"><div class="form-row">
-        <div class="field grow"><label>Entry</label><input type="text" class="mono" id="al-entry" placeholder="example.com · .example.com · github.com/team · host:22 (ssh)" value="${esc(state.prefill)}"></div>
+        <div class="field grow"><label>Entry</label><input type="text" class="mono" id="al-entry" placeholder="example.com · .example.com · github.com/team · github:owner/repo · host:22 (ssh)" value="${esc(state.prefill)}"></div>
         <div class="field"><label>Access</label><select id="al-flag">${accessOptions()}</select></div>
         ${reason}<button class="btn primary" data-act="al-add">${asking ? 'Ask' : 'Add'}</button></div>
         <div class="form-error" id="al-error"></div>
@@ -1460,7 +1460,7 @@ function accessSetting(profile) {
   return `<div class="k">Access (Ingress)</div><div><select id="st-access">${accessOptionChoices(own)}</select> <span class="muted small">(who may reach its VS Code and forwards)</span></div>`;
 }
 
-/** An admin's settings of a profile: who owns it, its image, its host and who may reach it, its home volume, its Docker sidecar and its clean-up, and the memory limits. */
+/** An admin's settings of a profile: who owns it, its image, its host and who may reach it, its home volume, its Docker sidecar and its clean-up, the memory limits, and the Secrets its VS Code container takes its environment from. */
 function adminSettings(profile) {
   const spec = profile.spec;
   const effective = spec.effective;
@@ -1473,7 +1473,42 @@ function adminSettings(profile) {
       <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
       <div class="k">Docker clean-up</div><div>${pruneSetting(profile)}</div>
       <div class="k">VS Code memory limit</div><div>${memoryLimitField(profile, 'vscode')}</div>
-      <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>`;
+      <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>
+      <div class="k">Environment from Secrets</div><div>${envFromSetting(profile)}</div>`;
+}
+
+/** The names of the Secrets a profile's VS Code container takes its environment from (spec.envFrom), in order. */
+function envFromNames(profile) {
+  return (profile.spec.envFrom || []).map((item) => item.secret);
+}
+
+/**
+ * The settings' Secrets for the VS Code container's environment: a box of
+ * their names, which are all this page ever has of them. Sent only when
+ * it changes (changedEnvFrom).
+ */
+function envFromSetting(profile) {
+  const names = envFromNames(profile).join(' ');
+  const label = `hardcode-app.github.io/profile: ${profile.name}`;
+  const input = `<input type="text" class="mono" id="st-envfrom" value="${esc(names)}" data-was="${esc(names)}" placeholder="none" style="width:100%">`;
+
+  return `${input}<div class="muted small">Secret names, separated by spaces. Each key becomes a variable of the VS Code container, which restarts. Only Secrets labelled <span class="mono">${esc(label)}</span> are used. A change to a Secret's values takes effect when the container next starts.</div>`;
+}
+
+/**
+ * The Secrets in the settings' box as the API takes them ([{secret}]),
+ * when the box was changed; undefined when it holds what it was drawn
+ * with, so that saving the form sends nothing for them.
+ */
+function changedEnvFrom() {
+  const box = $('#st-envfrom');
+  const names = box.value.trim().split(/[\s,]+/).filter(Boolean);
+
+  if (names.join(' ') === box.dataset.was) {
+    return undefined;
+  }
+
+  return names.map((secret) => ({ secret }));
 }
 
 /**
@@ -1577,6 +1612,7 @@ function readOnlySettings(profile) {
       <div class="k">Docker sidecar</div><div class="small">${effective.docker.enabled ? 'on' : 'off'}</div>
       <div class="k">Docker clean-up</div><div class="small">${esc(profile.prune.words)}</div>
       <div class="k">Memory limits</div><div class="small">VS Code container <span class="mono">${esc(memoryLimitOf(profile, 'vscode') || 'none')}</span>, Docker sidecar <span class="mono">${esc(memoryLimitOf(profile, 'docker') || 'none')}</span></div>
+      <div class="k">Environment from Secrets</div><div class="mono small">${esc(envFromNames(profile).join(' ') || 'none')}</div>
       ${suspended}
       <div class="k"></div><div class="muted small">${esc(who)}</div>`;
 }
@@ -1693,7 +1729,7 @@ function bulkView() {
 
   let intro = `Entries here are allowed on <b>every profile</b> (${state.profiles.length}), and on those made later, beside each one's own entries and the ones HardCode provides: the chart's (<code>profileDefaults.sharedAllowlist</code>) first, then those added here. A profile switches one off on its <b>Allowlist</b> tab, as it does one of HardCode's. Each profile's proxy restarts with a change a few seconds after the last one.`;
   let form = `<div class="card" style="margin-bottom:14px"><div class="form-row">
-        <div class="field grow"><label>Entry</label><input type="text" class="mono" id="sa-entry" placeholder="github.com/ourcompany" value="${esc(state.sharedEntry)}"></div>
+        <div class="field grow"><label>Entry</label><input type="text" class="mono" id="sa-entry" placeholder="github.com/ourcompany · github:ourcompany/tool" value="${esc(state.sharedEntry)}"></div>
         <div class="field"><label>Access</label><select id="sa-flag">${options}</select></div>
         <button class="btn primary" data-act="sa-add">Add to every profile</button></div>
         <div class="form-error" id="sa-error"></div>
@@ -2719,6 +2755,13 @@ const actions = {
     const memoryLimit = changedMemoryLimits();
     if (Object.keys(memoryLimit).length) {
       body.memoryLimit = memoryLimit;
+    }
+
+    // The Secrets, by name, only when the box changed: an empty box takes
+    // them all away.
+    const envFrom = changedEnvFrom();
+    if (envFrom !== undefined) {
+      body.envFrom = envFrom;
     }
 
     const takenAway = Object.keys(memoryLimit).filter((container) => memoryLimit[container] === null);

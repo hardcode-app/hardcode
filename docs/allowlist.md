@@ -211,6 +211,13 @@ The profile's own entries are in its `allowlist.txt`
 - **On your network**: a `lan <name> <address>` line for each name that
   may reach an address on your network.
 
+The file takes entries as they are: `github:OWNER/REPO` is for `hardcode
+allow` and the app's form, which write its two entries. On Kubernetes, a
+profile's allowlist in the chart's values, the chart's shared list and the
+admin UI's **Edit as text…** take a `github:OWNER/REPO` line too,
+read-only or `rw` (and `off github:OWNER/REPO`), and write it as the
+repository's two entries.
+
 After editing it, give the proxy the new list: **Apply now** on the app's
 Allowlist page, or `hardcode apply`; until then the app's header says
 *allowlist not applied*. A list with an invalid line is refused, and the

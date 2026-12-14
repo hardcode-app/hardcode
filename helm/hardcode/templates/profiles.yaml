@@ -53,8 +53,13 @@
 {{- /* Its own allowlist, or the bundled template's: the profile's own
      entries, and the provided ones it switches off. The operator adds the
      entries HardCode provides to its languages, and the chart's
-     sharedAllowlist. */ -}}
+     sharedAllowlist. A github:OWNER/REPO line is written as the
+     repository's two entries (hardcode.githubEntries). */ -}}
 {{- $allowlist := .allowlist | default ($.Files.Get "files/allowlist.txt") }}
+{{- if not (kindIs "string" $allowlist) }}
+{{- fail (printf "profiles: %s's allowlist is text in the allowlist's own format, one entry a line (allowlist: |, then the lines)" $name) }}
+{{- end }}
+{{- $allowlist = include "hardcode.githubEntries" (dict "text" $allowlist "where" (printf "profiles: %s's allowlist" $name)) }}
 {{- /* Everything else in the entry is the profile's spec, as given: the
      CRD's schema is what checks it, as the API server applies it. A key
      whose value is null is left out, as if it weren't there, rather than

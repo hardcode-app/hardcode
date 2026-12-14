@@ -1796,6 +1796,20 @@ class WebTests(unittest.TestCase):
         self.assertEqual(access["pattern"], f"^$|{manifests.ACCESS_OPTION_NAME.pattern}", "empty, or an option's name")
 
     @unittest.skipUnless(yaml, "needs PyYAML")
+    def test_the_crd_knows_the_secrets_names(self):
+        crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+        env_from = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"][
+            "envFrom"
+        ]
+        secret = env_from["items"]["properties"]["secret"]
+
+        self.assertEqual(secret["pattern"], manifests.SECRET_NAME.pattern)
+        self.assertEqual(secret["maxLength"], manifests.SECRET_NAME_MAX)
+        self.assertEqual(env_from["maxItems"], web.MAX_ENV_FROM)
+        self.assertEqual(env_from["x-kubernetes-list-map-keys"], ["secret"], "a Secret once in a profile's list")
+        self.assertEqual(list(env_from["items"]["properties"]), ["secret"], "a name, nothing else")
+
+    @unittest.skipUnless(yaml, "needs PyYAML")
     def test_the_crd_is_the_group_the_operator_uses(self):
         crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
 
