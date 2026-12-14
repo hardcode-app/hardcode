@@ -98,6 +98,7 @@ def build(env: dict | None = None) -> Flask:
             on_shared_change=operator.resync_all if operator else None,
             declarative=declarative,
             release=release,
+            crd_problem=(lambda: operator.crd_problem) if operator else None,
         )
 
     health_only = Flask("hardcode_admin_operator_only")

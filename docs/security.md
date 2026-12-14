@@ -381,7 +381,15 @@ languages while the chart's `profileDefaults.languages` is empty.
   the chart's annotations alone, either of which may let more people in.
   Only an admin picks a profile's option, and the admin UI refuses a name
   the chart doesn't have; a member sees its description, never its
-  annotations.
+  annotations. Helm installs a chart's CRD on the first install only, and
+  an older CRD drops `spec.access` as a profile is written, which would
+  quietly give a profile the default: while the chart has access options,
+  the operator checks the installed CRD as it starts and at every pass,
+  with a dry-run create (no new permission, nothing stored), and until it
+  keeps `spec.access`, or while the check can't be made, no profile gets
+  an Ingress. A profile of the chart's is told by an annotation the chart
+  writes itself (`hardcode-app.github.io/release`), not by Helm's own,
+  which a `helm template` pipeline such as Argo CD never writes.
 - **Declarative mode keeps a profile's configuration in the chart.** With
   `admin.declarative`, the admin API refuses every write to a Profile's
   spec, and to the shared lists, whoever asks (members' requests are

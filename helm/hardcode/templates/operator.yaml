@@ -301,10 +301,15 @@ spec:
               description (text) and its annotations (maps of a name to a
               text, as the API server takes them), nothing else: an
               option changes the annotations only, never a host or a TLS
-              Secret. The default, when set, is one of the options. null
-              counts as none, as elsewhere here.
+              Secret. The default, when set, is one of the options. Only
+              null counts as none: anything else that isn't a map (false,
+              0, "") or a name is refused, as the operator would take it
+              for settings it can't read and fail every profile closed.
             */}}
-            {{- $access := .Values.profileDefaults.access | default dict }}
+            {{- $access := .Values.profileDefaults.access }}
+            {{- if kindIs "invalid" $access }}
+            {{- $access = dict }}
+            {{- end }}
             {{- if not (kindIs "map" $access) }}
             {{- fail "profileDefaults.access is a map: options (each option's annotations, by name) and default" }}
             {{- end }}
@@ -313,7 +318,10 @@ spec:
             {{- fail (printf "profileDefaults.access has default and options, not %s" $key) }}
             {{- end }}
             {{- end }}
-            {{- $accessOptions := $access.options | default dict }}
+            {{- $accessOptions := $access.options }}
+            {{- if kindIs "invalid" $accessOptions }}
+            {{- $accessOptions = dict }}
+            {{- end }}
             {{- if not (kindIs "map" $accessOptions) }}
             {{- fail "profileDefaults.access.options maps each option's name to its description, ingressAnnotations and forwardIngressAnnotations" }}
             {{- end }}
@@ -346,7 +354,10 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- $accessDefault := $access.default | default "" }}
+            {{- $accessDefault := $access.default }}
+            {{- if kindIs "invalid" $accessDefault }}
+            {{- $accessDefault = "" }}
+            {{- end }}
             {{- if not (kindIs "string" $accessDefault) }}
             {{- fail (printf "profileDefaults.access.default is the name of one of profileDefaults.access.options, or empty, as text: %v isn't (quote a name of digits, default: \"%v\", or give it with --set-string)" $accessDefault $accessDefault) }}
             {{- end }}

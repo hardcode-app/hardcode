@@ -395,9 +395,10 @@ function render() {
   const { html, actions } = views[state.view]();
 
   // Where the deployment defines the profiles, every page about them says
-  // so, once, above what it shows; People is the portal's own.
+  // so, once, above what it shows; People is the portal's own. An admin is
+  // told on every page when no profile can have its access option.
   const notice = isDeclarative() && state.view !== 'users' ? declarativeNotice() : '';
-  $('#view').innerHTML = notice + html;
+  $('#view').innerHTML = crdBanner() + notice + html;
   $('#top-actions').innerHTML = actions || '';
 
   bind();
@@ -428,6 +429,19 @@ function outsideDeploymentNote(profile) {
     '(here or with <code>kubectl</code>, before the deployment defined the profiles), and still runs. Add it to <code>profiles[]</code>, ' +
     'or delete it with <code>kubectl</code>, which deletes its volumes too.</div>'
   );
+}
+
+/**
+ * An admin's banner while the cluster's Profile CRD can't keep a profile's
+ * access option (the operator's check): every profile is without its
+ * Ingresses until the chart's CRD is applied. Nothing otherwise.
+ */
+function crdBanner() {
+  if (!isAdmin() || !state.me.crdProblem) {
+    return '';
+  }
+
+  return `<div class="callout">No profile has an Ingress: ${esc(state.me.crdProblem)}.</div>`;
 }
 
 /** The line above every page about the profiles where the deployment defines them. */
@@ -2009,13 +2023,21 @@ function newProfileModal() {
     const boxes = [...card.querySelectorAll('[data-pick]')];
     const picked = () => boxes.filter((box) => box.checked).map((box) => box.dataset.pick);
 
-    // The picker starts from where the profile starts from.
+    // The picker starts from where the profile starts from, and so does
+    // the access option: a copy of a profile only its owner may reach
+    // starts the same, rather than on the cluster's default, maybe wider.
     let starting = [];
     const pickStarting = () => {
       starting = startingLanguages(field('#np-from').value);
       boxes.forEach((box) => {
         box.checked = starting.includes(box.dataset.pick);
       });
+
+      const access = field('#np-access');
+      if (access) {
+        const source = state.profiles.find((candidate) => candidate.name === field('#np-from').value);
+        access.innerHTML = accessOptionChoices(source ? source.access : '');
+      }
     };
     field('#np-from').onchange = pickStarting;
     pickStarting();

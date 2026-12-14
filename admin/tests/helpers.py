@@ -64,6 +64,12 @@ class FakeK8s:
     just before a merge patch is checked; ``before_delete(path)`` the same
     for a deletion. ``refuse`` maps a kind to the
     status its applies fail with.
+
+    ``profile_crd_lacks`` names the fields of a Profile's spec the
+    installed CRD doesn't have (an older one's): the fake drops them from a
+    Profile created or patched, as the API server prunes them. A create
+    can be a dry run (``dry_run``), which stores nothing and is recorded in
+    ``dry_runs``; ``refuse_dry_run`` makes those fail with that status.
     """
 
     def __init__(self, namespace: str = "test"):
@@ -78,6 +84,9 @@ class FakeK8s:
         self.before_patch = None
         self.before_delete = None
         self.refuse: dict[str, int] = {}
+        self.profile_crd_lacks: set[str] = set()
+        self.dry_runs: list[str] = []
+        self.refuse_dry_run: int = 0
         self._ips = 10
         self._uids = 0
         self._versions = 0
@@ -144,19 +153,40 @@ class FakeK8s:
 
         return copy.deepcopy(stored)
 
-    def create(self, path: str, obj: dict) -> dict:
+    def _prune(self, path: str, obj: dict) -> None:
+        """
+        Drop the fields of a Profile's spec the installed CRD lacks
+        (``profile_crd_lacks``), as the API server prunes unknown fields.
+        """
+        if "/profiles" in path and isinstance(obj.get("spec"), dict):
+            for field in self.profile_crd_lacks:
+                obj["spec"].pop(field, None)
+
+    def create(self, path: str, obj: dict, dry_run: bool = False) -> dict:
         stored = copy.deepcopy(obj)
+        if dry_run:
+            self.dry_runs.append(path)
+            if self.refuse_dry_run:
+                raise ApiError(self.refuse_dry_run, "admission webhook refused the dry run")
+
+        # A name of its own, from generateName, as the API server makes one.
+        if not stored["metadata"].get("name") and stored["metadata"].get("generateName"):
+            stored["metadata"]["name"] = f"{stored['metadata']['generateName']}{self._uid()[4:]}x9q"
+
         key = f"{path}/{stored['metadata']['name']}"
         if key in self.store:
             raise ApiError(409, f"{stored['metadata']['name']} already exists")
 
+        self._prune(path, stored)
         stored["metadata"].update(
             uid=self._uid(),
             creationTimestamp=datetime.now(timezone.utc).isoformat(),
             generation=1,
         )
         self._stamp(stored)
-        self.store[key] = stored
+
+        if not dry_run:
+            self.store[key] = stored
 
         return copy.deepcopy(stored)
 
@@ -194,6 +224,7 @@ class FakeK8s:
                     target[name] = copy.deepcopy(value)
 
         merge(obj, patch)
+        self._prune(key, obj)
 
         if not path.endswith("/status") and "spec" in patch:
             obj["metadata"]["generation"] = obj["metadata"].get("generation", 1) + 1

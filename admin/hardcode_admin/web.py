@@ -513,6 +513,7 @@ class AdminApi:
         on_shared_change: Optional[Callable[[], None]] = None,
         declarative: bool = False,
         release: str = "",
+        crd_problem: Optional[Callable[[], str]] = None,
     ):
         self.k8s = k8s
         self.users = users
@@ -523,6 +524,7 @@ class AdminApi:
         self.on_shared_change = on_shared_change
         self.declarative = declarative
         self.release = release
+        self.crd_problem = crd_problem or (lambda: "")
         self.cookie_secure = cookie_secure
         self.template_allowlist = template_allowlist
         self.sessions = sessions
@@ -615,17 +617,28 @@ class AdminApi:
         """
         What every profile inherits: the chart's profileDefaults, with the
         cluster's shared list (``shared.with_shared``) as it is now: none
-        in declarative mode, as the operator has it. The list is read once a
-        request, so that a change of it, here or with kubectl, shows at the
-        next; a write of it here forgets the copy (``forget_shared``).
+        in declarative mode, as the operator has it; and what the operator
+        found keeps every profile from having an access option
+        (``crd_problem``). The list is read once a request, so that a change
+        of it, here or with kubectl, shows at the next; a write of it here
+        forgets the copy (``forget_shared``).
         """
         if not has_request_context():
-            return shared.with_shared(self.chart_defaults, self.shared_list())
+            return self.inherited()
 
         if "inherited" not in g:
-            g.inherited = shared.with_shared(self.chart_defaults, self.shared_list())
+            g.inherited = self.inherited()
 
         return g.inherited
+
+    def inherited(self) -> dict:
+        """
+        What every profile inherits, as it is now (``defaults``, read once a
+        request).
+        """
+        listed = shared.with_shared(self.chart_defaults, self.shared_list())
+
+        return manifests.with_crd_problem(listed, self.crd_problem())
 
     def shared_list(self) -> shared.Shared:
         """
@@ -902,8 +915,11 @@ class AdminApi:
         """
         A profile as the list of profiles shows it. ``outsideDeployment``
         marks, where the deployment defines the profiles, one the chart's
-        Helm release didn't make (``manifests.in_release``): made in the
-        admin UI or with kubectl before the switch, it carries on running.
+        release didn't render (``manifests.in_release``): made in the admin
+        UI or with kubectl before the switch, it carries on running.
+        ``access`` is the name of its own access option (``""`` for the
+        chart's default), which a copy of it starts with in the page's
+        dialog.
         """
         spec = manifests.effective_spec(profile, self.defaults)
         entries = allowlist.effective(spec["allowlist"], spec["languages"], self.shared_allowlists())
@@ -934,6 +950,7 @@ class AdminApi:
             "vscodeHost": spec["vscodeHost"],
             "owner": self.owner_of(profile),
             "outsideDeployment": self.declarative and not manifests.in_release(profile, self.release),
+            "access": str((profile.get("spec") or {}).get("access") or ""),
         }
 
     def vscode_access(self, profile: dict) -> dict:
@@ -987,7 +1004,7 @@ class AdminApi:
         annotations: a member sees this.
         """
         spec = profile.get("spec") or {}
-        option, problem = manifests.access_option(spec, self.chart_defaults)
+        option, problem = manifests.access_option(spec, self.defaults)
 
         return {
             "name": option.name if option else "",
@@ -995,6 +1012,20 @@ class AdminApi:
             "own": str(spec.get("access") or ""),
             "problem": problem,
         }
+
+    @staticmethod
+    def check_access_kept(asked: dict, written: dict) -> None:
+        """
+        Refuse (500) a write that gave a profile an access option (*asked*,
+        its spec's part) the API server didn't keep (*written*, the object
+        it answers with): its Profile CRD is older than the chart, and drops
+        spec.access, so the profile would quietly get the default.
+        """
+        wanted = asked.get("access")
+        kept = (written.get("spec") or {}).get("access")
+
+        if wanted and kept != wanted:
+            raise HttpError(500, f"access: {manifests.CRD_WITHOUT_ACCESS}; the profile was written without it")
 
     def access_option_name(self, value: object) -> Optional[str]:
         """
@@ -2007,7 +2038,9 @@ class AdminApi:
         cluster serves none), and whether the profiles are defined by the
         deployment (``declarative``). An admin's has the chart's access
         options (``accessOptions``: each one's name and description, never
-        its annotations) and the default one's name (``accessDefault``).
+        its annotations), the default one's name (``accessDefault``), and
+        what keeps every profile from having one (``crdProblem``: a CRD that
+        can't keep spec.access; ``""`` when nothing does).
         """
         try:
             user = self.require("full")
@@ -2032,6 +2065,7 @@ class AdminApi:
                 "declarative": self.declarative,
                 "accessOptions": options if admin else None,
                 "accessDefault": manifests.access_default(self.chart_defaults) if admin else None,
+                "crdProblem": self.crd_problem() if admin else None,
             }
         )
 
@@ -2176,6 +2210,7 @@ class AdminApi:
             self.check_forward_hosts(profile)
             created = self.k8s.create(profiles_path(self.namespace), profile)
 
+        self.check_access_kept(spec, created)
         return self.respond(self.summarise(created), 201)
 
     def show_profile(self, name: str):
@@ -2290,6 +2325,7 @@ class AdminApi:
 
             try:
                 updated = self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, {"spec": patch}))
+                self.check_access_kept(patch, updated)
                 restarts = manifests.restarts(profile, updated, self.defaults)
                 return self.respond({**self.summarise(updated), **self.restarting(restarts, updated)})
             except ApiError as error:
@@ -3207,6 +3243,7 @@ def create_app(
     on_shared_change: Optional[Callable[[], None]] = None,
     declarative: bool = False,
     release: str = "",
+    crd_problem: Optional[Callable[[], str]] = None,
 ) -> Flask:
     """
     The admin's Flask app.
@@ -3226,6 +3263,8 @@ def create_app(
     resync does. *declarative* is the chart's ``admin.declarative``: the
     chart's values are the only source of a profile's configuration, and
     the profiles its Helm release, *release*, didn't make are marked.
+    *crd_problem* says what keeps every profile from having an access
+    option, as the operator found it (``Operator.crd_problem``).
     """
     api = AdminApi(
         k8s,
@@ -3243,5 +3282,6 @@ def create_app(
         on_shared_change=on_shared_change,
         declarative=declarative,
         release=release,
+        crd_problem=crd_problem,
     )
     return api.app

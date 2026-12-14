@@ -85,6 +85,15 @@ page. Accounts (scrypt password hashes, TOTP secrets, roles and rights)
 live in the `hardcode-admin-users` Secret, members' requests in
 `hardcode-admin-requests`; sessions are in memory.
 
+Helm installs the CRD (`crds/`) on the first install only: after an
+upgrade whose CRD changed, apply it with `kubectl apply -f
+helm/hardcode/crds/`. An older CRD drops a profile's `spec.access` as it is
+written, so while access options are configured the operator checks the
+installed CRD as it starts and at every pass (a dry-run create, which
+stores nothing): until the CRD keeps `spec.access`, no profile gets an
+Ingress, each one's status says why, and the admin UI tells admins
+([details](../docs/kubernetes.md#running-it-day-to-day)).
+
 ## The admin UI
 
 - **Profiles**: status, owner, languages, image, allowlist size; create (choosing

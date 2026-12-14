@@ -194,8 +194,10 @@ which may let more people in; a port-forward still reaches it. So does
 every profile while the `default` names an option the chart doesn't have,
 or while `profileDefaults.access` is something the chart would refuse
 (given to the operator by other means): which option any profile should
-have can't then be told. Without any options, every profile's Ingresses
-have the chart's annotations, as ever.
+have can't then be told. So does every profile while the cluster's
+Profile CRD is older than the chart and drops `spec.access` ([Upgrading
+HardCode](#running-it-day-to-day)). Without any options, every profile's
+Ingresses have the chart's annotations, as ever.
 
 ## Forwards
 
@@ -330,6 +332,22 @@ installs the CRD on the first install only: apply the new one with
 next pass (a minute at most), the operator brings every profile's
 allowlist up to the new version's entries and logs what changed.
 
+A CRD older than the chart drops the fields it doesn't know as a profile
+is written, `spec.access` among them, and a profile meant for a narrow
+[access option](#who-may-reach-a-profile-access-options) would quietly
+get the default. So while the chart has access options, the operator
+checks the installed CRD as it starts and at every pass: it asks the API
+server to create a Profile with an access option in a dry run, which
+stores nothing, and looks at what would have been stored. If the option
+is gone, or the check can't be made (an admission webhook that refuses
+dry runs, say), **no profile gets an Ingress**: each is in `Error`, saying
+`the cluster's Profile CRD is older than this chart (it has no
+spec.access): apply the chart's CRD with kubectl apply -f crds/`, and the
+admin UI shows admins the same on every page. Applying the CRD clears it
+at the next pass. An admin who gives a profile an access option the
+cluster drops is told so at once. Without access options nothing is
+checked.
+
 ## Profiles defined by the deployment
 
 Where HardCode is deployed from infrastructure code (a Helm release in
@@ -382,18 +400,23 @@ is on; it doesn't undo what was changed before:
 
 To make the chart's values the only source of every profile:
 
-1. **List the profiles the release didn't make.** Helm marks what it
-   applies with its release's name; these have none (`<none>`):
+1. **List the profiles the release didn't make.** The chart marks each
+   profile of its `profiles:` with its release's name, in an annotation of
+   its own (`hardcode-app.github.io/release`), whatever applies it: helm,
+   Argo CD, or `helm template` piped to `kubectl apply`. These have none
+   (`<none>`):
 
    ```sh
    kubectl -n hardcode get profiles \
-     -o custom-columns='NAME:.metadata.name,RELEASE:.metadata.annotations.meta\.helm\.sh/release-name'
+     -o custom-columns='NAME:.metadata.name,RELEASE:.metadata.annotations.hardcode-app\.github\.io/release'
    ```
 
 2. **Move each one into `profiles:`, or delete it.** To keep one, give it
    an entry in `profiles:` with its spec (`kubectl -n hardcode get profile
-   <name> -o yaml` shows it), and let the release take it over before you
-   deploy, or Helm refuses to touch an object another made:
+   <name> -o yaml` shows it), and deploy: rendered by the chart, it gets
+   the annotation. Where helm itself applies the chart, let the release
+   take the object over first, or helm refuses to touch one it didn't
+   make (Argo CD and `kubectl apply` take it over as they apply it):
 
    ```sh
    kubectl -n hardcode annotate profile <name> \
@@ -892,7 +915,7 @@ one release per namespace.
 ```
 helm/hardcode/Chart.yaml
 helm/hardcode/values.yaml
-helm/hardcode/crds/profiles.hardcode-app.github.io.yaml   the CRD (installed by helm on first install; upgrade it with kubectl apply)
+helm/hardcode/crds/profiles.hardcode-app.github.io.yaml   the CRD (installed by helm on first install; upgrade it with kubectl apply: the operator checks it keeps spec.access)
 helm/hardcode/templates/operator.yaml           ServiceAccount, Role, RoleBinding, bootstrap Secret, Deployment, Service, Ingress
 helm/hardcode/templates/profiles.yaml           the profiles from values
 helm/hardcode/templates/NOTES.txt               what helm install prints: how to reach the admin UI and the profiles

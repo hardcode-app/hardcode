@@ -27,9 +27,10 @@ SECRETS = "/api/v1/namespaces/test/secrets"
 # entries it switches one of off, and its member.
 CHART_ALLOWLIST = "pypi.org\noff crates.io\n"
 
-# The chart's Helm release, and the annotations Helm gives what it applies.
+# The chart's Helm release, and the annotation the chart gives the profiles
+# it renders, whatever applies them.
 RELEASE = "hc"
-HELM = {manifests.HELM_RELEASE_NAME: RELEASE, manifests.HELM_RELEASE_NAMESPACE: "test"}
+CHART_MADE = {manifests.ANNOTATION_RELEASE: RELEASE}
 
 # The write routes under /api/ that write no Profile's spec and no shared
 # list, which declarative mode leaves alone, each with why. Every other
@@ -88,7 +89,7 @@ class DeclarativeTestCase(MemberTestCase):
 
         self.k8s = FakeK8s()
         spec = {"allowlist": CHART_ALLOWLIST, "languages": ["rust"], "owner": MEMBER_EMAIL}
-        metadata = {"name": "team-a", "namespace": "test", "annotations": dict(HELM)}
+        metadata = {"name": "team-a", "namespace": "test", "annotations": dict(CHART_MADE)}
         self.k8s.create(PROFILE_PATH, {"metadata": metadata, "spec": spec})
 
         self.app = create_app(
@@ -397,6 +398,18 @@ class OutsideTheDeploymentTests(DeclarativeTestCase):
         listed = {profile["name"]: profile["outsideDeployment"] for profile in self.admin.get("/api/profiles").json}
         self.assertEqual(listed, {"team-a": False, "older": True})
         self.assertTrue(self.admin.get("/api/profiles/older").json["outsideDeployment"])
+
+    def test_helms_own_annotations_dont_count_another_releases_neither(self):
+        # Applied by helm, with no annotation of the chart's: not this chart's
+        # profiles[] (Argo CD and helm template | kubectl apply never write
+        # Helm's, so they can't be what tells).
+        helm = {"meta.helm.sh/release-name": RELEASE, "meta.helm.sh/release-namespace": "test"}
+        other = {manifests.ANNOTATION_RELEASE: "another"}
+        for name, annotations in (("helms", helm), ("others", other)):
+            metadata = {"name": name, "namespace": "test", "annotations": annotations}
+            self.k8s.create(PROFILE_PATH, {"metadata": metadata, "spec": {"allowlist": ""}})
+
+            self.assertTrue(self.admin.get(f"/api/profiles/{name}").json["outsideDeployment"], name)
 
 
 class SharedListIgnoredTests(DeclarativeTestCase):

@@ -926,10 +926,23 @@ def check_access_options(suite: Suite) -> None:
             {"default": "everyone"},
             "profileDefaults.access.default is everyone, which isn't one of",
         ),
+        # Only null is none: a falsy value is something the operator can't
+        # read, and it would fail every profile closed on it.
+        "access false": (False, "profileDefaults.access is a map"),
+        "access 0": (0, "profileDefaults.access is a map"),
+        "access empty text": ("", "profileDefaults.access is a map"),
+        "access an empty list": ([], "profileDefaults.access is a map"),
+        "options false": ({"options": False}, "profileDefaults.access.options maps"),
+        "options an empty list": ({"options": []}, "profileDefaults.access.options maps"),
+        "options 0": ({"options": 0}, "profileDefaults.access.options maps"),
+        "a default false": ({"default": False}, "profileDefaults.access.default is the name of one of"),
+        "a default 0": ({"default": 0}, "profileDefaults.access.default is the name of one of"),
     }
     for case, (value, said) in refused.items():
         rendered, _ = with_access(value)
         suite.check(f"{case} is refused", not rendered.ok and said in rendered.text, rendered.text)
+
+    check_access_settings_agree(suite, with_access)
 
     # --set reads a name of digits as a number: the refusal says to quote it.
     rendered, _ = render_admin("profileDefaults.access.options.123.description=x", "profileDefaults.access.default=123")
@@ -971,6 +984,68 @@ def check_access_options(suite: Suite) -> None:
         not rendered.ok and "ryans's access is an option's name, as text: 123 isn't (quote" in rendered.text,
         rendered.text,
     )
+
+
+# profileDefaults.access settings as a whole (not each option's), which
+# the chart and the operator must judge alike: what the chart takes, the
+# operator can read; what it refuses, the operator would fail every profile
+# closed on, had it been given it by other means.
+ACCESS_SETTINGS_SAMPLES = [
+    None,
+    {},
+    {"default": None},
+    {"options": None},
+    {"default": "", "options": {}},
+    {"options": {"dev": {}}},
+    {"default": "dev", "options": {"dev": {}}},
+    False,
+    0,
+    "",
+    [],
+    "developers",
+    {"options": False},
+    {"options": []},
+    {"options": 0},
+    {"options": "dev"},
+    {"default": False},
+    {"default": 0},
+    {"default": 5},
+    {"default": []},
+    {"Default": "dev", "options": {"dev": {}}},
+]
+
+
+def check_access_settings_agree(suite: Suite, with_access) -> None:
+    """
+    The chart's checks of profileDefaults.access as a whole and the
+    operator's (``manifests.access_settings_problem``) agree on every
+    sample in ``ACCESS_SETTINGS_SAMPLES``: the chart renders exactly those
+    the operator finds nothing wrong with, as the chart passes them on.
+    *with_access* renders the admin with a value at profileDefaults.access.
+    """
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin import manifests
+
+    for sample in ACCESS_SETTINGS_SAMPLES:
+        rendered, documents = with_access(sample)
+
+        # What the operator would have: the chart's own, where it renders;
+        # otherwise the sample as Helm merges it with the chart's defaults
+        # (a map into the chart's map, null taking a key away).
+        if rendered.ok:
+            given = profile_defaults(documents)
+        elif isinstance(sample, dict):
+            merged = {"default": "", "options": {}, **sample}
+            given = {"access": {key: value for key, value in merged.items() if value is not None}}
+        else:
+            given = {"access": sample}
+
+        problem = manifests.access_settings_problem(given)
+        suite.check(
+            f"the chart and the operator agree on access {json.dumps(sample)}",
+            rendered.ok == (problem == ""),
+            f"the chart {'renders' if rendered.ok else 'refuses'} it; the operator says {problem!r}",
+        )
 
 
 def check_declarative(suite: Suite) -> None:
@@ -1183,6 +1258,15 @@ def check_profile_passthrough(suite: Suite) -> None:
     suite.check(
         "...and listing every field of the CRD's spec",
         all(field in rendered.text for field in fields),
+        rendered.text,
+    )
+
+    # The release it comes from, in an annotation of HardCode's own, there
+    # whatever applies the rendered chart.
+    rendered, profiles = profiles_rendered("profiles[0].name=ryans")
+    suite.check(
+        "a chart profile names its release",
+        rendered.ok and profiles[0]["metadata"].get("annotations", {}).get("hardcode-app.github.io/release") == "hc",
         rendered.text,
     )
 

@@ -10,7 +10,7 @@ sharedAllowlist) are every profile's, switched off as HardCode's are.
 import json
 import unittest
 
-from hardcode_admin import shared
+from hardcode_admin import manifests, shared
 from hardcode_admin.web import create_app
 from hardcode_cli import allowlist
 
@@ -127,6 +127,50 @@ class AccessOptionTests(ChartTestCase):
 
         self.profile("chosen-copy", **{"from": "team-a", "access": "developers"})
         self.assertEqual(self.stored_spec("chosen-copy")["access"], "developers")
+
+    def test_an_option_the_crd_drops_is_an_error(self):
+        self.profile("team-a")
+        self.k8s.profile_crd_lacks = {"access"}
+
+        dropped = self.admin.patch("/api/profiles/team-a", json={"access": "ryan"})
+        self.assertEqual(dropped.status_code, 500)
+        self.assertIn(
+            "the cluster's Profile CRD is older than this chart (it has no spec.access)", dropped.json["error"]
+        )
+
+        made = self.admin.post("/api/profiles", json={"name": "team-b", "access": "ryan"})
+        self.assertEqual(made.status_code, 500)
+        self.assertIn("apply the chart's CRD with kubectl apply -f crds/", made.json["error"])
+
+        cleared = self.admin.patch("/api/profiles/team-a", json={"access": ""})
+        self.assertEqual(cleared.status_code, 200, "taking one away is no option to lose")
+
+    def test_the_admins_are_told_what_the_operator_found(self):
+        self.app = create_app(
+            self.k8s,
+            self.users,
+            chart_defaults({"image": "img:1", "access": {"default": "developers", "options": OPTIONS}}),
+            cookie_secure="never",
+            template_allowlist=TEMPLATE,
+            clock=lambda: self.now[0],
+            crd_problem=lambda: manifests.CRD_WITHOUT_ACCESS,
+        )
+        self.app.testing = True
+        self.admin = self.signed_in(ROOT)
+        self.profile("team-a", vscodeHost="a.example.com")
+
+        self.assertEqual(self.admin.get("/api/me").json["crdProblem"], manifests.CRD_WITHOUT_ACCESS)
+        self.assertIsNone(self.member().get("/api/me").json["crdProblem"])
+
+        shown = self.admin.get("/api/profiles/team-a").json
+        self.assertEqual(shown["accessOption"]["problem"], manifests.CRD_WITHOUT_ACCESS)
+        self.assertEqual(shown["access"]["host"], "", "no Ingress: a port-forward")
+
+    def test_a_copy_dialog_knows_its_sources_option(self):
+        self.profile("team-a", access="ryan")
+
+        listed = {profile["name"]: profile["access"] for profile in self.admin.get("/api/profiles").json}
+        self.assertEqual(listed, {"team-a": "ryan"})
 
     def test_a_member_sees_it_and_cant_change_it(self):
         member = self.member(profiles=2)

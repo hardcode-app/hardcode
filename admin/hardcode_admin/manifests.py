@@ -138,10 +138,24 @@ ACCESS_ANNOTATIONS = ("ingressAnnotations", "forwardIngressAnnotations")
 # The keys profileDefaults.access has, as the chart checks it.
 ACCESS_SETTINGS = ("default", "options")
 
-# The annotations Helm gives everything it applies, naming the release that
-# owns it and the release's namespace.
-HELM_RELEASE_NAME = "meta.helm.sh/release-name"
-HELM_RELEASE_NAMESPACE = "meta.helm.sh/release-namespace"
+# On a profile the chart renders (profiles[]): the Helm release it comes
+# from. The chart writes it, so it is there whatever applies the rendered
+# chart (helm itself, Argo CD, helm template | kubectl apply), unlike
+# Helm's own meta.helm.sh annotations, which only helm writes.
+ANNOTATION_RELEASE = f"{GROUP}/release"
+
+# Where the defaults the operator and the admin pass around carry what keeps
+# every profile from having an access option: a CRD that can't keep
+# spec.access (the operator's check_crd). Never a key profileDefaults has.
+CRD_PROBLEM = f"{GROUP}/crd-problem"
+
+# What every profile's status says while the cluster's Profile CRD prunes
+# spec.access: a profile's access option would be dropped as it is written,
+# and it would quietly get the default.
+CRD_WITHOUT_ACCESS = (
+    "the cluster's Profile CRD is older than this chart (it has no spec.access): "
+    "apply the chart's CRD with kubectl apply -f crds/"
+)
 
 # What a profile's status and the admin say of a profile the deployment
 # doesn't define, while it defines the profiles (declarative mode): one
@@ -206,26 +220,33 @@ _SCALE = {
 
 def in_release(profile: dict, release: str) -> bool:
     """
-    Whether *profile* is one the Helm release called *release* applied:
-    Helm's annotations on it name that release, in the profile's own
-    namespace. ``False`` for every profile while the release isn't known
-    (``release`` empty).
+    Whether *profile* is one the chart's release called *release* renders
+    (its ``profiles[]``): the chart's annotation on it
+    (``ANNOTATION_RELEASE``) names that release. ``False`` for every
+    profile while the release isn't known (``release`` empty). The
+    namespace is the profile's own, and the release's.
 
     In declarative mode the chart's values are meant to be the only source
     of a profile's configuration, but a profile made in the admin UI or
     with kubectl before the switch carries on running: this tells it apart,
     so that it can be said.
     """
-    metadata = profile.get("metadata") or {}
-    annotations = metadata.get("annotations") or {}
+    annotations = (profile.get("metadata") or {}).get("annotations") or {}
 
-    if not release:
-        return False
+    return bool(release) and annotations.get(ANNOTATION_RELEASE) == release
 
-    named = annotations.get(HELM_RELEASE_NAME) == release
-    here = annotations.get(HELM_RELEASE_NAMESPACE) == metadata.get("namespace")
 
-    return named and here
+def with_crd_problem(defaults: Optional[dict], problem: str) -> dict:
+    """
+    The chart's profileDefaults (*defaults*, the shared list in them or
+    not) with what keeps every profile from having an access option
+    (*problem*, ``CRD_PROBLEM``): ``access_option`` fails every profile
+    closed on it. *defaults* as they are without one.
+    """
+    if not problem:
+        return dict(defaults or {})
+
+    return {**(defaults or {}), CRD_PROBLEM: problem}
 
 
 def is_quantity(value: str) -> bool:
@@ -626,8 +647,14 @@ def access_option(spec: dict, defaults: Optional[dict] = None) -> tuple[Optional
     people reach it than the option it names. So does every profile while
     the chart's access settings as a whole are wrong
     (``access_settings_problem``): which option any of them should have
-    can't be told.
+    can't be told; and while the cluster's Profile CRD can't keep a
+    profile's access option (*defaults*' ``CRD_PROBLEM``), which would
+    then be dropped as it is written.
     """
+    crd_problem = str((defaults or {}).get(CRD_PROBLEM) or "")
+    if crd_problem:
+        return None, crd_problem
+
     settings_problem = access_settings_problem(defaults)
     if settings_problem:
         return None, settings_problem

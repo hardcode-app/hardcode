@@ -298,5 +298,36 @@ class LogTests(unittest.TestCase):
         self.assertLessEqual(LOG_BYTES, 16 * 1024 * 1024)
 
 
+class DryRunTests(unittest.TestCase):
+    """
+    A create made as a dry run: the API server is asked to store nothing.
+    """
+
+    def create(self, **options) -> dict:
+        """
+        The method and URL a create with *options* sends.
+        """
+        client = K8s(env={"K8S_API": "http://127.0.0.1:8001", "K8S_NAMESPACE": "ns"})
+        seen: dict = {}
+
+        def answer(request, **_):
+            seen["method"] = request.get_method()
+            return FakeResponse(request, seen)
+
+        with mock.patch("urllib.request.urlopen", side_effect=answer):
+            client.create("/apis/hardcode-app.github.io/v1alpha1/namespaces/ns/profiles", {"metadata": {}}, **options)
+
+        return seen
+
+    def test_a_dry_run_says_so(self):
+        seen = self.create(dry_run=True)
+
+        self.assertEqual(seen["method"], "POST")
+        self.assertTrue(seen["url"].endswith("/profiles?dryRun=All"), seen["url"])
+
+    def test_a_create_is_none(self):
+        self.assertNotIn("dryRun", self.create()["url"])
+
+
 if __name__ == "__main__":
     unittest.main()

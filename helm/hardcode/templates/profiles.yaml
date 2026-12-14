@@ -72,6 +72,14 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "hardcode.labels" $ | nindent 4 }}
+  {{- /*
+    The release it comes from, which declarative mode tells the profiles the
+    deployment defines by. Written here, it is there whatever applies the
+    rendered chart (helm, Argo CD, helm template | kubectl apply), unlike
+    Helm's own meta.helm.sh annotations, which only helm writes.
+  */}}
+  annotations:
+    hardcode-app.github.io/release: {{ $.Release.Name | quote }}
 spec:
   allowlist: |
 {{ $allowlist | indent 4 }}

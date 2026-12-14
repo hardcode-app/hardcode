@@ -2185,6 +2185,62 @@ class AccessOptionTests(unittest.TestCase):
 
         self.assertEqual(self.ingresses(), [], "removed before the failure")
 
+    # -- a CRD older than the chart ------------------------------------------------
+
+    def test_a_crd_that_drops_the_option_fails_every_profile_closed(self):
+        self.k8s.profile_crd_lacks = {"access"}
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "access": "ryan"}))
+
+        self.assertEqual(self.operator.check_crd(), manifests.CRD_WITHOUT_ACCESS)
+        self.assertEqual(self.k8s.dry_runs, [PROFILES], "asked in a dry run")
+        self.assertEqual(
+            [obj["metadata"]["name"] for path, obj in self.k8s.store.items() if path.startswith(f"{PROFILES}/")],
+            ["ryan"],
+            "and nothing made",
+        )
+
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), [], "no Ingress, not the default's")
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn(f"Ingresses not applied: {manifests.CRD_WITHOUT_ACCESS}", status["message"])
+
+    def test_applying_the_crd_clears_it_at_the_next_resync(self):
+        self.k8s.profile_crd_lacks = {"access"}
+        self.operator.check_crd()
+        self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com"}))
+
+        # The chart's CRD is applied; the next resync looks again.
+        self.k8s.profile_crd_lacks = set()
+        self.operator.enqueue = lambda name, delay=0.3: None
+        self.operator.resync_all()
+        self.assertEqual(self.operator.crd_problem, "")
+
+        status = self.operator.reconcile(self.k8s.get(f"{PROFILES}/ryan"))
+        self.assertEqual(self.ingresses(), ["ryan-vscode"])
+        self.assertNotEqual(status["phase"], "Error")
+
+    def test_the_operator_looks_as_it_starts(self):
+        self.k8s.profile_crd_lacks = {"access"}
+
+        self.operator.start(resync_seconds=3600)
+        self.operator.stop.set()
+
+        self.assertEqual(self.operator.crd_problem, manifests.CRD_WITHOUT_ACCESS)
+
+    def test_without_options_nothing_is_asked(self):
+        self.k8s.profile_crd_lacks = {"access"}
+        operator = Operator(self.k8s, self.chart(options={}, default=""))
+
+        self.assertEqual(operator.check_crd(), "")
+        self.assertEqual(self.k8s.dry_runs, [])
+
+    def test_a_check_that_cant_be_made_fails_closed(self):
+        self.k8s.refuse_dry_run = 400
+
+        problem = self.operator.check_crd()
+        self.assertTrue(problem.startswith("the cluster's Profile CRD couldn't be checked for spec.access"), problem)
+        self.assertIsNone(manifests.access_option({}, self.operator.inherited("test"))[0])
+
     def test_a_default_that_isnt_an_option_leaves_every_profile_without_ingresses(self):
         self.operator = Operator(self.k8s, self.chart(default="gone"))
         self.k8s.create(PROFILES, profile("ryan", {"vscodeHost": "ryan.example.com", "vscodeToken": "fixed-token"}))
@@ -2251,9 +2307,8 @@ class DeclarativeOperatorTests(unittest.TestCase):
         self.assertEqual(declared, without)
 
     def test_a_profile_the_release_didnt_make_says_so(self):
-        helm = {manifests.HELM_RELEASE_NAME: "hc", manifests.HELM_RELEASE_NAMESPACE: "test"}
         self.k8s.create(PROFILES, profile("chart-made"))
-        self.k8s.store[f"{PROFILES}/chart-made"]["metadata"]["annotations"] = helm
+        self.k8s.store[f"{PROFILES}/chart-made"]["metadata"]["annotations"] = {manifests.ANNOTATION_RELEASE: "hc"}
 
         declared = Operator(self.k8s, self.defaults, declarative=True, release="hc")
         declared._proxy_ca = lambda profile, names: "CA"

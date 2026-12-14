@@ -58,6 +58,12 @@ ROLLOUT_WAIT_SECONDS = 120.0
 # The components an allowlist change restarts.
 POLICY_COMPONENTS = ("squid", "coredns")
 
+# The Profile the operator asks the API server to make in a dry run, to see
+# whether the installed CRD keeps spec.access (check_crd): a name of the
+# server's making, so that it is nobody's, and an option's name.
+CRD_CHECK_NAME = "hardcode-crd-check-"
+CRD_CHECK_OPTION = "crd-check"
+
 
 def profiles_path(namespace: str) -> str:
     """
@@ -179,6 +185,11 @@ class Operator:
         self.release = release
         self.stop = threading.Event()
 
+        # What keeps every profile from having an access option, as
+        # check_crd last found: a CRD that can't keep spec.access. Nothing
+        # until it has looked.
+        self.crd_problem = ""
+
         self._timers: dict[str, threading.Timer] = {}
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
@@ -198,6 +209,10 @@ class Operator:
         """
         namespace = self.k8s.namespace
         log.info("watching profiles in %s", namespace)
+
+        # Before the first reconcile: a profile's Ingresses must never be
+        # made with an access option the CRD has quietly dropped.
+        self.check_crd()
 
         watch = threading.Thread(
             target=self.k8s.watch,
@@ -223,10 +238,67 @@ class Operator:
 
     def resync_all(self) -> None:
         """
-        Queue every Profile for a reconcile.
+        Check the cluster's Profile CRD again (``check_crd``), so that one
+        applied since clears what it found, then queue every Profile for a
+        reconcile.
         """
+        self.check_crd()
+
         for profile in self.k8s.list(profiles_path(self.k8s.namespace)):
             self.enqueue(profile["metadata"]["name"])
+
+    def check_crd(self) -> str:
+        """
+        Whether the cluster's Profile CRD keeps a profile's access option
+        (``spec.access``), while the chart has access options: what keeps
+        every profile from having one (``crd_problem``), ``""`` when
+        nothing does. Helm installs a chart's CRDs on the first install
+        only, and an older CRD lets the API server drop ``spec.access`` as a
+        profile is written, so that the profile would quietly get the
+        default option, maybe a wider one.
+
+        It asks the API server to create a Profile with an access option in
+        a dry run (``dryRun=All``, with the create permission the operator
+        has already): the answer is the Profile as it would be stored, after
+        the schema's pruning, and nothing is stored. One that can't be
+        asked (an admission webhook that refuses dry runs, say) fails every
+        profile closed too, saying why. Without access options, nothing is
+        asked, and nothing is kept from any profile.
+        """
+        if not manifests.access_options(self.defaults):
+            problem = ""
+        else:
+            problem = self._crd_check()
+
+        if problem != self.crd_problem:
+            log.warning("profiles' access options: %s", problem or "the Profile CRD keeps spec.access again")
+
+        self.crd_problem = problem
+        return problem
+
+    def _crd_check(self) -> str:
+        """
+        The dry run ``check_crd`` makes, and what it found.
+        """
+        namespace = self.k8s.namespace
+        probe = {
+            "apiVersion": manifests.API_VERSION,
+            "kind": "Profile",
+            "metadata": {"generateName": CRD_CHECK_NAME, "namespace": namespace},
+            "spec": {"access": CRD_CHECK_OPTION},
+        }
+
+        try:
+            made = self.k8s.create(profiles_path(namespace), probe, dry_run=True)
+        except (ApiError, OSError) as error:
+            return (
+                f"the cluster's Profile CRD couldn't be checked for spec.access ({error}): "
+                "no profile gets an Ingress until it can be"
+            )
+
+        kept = ((made or {}).get("spec") or {}).get("access") == CRD_CHECK_OPTION
+
+        return "" if kept else manifests.CRD_WITHOUT_ACCESS
 
     def _on_event(self, kind: str, obj: dict) -> None:
         name = obj.get("metadata", {}).get("name")
@@ -502,7 +574,7 @@ class Operator:
         # What every profile has, the cluster's shared list included, as it
         # is now: a change of the list reaches every profile this way.
         listed = self.shared_list(namespace)
-        defaults = shared.with_shared(self.defaults, listed)
+        defaults = manifests.with_crd_problem(shared.with_shared(self.defaults, listed), self.crd_problem)
 
         spec = manifests.effective_spec(profile, defaults)
         self._reconciled[name] = spec
@@ -633,9 +705,12 @@ class Operator:
         """
         What every profile in *namespace* inherits: the chart's
         profileDefaults, with the cluster's shared list as it is now
-        (``shared.with_shared``, ``shared_list``).
+        (``shared.with_shared``, ``shared_list``), and what keeps every
+        profile from having an access option (``crd_problem``).
         """
-        return shared.with_shared(self.defaults, self.shared_list(namespace))
+        inherited = shared.with_shared(self.defaults, self.shared_list(namespace))
+
+        return manifests.with_crd_problem(inherited, self.crd_problem)
 
     def ingresses_to_check(self, namespace: str, spec: dict) -> list[dict]:
         """
