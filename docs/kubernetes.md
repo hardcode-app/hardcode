@@ -246,6 +246,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.languages` | `[]` (all of them) | the languages and tools of a profile that doesn't list its own (`spec.languages`); see [Languages on Kubernetes](#languages-on-kubernetes) |
 | `profileDefaults.upstreamDNS` | `/etc/resolv.conf` | where allowlisted names resolve (the node's resolvers), or IPs |
 | `profileDefaults.home`, `.shared`, `.docker` | sizes 20Gi / 5Gi / 30Gi, default StorageClass; `docker.enabled: true`, `docker.privileged: true` | volumes and the Docker sidecar |
+| `profileDefaults.docker.pruneHours` | empty: nothing is pruned | nothing removes the Docker daemon's images by itself, so its volume fills up over time. A number of hours (e.g. `24`, a whole number, 1 or more; anything else fails at `helm` time) has every Docker sidecar prune once an hour what its daemon has had for longer than that and nothing uses: stopped containers, with any files they kept outside a volume; networks no container uses; images no container uses, by when they were pulled or built; the build cache (`docker system prune --all --filter until=<hours>h`). Volumes stay, and so do the images of containers that run. Each prune is logged in the sidecar's log (`[prune] …`), a failure too. Only the chart sets it; a change restarts every profile's VS Code pod |
 | `profileDefaults.builtInResources` | `true` | whether the operator gives containers resources of its own: its requests and memory limits (below) where nothing is configured, and a memory limit on any block without one. `false` for clusters that run their pods without requests or limits on purpose: each container then gets exactly the block configured for it, and none without one. Give `resources` and `dockerResources` as `null` too, as `values.yaml` sets them ([below](#a-cluster-without-requests-or-limits)) |
 | `profileDefaults.resources`, `.dockerResources` | 250m CPU / 1Gi requests, 8Gi limit; 100m / 256Mi, 4Gi | the VS Code container's and the sidecar's resources (Kubernetes `resources` blocks: requests and limits, CPU and memory). A profile can set its own. While `builtInResources` is on, a profile's without a memory limit gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi) |
 | `profileDefaults.squidResources`, `.corednsResources` | unset: the operator's own, 50m / 128Mi requests and a 512Mi limit; 20m / 32Mi and 128Mi | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart sets them |
@@ -507,7 +508,11 @@ daemon under `rootlesskit` and Docker's `tini` (`docker-init`). There
 `tini` isn't the first process, so the sidecar sets `TINI_SUBREAPER`:
 `tini` then takes in the containerd shim each container leaves behind as
 it exits, and reaps it, where it would otherwise stay a zombie (and
-`tini` warns as it starts).
+`tini` warns as it starts). With `profileDefaults.docker.pruneHours`, the
+sidecar's command is a short loop that prunes once an hour, through the
+daemon's own socket (`unix:///run/user/1000/docker.sock`), and then the
+image's entrypoint in its place, so the daemon starts and is watched as
+without it.
 
 The sidecar still runs Docker's own image, without HardCode's setup for
 the proxy's certificate. A container that makes HTTPS requests needs

@@ -171,6 +171,19 @@ spec:
             {{- fail "profileDefaults.builtInResources is true or false" }}
             {{- end }}
             {{- /*
+              The Docker sidecar's prune: empty (or null) for none, else a
+              number of hours, whole and 1 or more. A number from a values
+              file is a float to Helm (24 prints as 24), one from --set an
+              int; a quoted "24" is refused, as the operator would ignore it.
+            */}}
+            {{- $pruneHours := .Values.profileDefaults.docker.pruneHours }}
+            {{- if and (not (kindIs "invalid" $pruneHours)) (ne (toString $pruneHours) "") }}
+            {{- $number := or (kindIs "int64" $pruneHours) (kindIs "float64" $pruneHours) }}
+            {{- if not (and $number (regexMatch "^[1-9][0-9]*$" (toString $pruneHours))) }}
+            {{- fail "profileDefaults.docker.pruneHours is a whole number of hours, 1 or more (e.g. 24), or empty for no pruning" }}
+            {{- end }}
+            {{- end }}
+            {{- /*
               The host template names {name} exactly once (splitting on it
               gives two parts), and with a name in it is a host name:
               dot-separated parts of a-z, 0-9 and -, each up to 63

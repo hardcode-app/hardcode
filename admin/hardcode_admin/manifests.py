@@ -120,6 +120,29 @@ VOLUME_OWNER = "1000:1000"
 # Where the chown-volumes init container mounts each claim.
 CHOWN_MOUNTS = "/mnt"
 
+# The Docker sidecar's command when the chart has it prune
+# (profileDefaults.docker.pruneHours, the script's $1). A loop starts in
+# the background, and the image's own entrypoint then takes this shell's
+# place, so the daemon runs and is watched exactly as without it. Every
+# hour, what the daemon holds that nothing uses and that is older than
+# that many hours goes: stopped containers, unused networks, images no
+# container uses, the build cache; volumes stay. The CLI is given the
+# daemon's socket: the container's DOCKER_HOST is unset, and the CLI's
+# default isn't the rootless daemon's. A failure is logged with what
+# docker said, never passed over.
+DOCKER_PRUNE = """hours="$1"
+(
+  while sleep 3600; do
+    if output="$(DOCKER_HOST=unix:///run/user/1000/docker.sock docker system prune --all --force --filter "until=${hours}h" 2>&1)"; then
+      echo "[prune] what was unused for ${hours} hours: $(printf '%s\\n' "$output" | tail -n 1)"
+    else
+      echo "[prune] failed: $output" >&2
+    fi
+  done
+) &
+exec dockerd-entrypoint.sh
+"""
+
 # A Kubernetes quantity: a number with an optional decimal or binary suffix.
 _QUANTITY = re.compile(r"^(\d+(?:\.\d+)?)([KMGTPE]i?|[kmun]?)$")
 _SCALE = {
@@ -273,6 +296,31 @@ def built_in_resources(defaults: Optional[dict] = None) -> bool:
     it off.
     """
     return (defaults or {}).get("builtInResources") is not False
+
+
+def prune_hours(defaults: Optional[dict] = None) -> Optional[int]:
+    """
+    How long, in hours, what the Docker sidecar's daemon holds must have
+    been unused before its hourly prune removes it: the chart's
+    ``profileDefaults.docker.pruneHours``, a whole number of hours, 1 or
+    more. None when it doesn't prune: unset, empty, or anything else, which
+    the chart refuses before the operator sees it. A profile's spec can't
+    set it.
+    """
+    docker = (defaults or {}).get("docker")
+    if not isinstance(docker, dict):
+        return None
+
+    hours = docker.get("pruneHours")
+
+    # JSON has one kind of number: 24 may come as 24.0. A bool is an int to
+    # Python, and no number of hours.
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)):
+        return None
+    if not float(hours).is_integer() or hours < 1:
+        return None
+
+    return int(hours)
 
 
 def with_memory_limit(resources: Any, default: dict) -> dict:
@@ -470,6 +518,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     (``built_in_resources``), the profile's or the chart's block as it is,
     else ``{}``: no requests and no limits.
 
+    ``docker.pruneHours`` is the chart's alone (``prune_hours``).
+
     ``vscodeHost`` is the host its Ingress gets, from the chart's template
     when there is one (``vscode_host``), and ``vscodeHostNote`` what its
     status says about that.
@@ -533,6 +583,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
             "privileged": pick("docker", "privileged", fallback=True),
             "size": pick("docker", "size", fallback="30Gi"),
             "storageClass": pick("docker", "storageClass", fallback=""),
+            "pruneHours": prune_hours(defaults),
         },
         "resources": resources("resources", VSCODE_RESOURCES),
         "dockerResources": resources("dockerResources", DOCKER_RESOURCES),
@@ -1030,11 +1081,15 @@ def _vscode_container(build: _Build) -> dict:
 def _docker_container(build: _Build) -> dict:
     """
     The rootless Docker daemon beside the VS Code container, reached on localhost over TLS.
+
+    The image's own entrypoint starts it, unless the chart has it prune
+    (``docker.pruneHours``): then a loop runs beside it first
+    (``DOCKER_PRUNE``), and the entrypoint takes the loop's shell's place.
     """
     spec = build.spec
     docker_info = "DOCKER_HOST=unix:///run/user/1000/docker.sock docker info >/dev/null 2>&1"
 
-    return {
+    container = {
         "name": "docker",
         "image": pinned_image(spec, "dockerImage", "docker.image"),
         "imagePullPolicy": spec["imagePullPolicy"],
@@ -1066,6 +1121,12 @@ def _docker_container(build: _Build) -> dict:
             *spec["extraVolumeMounts"],
         ],
     }
+
+    hours = spec["docker"]["pruneHours"]
+    if hours:
+        container["command"] = ["sh", "-c", DOCKER_PRUNE, "docker-prune", str(hours)]
+
+    return container
 
 
 def _chown_volumes_init(build: _Build) -> dict:

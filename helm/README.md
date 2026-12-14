@@ -112,9 +112,10 @@ See [values.yaml](hardcode/values.yaml); every key is commented. The main
 ones: `admin.email`/`admin.password` (or `admin.existingSecret`),
 `admin.image`, `admin.ingress`, `admin.url` and `admin.smtp` (the admins'
 emails about members' requests), `profileDefaults.*` (images, sizes, docker,
-network policy, Ingress class for profiles with a VS Code host,
-`vscodeHostTemplate` to name every profile's host from its name), and
-`profiles[]` to create profiles with the chart.
+`docker.pruneHours` to have every Docker sidecar prune what has been
+unused that long, network policy, Ingress class for profiles with a VS
+Code host, `vscodeHostTemplate` to name every profile's host from its
+name), and `profiles[]` to create profiles with the chart.
 
 Every container the operator creates has CPU and memory requests and a
 memory limit of the operator's own unless the chart gives it a

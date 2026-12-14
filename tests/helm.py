@@ -6,6 +6,7 @@ The Helm chart: lint it, render it, and check the objects it renders.
 from __future__ import annotations
 
 import json
+import sys
 
 import harness
 from harness import ROOT, Suite
@@ -596,6 +597,63 @@ def check_host_template(suite: Suite) -> None:
         )
 
 
+def check_prune_hours(suite: Suite) -> None:
+    """
+    profileDefaults.docker.pruneHours: none by default, a whole number of
+    hours handed to the operator, which reads it as the sidecar's hourly
+    prune, and anything else refused at helm's time.
+    """
+    # The operator's own reading of what the chart hands it, imported here
+    # because this file first runs outside the build image.
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin import manifests
+
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    defaults = profile_defaults(documents)
+    suite.check(
+        "by default, nothing is pruned",
+        defaults["docker"]["pruneHours"] == "" and manifests.prune_hours(defaults) is None,
+        json.dumps(defaults["docker"]),
+    )
+
+    # From --set, a number of hours is an int to Helm; from a values file
+    # (or --set-json), a float.
+    for option in ("--set", "--set-json"):
+        rendered, documents = render_admin(options=(option, "profileDefaults.docker.pruneHours=24"))
+        suite.require(f"the admin renders with 24 hours ({option})", rendered.ok, rendered.text)
+
+        defaults = profile_defaults(documents)
+        suite.check(
+            f"24 hours ({option}) reach the operator as 24",
+            defaults["docker"]["pruneHours"] == 24 and manifests.prune_hours(defaults) == 24,
+            json.dumps(defaults["docker"]),
+        )
+
+    rendered, documents = render_admin(options=("--set-json", "profileDefaults.docker.pruneHours=null"))
+    suite.check(
+        "null is none too",
+        rendered.ok and manifests.prune_hours(profile_defaults(documents)) is None,
+        rendered.text,
+    )
+
+    refused = {
+        "nought": ("--set", "0"),
+        "below nought": ("--set", "-1"),
+        "a fraction": ("--set-json", "1.5"),
+        "a quoted number": ("--set-string", "24"),
+        "a word": ("--set", "daily"),
+        "true": ("--set", "true"),
+    }
+    for case, (option, value) in refused.items():
+        rendered, _ = render_admin(options=(option, f"profileDefaults.docker.pruneHours={value}"))
+        suite.check(
+            f"{case} is refused",
+            not rendered.ok and "profileDefaults.docker.pruneHours is a whole number of hours" in rendered.text,
+            rendered.text,
+        )
+
+
 def run_checks(suite: Suite) -> None:
     # PyYAML comes from the build image; imported here rather than at the top
     # because this file first runs on the workstation, to get into the image.
@@ -623,6 +681,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the VS Code host template")
     check_host_template(suite)
+
+    suite.section("the Docker sidecar's prune")
+    check_prune_hours(suite)
 
 
 if __name__ == "__main__":
