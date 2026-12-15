@@ -1811,6 +1811,17 @@ class WebTests(unittest.TestCase):
         self.assertEqual(list(env_from["items"]["properties"]), ["secret"], "a name, nothing else")
 
     @unittest.skipUnless(yaml, "needs PyYAML")
+    def test_the_crd_knows_the_setup_script(self):
+        crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+        version = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]
+        setup = version["spec"]["properties"]["setup"]
+
+        self.assertEqual((setup["type"], setup["maxLength"]), ("string", manifests.SETUP_MAX))
+        self.assertEqual(
+            list(version["status"]["properties"]["setup"]["properties"]), ["result", "message", "startedAt"]
+        )
+
+    @unittest.skipUnless(yaml, "needs PyYAML")
     def test_the_crd_is_the_group_the_operator_uses(self):
         crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
 

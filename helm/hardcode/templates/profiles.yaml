@@ -87,6 +87,22 @@
 {{- $chosen = append $chosen $option }}
 {{- end }}
 {{- end }}
+{{- /*
+  Its setup script: text (setup: |, then the lines, or --set-file), at most
+  the CRD's maxLength in characters, which the API server counts as
+  runes: refused here, where it is said as the release is deployed. Go's
+  len counts bytes, which are never fewer, so the runes are counted only
+  when there are more bytes than that.
+*/ -}}
+{{- if not (kindIs "invalid" .setup) }}
+{{- if not (kindIs "string" .setup) }}
+{{- fail (printf "profiles: %s's setup is a bash script, as text (setup: |, then the lines, or --set-file profiles[N].setup=script.sh)" $name) }}
+{{- end }}
+{{- $setupMax := $crd.spec.versions | first | dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "setup" "maxLength" 0 | int }}
+{{- if and (gt (len .setup) $setupMax) (gt (len (regexFindAll "(?s)." .setup -1)) $setupMax) }}
+{{- fail (printf "profiles: %s's setup script is longer than %d characters" $name $setupMax) }}
+{{- end }}
+{{- end }}
 {{- /* Its own allowlist, or the bundled template's: the profile's own
      entries, and the provided ones it switches off. The operator adds the
      entries HardCode provides to its languages, and the chart's

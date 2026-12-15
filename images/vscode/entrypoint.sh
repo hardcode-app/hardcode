@@ -157,6 +157,20 @@ if [ "${#wanted_packages[@]}" -gt 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# The profile's setup script, on Kubernetes: what its own Dockerfile steps
+# would do on Compose, for tools the Ubuntu archive doesn't have. The
+# operator mounts it (HARDCODE_SETUP names the file) with the chart's
+# timeout (HARDCODE_SETUP_TIMEOUT, in seconds), and it runs at every start,
+# after the packages, so it can use them. On Compose neither is set.
+# hardcode-run-setup runs it bounded, and logs how it went; a failure or a
+# timeout doesn't keep VS Code from starting.
+# ---------------------------------------------------------------------------
+
+if [ -n "${HARDCODE_SETUP:-}" ]; then
+  hardcode-run-setup "$HARDCODE_SETUP" "${HARDCODE_SETUP_TIMEOUT:-600}" || true
+fi
+
+# ---------------------------------------------------------------------------
 # Codex CLI: a first configuration, only written when there is none.
 #
 # - Its own sandbox is bubblewrap, which needs user namespaces; this

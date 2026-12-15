@@ -1583,7 +1583,8 @@ function adminSettings(profile) {
       <div class="k">Docker clean-up</div><div>${pruneSetting(profile)}</div>
       <div class="k">VS Code memory limit</div><div>${memoryLimitField(profile, 'vscode')}</div>
       <div class="k">Docker sidecar memory limit</div><div>${memoryLimitField(profile, 'docker')}</div>
-      <div class="k">Environment from Secrets</div><div>${envFromSetting(profile)}</div>`;
+      <div class="k">Environment from Secrets</div><div>${envFromSetting(profile)}</div>
+      <div class="k">Setup script</div><div>${setupSetting(profile)}</div>`;
 }
 
 /** The names of the Secrets a profile's VS Code container takes its environment from (spec.envFrom), in order. */
@@ -1618,6 +1619,68 @@ function changedEnvFrom() {
   }
 
   return names.map((secret) => ({ secret }));
+}
+
+/**
+ * The settings' setup script: a box of the profile's own (spec.setup),
+ * with what it is for and how it went at the last start (setupResult).
+ * Sent only when it changes (changedSetup).
+ */
+function setupSetting(profile) {
+  const script = profile.spec.setup || '';
+  const minutes = profile.spec.effective.setupTimeoutMinutes;
+  // The parser drops a newline straight after <textarea>: this one, so that
+  // a script's own first line, blank or not, is kept.
+  const box = `<textarea id="st-setup" spellcheck="false" placeholder="none" data-was="${esc(script)}">\n${esc(script)}</textarea>`;
+  const hint = `A bash script run at every start of the VS Code container, after its packages and before VS Code, as dev (with sudo) in the home, stopped after ${esc(minutes)} minutes. Only the home and shared folder are kept between starts: check before installing, pin each download's sha256, and allow its hosts. Members see it: no secrets here (use Secrets). A change restarts the container.`;
+
+  return `<div class="setup-script">${box}<div class="muted small">${hint}</div>${setupResult(profile)}</div>`;
+}
+
+/**
+ * The setup script as it is, for whoever can't change it, with how it
+ * went at the last start: the settings' cell itself, so that a long line
+ * scrolls inside it rather than widening the page.
+ */
+function setupView(profile) {
+  const script = profile.spec.effective.setup;
+  if (!script) {
+    return '<div class="setup-script small">none</div>';
+  }
+
+  return `<div class="setup-script"><pre class="mono small">${esc(script)}</pre>${setupResult(profile)}</div>`;
+}
+
+/**
+ * How the setup script went at the VS Code container's last start, as the
+ * operator read it from the container's log (status.setup): a line, in
+ * red when it failed, timed out or said nothing; '' until the operator
+ * has said, and without a script.
+ */
+function setupResult(profile) {
+  const setup = (profile.status || {}).setup;
+  if (!setup || !profile.spec.effective.setup) {
+    return '';
+  }
+
+  const failed = ['failed', 'timedOut', 'unknown'].includes(setup.result);
+  const words = setup.result === 'running' ? setup.message : `Last start: ${setup.message}`;
+
+  return `<div class="small setup-result ${failed ? 'failed' : 'muted'}">${esc(words)}</div>`;
+}
+
+/**
+ * The setup script in the settings' box as the API takes it (null for
+ * none), when the box was changed; undefined when it holds what it was
+ * drawn with, so that saving the form sends nothing for it.
+ */
+function changedSetup() {
+  const box = $('#st-setup');
+  if (box.value === box.dataset.was) {
+    return undefined;
+  }
+
+  return box.value.trim() ? box.value : null;
 }
 
 /**
@@ -1736,6 +1799,7 @@ function readOnlySettings(profile) {
       <div class="k">Docker clean-up</div><div class="small">${esc(profile.prune.words)}</div>
       <div class="k">Memory limits</div><div class="small">VS Code container <span class="mono">${esc(memoryLimitOf(profile, 'vscode') || 'none')}</span>, Docker sidecar <span class="mono">${esc(memoryLimitOf(profile, 'docker') || 'none')}</span></div>
       <div class="k">Environment from Secrets</div><div class="mono small">${esc(envFromNames(profile).join(' ') || 'none')}</div>
+      <div class="k">Setup script</div>${setupView(profile)}
       ${suspended}
       <div class="k"></div><div class="muted small">${esc(who)}</div>`;
 }
@@ -2904,6 +2968,13 @@ const actions = {
     const envFrom = changedEnvFrom();
     if (envFrom !== undefined) {
       body.envFrom = envFrom;
+    }
+
+    // The setup script, only when the box changed: an empty box takes it
+    // away.
+    const setup = changedSetup();
+    if (setup !== undefined) {
+      body.setup = setup;
     }
 
     const takenAway = Object.keys(memoryLimit).filter((container) => memoryLimit[container] === null);

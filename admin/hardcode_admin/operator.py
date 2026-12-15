@@ -59,6 +59,13 @@ ROLLOUT_WAIT_SECONDS = 120.0
 # The components an allowlist change restarts.
 POLICY_COMPONENTS = ("squid", "coredns")
 
+# What status.setup.message says while its result isn't known yet: the
+# VS Code container is still starting (the script runs before VS Code), or
+# it has started and its log couldn't be read, which the next pass tries
+# again.
+SETUP_STARTING = "the VS Code container is starting: the setup script runs before VS Code"
+SETUP_NOT_READ = "VS Code has started; the container's log couldn't be read yet for how the setup script went"
+
 # The Profile the operator asks the API server to make in a dry run, to see
 # whether the installed CRD keeps spec.access (check_crd): a name of the
 # server's making, so that it is nobody's, and an option's name.
@@ -174,6 +181,34 @@ def _without_timestamp(status: dict) -> dict:
     return {key: value for key, value in status.items() if key != "lastReconciled"}
 
 
+def _vscode_container(pods: list[dict]) -> tuple[Optional[dict], Optional[dict]]:
+    """
+    The VS Code pod among *pods* (the profile's VS Code pods), one not on
+    its way out, and the status of its ``vscode`` container; ``None`` for
+    either that isn't there.
+    """
+    for pod in pods:
+        if pod["metadata"].get("deletionTimestamp"):
+            continue
+
+        statuses = (pod.get("status") or {}).get("containerStatuses") or []
+        container = next((status for status in statuses if status.get("name") == "vscode"), None)
+
+        return pod, container
+
+    return None, None
+
+
+def _started_at(container: Optional[dict]) -> str:
+    """
+    When a container's status (*container*) says it started, while it runs;
+    ``""`` otherwise.
+    """
+    running = ((container or {}).get("state") or {}).get("running") or {}
+
+    return running.get("startedAt") or ""
+
+
 @dataclass
 class _Waiting:
     """
@@ -234,6 +269,10 @@ class Operator:
         # Each profile's spec as it was last reconciled, to tell a change of
         # its suspension alone; not known after the operator restarts.
         self._reconciled: dict[str, dict] = {}
+
+        # Held while a VS Code container's log is read for how its setup
+        # script went: one at a time, however many restart at once.
+        self._setup_logs = threading.Lock()
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -829,6 +868,13 @@ class Operator:
             if hold_vscode and obj["kind"] == "StatefulSet":
                 continue
 
+            # Held, the VS Code pod keeps the script it was given too: a
+            # restart of its container runs that one, not a newer one. The
+            # ConfigMap is written with the StatefulSet once it isn't,
+            # before it in the same pass.
+            if hold_vscode and obj["kind"] == "ConfigMap" and obj["metadata"]["name"] == names.setup:
+                continue
+
             self.k8s.apply(manifests.path_for(obj), obj)
 
         # Held, a suspended profile is still stopped: no pod gives nothing away.
@@ -853,6 +899,7 @@ class Operator:
                     errors.append(f"Ingress not applied: {error}")
 
         self.prune(profile, objects)
+        self.prune_setup(profile, names, spec, hold_vscode)
         notes += self.resize_claims(profile, names, spec)
 
         # With the chart's host template, the profile's own host is ignored
@@ -1037,6 +1084,28 @@ class Operator:
                     stub = {"apiVersion": api_version, "kind": kind, "metadata": obj["metadata"]}
                     self.k8s.delete(manifests.path_for(stub))
 
+    def prune_setup(self, profile: dict, names: manifests.Names, spec: dict, held: bool) -> None:
+        """
+        Remove the setup script's ConfigMap once the profile (its effective
+        *spec*) has no script, when it is the profile's own: by its name
+        alone, never another ConfigMap that carries the profile's label.
+        Not while the VS Code pod is *held*: its StatefulSet, which isn't
+        applied then, may still mount it.
+        """
+        if spec["setup"] or held:
+            return
+
+        namespace = profile["metadata"]["namespace"]
+        path = f"/api/v1/namespaces/{namespace}/configmaps/{names.setup}"
+        found = self.k8s.get_metadata(path)
+        if not found:
+            return
+
+        references = found["metadata"].get("ownerReferences") or []
+        if any(reference.get("uid") == profile["metadata"].get("uid") for reference in references):
+            log.info("profile %s: removing ConfigMap %s", profile["metadata"]["name"], names.setup)
+            self.k8s.delete(path)
+
     def resize_claims(self, profile: dict, names: manifests.Names, spec: dict) -> list[str]:
         """
         Grow existing volumes to the sizes the spec asks for, where the
@@ -1088,7 +1157,10 @@ class Operator:
         With *ctx*'s ``vscodeHeld`` (its VS Code StatefulSet wasn't
         applied), a new token asked for isn't recorded as given. ``direct``
         names the egress options it has, while it has any: paths out of the
-        sandbox the proxy doesn't see.
+        sandbox the proxy doesn't see. ``setup`` says how its setup script
+        went at its VS Code container's last start, while it has one
+        (``setup_status``); one that failed, timed out or said nothing is an
+        error too, as long as that container runs.
         """
         namespace = profile["metadata"]["namespace"]
         selector = f"{manifests.LABEL_PROFILE}={profile['metadata']['name']}"
@@ -1122,6 +1194,16 @@ class Operator:
             return any(is_ready(pod) and is_current(pod, component) for pod in pods_of(component))
 
         spec = manifests.effective_spec(profile, self.defaults)
+
+        # How the setup script went at the last start, said as an error
+        # while the container it ran in is the one running: not once it
+        # has stopped (suspended), when the status still keeps it.
+        setup = self.setup_status(profile, spec, pods_of("vscode"))
+        started = _started_at(_vscode_container(pods_of("vscode"))[1])
+        if setup and started and setup.get("startedAt") == started:
+            problem = manifests.setup_problem(setup)
+            if problem:
+                errors = [*(errors or []), problem]
 
         if spec["suspended"]:
             phase, message = "Suspended", "vscode scaled to 0"
@@ -1171,8 +1253,12 @@ class Operator:
         # nothing at all without any, as before there were options.
         direct = {"direct": spec["egress"]} if spec["egress"] else {}
 
+        # The setup script's last start; nothing without a script.
+        setup_key = {"setup": setup} if setup else {}
+
         return {
             **direct,
+            **setup_key,
             "observedGeneration": profile["metadata"].get("generation"),
             "phase": phase,
             "message": message,
@@ -1184,6 +1270,80 @@ class Operator:
             # this reconcile.
             "tokenRotatedAt": rotated,
         }
+
+    def setup_status(self, profile: dict, spec: dict, pods: list[dict]) -> Optional[dict]:
+        """
+        The profile's ``status.setup``: how its setup script went at its VS
+        Code container's last start (*pods*, its VS Code pods). ``None``,
+        which takes the key away, while its effective *spec* has no script.
+
+        ``result`` is ``done``, ``failed``, ``timedOut`` or ``unknown``
+        (``manifests.setup_result``), or ``running`` while that isn't known
+        yet; ``message`` the log's words for it; ``startedAt`` when the
+        container started.
+
+        The script runs before VS Code, so once the container is ready (VS
+        Code answers) its log says how it went: it is read then, from its
+        beginning, once per start, and later passes keep what was read. A
+        log that can't be read is tried again at the next pass. While no
+        VS Code container runs (suspended, or not started yet), or the one
+        that runs was made before the profile had a script (its pod has no
+        ``manifests.ANNOTATION_SETUP_HASH``), what the status said stays,
+        but for ``running``: the container that was starting has gone
+        without saying how it went, and the status says nothing.
+
+        One profile's log is read at a time, and no more of it than
+        ``manifests.SETUP_LOG_BYTES``: a change of the chart restarts every
+        profile with a script at once, and the admin has 256 MiB.
+        """
+        if not spec["setup"]:
+            return None
+
+        previous = (profile.get("status") or {}).get("setup")
+        if not isinstance(previous, dict):
+            previous = None
+
+        pod, container = _vscode_container(pods)
+        started = _started_at(container)
+        if not pod or not container or not started:
+            if previous and previous.get("result") == manifests.SETUP_RUNNING:
+                return None
+            return previous
+
+        # A pod made before the profile had a script (one held, or not
+        # restarted yet) was given none, and its log has nothing to say.
+        given = (pod["metadata"].get("annotations") or {}).get(manifests.ANNOTATION_SETUP_HASH)
+        if not given:
+            return previous
+
+        known = previous and previous.get("startedAt") == started
+        if known and previous.get("result") != manifests.SETUP_RUNNING:
+            return previous
+
+        if not container.get("ready"):
+            return {"result": manifests.SETUP_RUNNING, "message": SETUP_STARTING, "startedAt": started}
+
+        # The whole log from its start, up to the client's limit: the line
+        # comes before VS Code's own, after whatever the packages and the
+        # script printed. A read that fails mustn't fail the pass.
+        name = profile["metadata"]["name"]
+        try:
+            with self._setup_logs:
+                text = self.k8s.logs(pod["metadata"]["name"], "vscode", limit_bytes=manifests.SETUP_LOG_BYTES)
+        except (ApiError, OSError, ValueError, http.client.HTTPException) as error:
+            log.warning("profile %s: couldn't read the VS Code container's log for its setup script: %s", name, error)
+            text = ""
+
+        # The entrypoint always logs before VS Code starts: an empty log is
+        # one that couldn't be read.
+        if not text:
+            return {"result": manifests.SETUP_RUNNING, "message": SETUP_NOT_READ, "startedAt": started}
+
+        result = {**manifests.setup_result(text), "startedAt": started}
+        if result["result"] != "done":
+            log.warning("profile %s: setup script: %s", name, result["message"])
+
+        return result
 
     def set_status(self, name: str, status: dict, previous: Optional[dict] = None) -> None:
         """

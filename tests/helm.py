@@ -682,6 +682,121 @@ def check_prune_hours(suite: Suite) -> None:
         )
 
 
+def check_setup(suite: Suite) -> None:
+    """
+    A profile's setup script (profiles[].setup), written into its Profile
+    as given, as text and up to the CRD's maxLength in characters (the
+    chart reads it from the CRD, which the admin's tests hold to the
+    operator's), refused at helm's time otherwise; and
+    profileDefaults.setupTimeoutMinutes, 10 by default, handed to the
+    operator, and refused unless a whole number of minutes from 1 to 120.
+    """
+    import yaml
+
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin import manifests
+
+    crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+    longest = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["setup"][
+        "maxLength"
+    ]
+
+    with harness.scratch_directory("hc-helm-setup-") as scratch:
+
+        def with_setup(value: object) -> tuple[harness.Output, list[dict]]:
+            """
+            The profiles rendered with one profile, a, whose setup is
+            *value*, from a values file as a deployment gives it.
+            """
+            values = scratch / "values.yaml"
+            values.write_text(json.dumps({"profiles": [{"name": "a", "setup": value}]}), encoding="utf-8")
+            return profiles_rendered(options=("-f", str(values)))
+
+        script = 'set -x\nif ! command -v vault >/dev/null; then\n  echo "$HOME"\nfi\n'
+        rendered, documents = with_setup(script)
+        suite.check(
+            "a profile's setup script is written into its Profile as it is given",
+            rendered.ok and documents[0]["spec"]["setup"] == script,
+            rendered.text,
+        )
+
+        script_file = scratch / "setup.sh"
+        script_file.write_text(script, encoding="utf-8")
+        rendered, documents = profiles_rendered(
+            "profiles[0].name=a",
+            options=("--set-file", f"profiles[0].setup={script_file}"),
+        )
+        suite.check(
+            "...from a file with --set-file too",
+            rendered.ok and documents[0]["spec"]["setup"] == script,
+            rendered.text,
+        )
+
+        rendered, documents = with_setup(None)
+        suite.check("a null one is left out", rendered.ok and "setup" not in documents[0]["spec"], rendered.text)
+
+        for case, value in (("a number", 7), ("a list", ["echo hello"]), ("a map", {"run": "echo"})):
+            rendered, _ = with_setup(value)
+            suite.check(
+                f"{case} is refused",
+                not rendered.ok and "profiles: a's setup is a bash script, as text" in rendered.text,
+                rendered.text,
+            )
+
+        # The CRD counts characters, as the API server does: one of two
+        # bytes each is as long as one of one.
+        for case, value, ok in (
+            ("the longest the CRD takes", "#" * longest, True),
+            ("...of characters of two bytes each", "é" * longest, True),
+            ("one character longer", "#" * (longest + 1), False),
+            ("...of two bytes each", "é" * (longest + 1), False),
+        ):
+            rendered, documents = with_setup(value)
+            if ok:
+                suite.check(case, rendered.ok and documents[0]["spec"]["setup"] == value, rendered.text[-300:])
+            else:
+                suite.check(
+                    f"{case} is refused",
+                    not rendered.ok and f"setup script is longer than {longest} characters" in rendered.text,
+                    rendered.text[-300:],
+                )
+
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    defaults = profile_defaults(documents)
+    suite.check(
+        "by default, a setup script may run for 10 minutes",
+        defaults["setupTimeoutMinutes"] == 10 and manifests.setup_timeout_minutes(defaults) == 10,
+        json.dumps(defaults.get("setupTimeoutMinutes")),
+    )
+
+    for option in ("--set", "--set-json"):
+        rendered, documents = render_admin(options=(option, "profileDefaults.setupTimeoutMinutes=30"))
+        suite.check(
+            f"30 minutes ({option}) reach the operator as 30",
+            rendered.ok and manifests.setup_timeout_minutes(profile_defaults(documents)) == 30,
+            rendered.text,
+        )
+
+    refused = {
+        "nought": ("--set", "0"),
+        "over two hours": ("--set", "121"),
+        "a fraction": ("--set-json", "1.5"),
+        "a quoted number": ("--set-string", "10"),
+        "a word": ("--set", "ten"),
+        "empty": ("--set", ""),
+        "null": ("--set-json", "null"),
+        "true": ("--set", "true"),
+    }
+    for case, (option, value) in refused.items():
+        rendered, _ = render_admin(options=(option, f"profileDefaults.setupTimeoutMinutes={value}"))
+        suite.check(
+            f"a timeout of {case} is refused",
+            not rendered.ok and "profileDefaults.setupTimeoutMinutes is a whole number of minutes" in rendered.text,
+            rendered.text,
+        )
+
+
 def check_forwards(suite: Suite) -> None:
     """
     The forwards: profileDefaults.forwardHostTemplate and .forwards handed
@@ -1634,6 +1749,7 @@ SPEC_SAMPLES = {
     "dockerResources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "6Gi"}},
     "env": {"EDITOR": "vim", "TEAM": "a"},
     "envFrom": [{"secret": "team-a-dev"}, {"secret": "team-a.tokens"}],
+    "setup": 'if ! command -v vault >/dev/null; then\n  echo "installing: $HOME"\nfi\n',
     "extraVolumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "team-a-data"}}],
     "extraVolumeMounts": [{"name": "data", "mountPath": "/data"}],
 }
@@ -1814,6 +1930,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("the Docker sidecar's clean-up")
     check_prune_hours(suite)
+
+    suite.section("a profile's setup script")
+    check_setup(suite)
 
     suite.section("forwards")
     check_forwards(suite)

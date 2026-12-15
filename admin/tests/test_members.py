@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from hardcode_admin import approvals, totp, web
+from hardcode_admin import approvals, manifests, totp, web
 from hardcode_admin.auth import ADMIN, MEMBER, Users
 from hardcode_admin.mail import Mailer, SmtpSettings
 from hardcode_admin.web import REQUESTS_SECRET, SecretStore, create_app
@@ -1006,6 +1006,101 @@ class EnvFromTests(MemberTestCase):
         self.assertEqual(copied.status_code, 201)
         self.assertNotIn("envFrom", self.stored_spec("copy"), "each Secret is labelled for one profile")
         self.assertEqual(self.stored_spec("copy")["env"], {"X": "1"})
+
+
+class SetupTests(MemberTestCase):
+    """
+    A profile's setup script (spec.setup), which its VS Code container runs
+    at every start: an admin's to set, as text up to the CRD's length, and
+    a member's to see.
+    """
+
+    SCRIPT = "if ! command -v vault >/dev/null; then\n  echo installing\nfi\n"
+
+    def test_an_admin_sets_it_and_takes_it_away(self):
+        # That a change restarts VS Code is RestartsTests' (it needs the
+        # chart's pinned images, which these tests' defaults don't have).
+        self.profile("mine")
+
+        response = self.admin.patch("/api/profiles/mine", json={"setup": self.SCRIPT})
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.stored_spec("mine")["setup"], self.SCRIPT, "as it was given")
+
+        # Empty, blank or null takes it away.
+        for nothing in ("", "  \n", None):
+            with self.subTest(setup=nothing):
+                self.admin.patch("/api/profiles/mine", json={"setup": self.SCRIPT})
+                taken = self.admin.patch("/api/profiles/mine", json={"setup": nothing})
+                self.assertEqual(taken.status_code, 200)
+                self.assertNotIn("setup", self.stored_spec("mine"))
+
+    def test_a_member_sees_it_and_cant_set_it(self):
+        member = self.member()
+        self.profile("mine", owner=MEMBER_EMAIL)
+        self.admin.patch("/api/profiles/mine", json={"setup": self.SCRIPT})
+
+        for change in (self.SCRIPT + "echo mine\n", None):
+            with self.subTest(setup=change):
+                refused = member.patch("/api/profiles/mine", json={"setup": change})
+                self.assertEqual(refused.status_code, 403)
+                self.assertIn("only an admin can change setup", refused.json["error"])
+
+        self.assertEqual(self.stored_spec("mine")["setup"], self.SCRIPT)
+
+        shown = member.get("/api/profiles/mine").json
+        self.assertEqual(shown["spec"]["setup"], self.SCRIPT)
+        self.assertEqual(shown["spec"]["effective"]["setup"], self.SCRIPT)
+        self.assertEqual(shown["spec"]["effective"]["setupTimeoutMinutes"], manifests.SETUP_TIMEOUT_MINUTES)
+
+    def test_only_text_up_to_the_crds_length(self):
+        self.profile("mine")
+
+        for case, value in {
+            "a number": 7,
+            "a list": ["echo hello"],
+            "an object": {"script": "echo hello"},
+            "too long": "#" * (manifests.SETUP_MAX + 1),
+        }.items():
+            with self.subTest(case=case):
+                response = self.admin.patch("/api/profiles/mine", json={"setup": value})
+                self.assertEqual(response.status_code, 400, response.json)
+                self.assertIn("setup", response.json["error"])
+
+        self.assertNotIn("setup", self.stored_spec("mine"))
+
+        longest = "#" * (manifests.SETUP_MAX - 1) + "\n"
+        self.assertEqual(self.admin.patch("/api/profiles/mine", json={"setup": longest}).status_code, 200)
+
+    def test_windows_line_endings_become_bashs(self):
+        self.profile("mine")
+
+        self.admin.patch("/api/profiles/mine", json={"setup": "set -x\r\necho hello\r\n"})
+
+        self.assertEqual(self.stored_spec("mine")["setup"], "set -x\necho hello\n")
+
+    def test_a_crd_that_drops_it_is_said(self):
+        # Helm doesn't upgrade a CRD: an older one prunes spec.setup as the
+        # profile is written, and the container would start without it.
+        self.profile("mine")
+        self.k8s.profile_crd_lacks = {"setup"}
+
+        response = self.admin.patch("/api/profiles/mine", json={"setup": self.SCRIPT})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("it has no spec.setup", response.json["error"])
+        self.assertIn("kubectl apply -f crds/", response.json["error"])
+
+    def test_an_admins_copy_takes_it_and_a_members_doesnt(self):
+        member = self.member(profiles=2)
+        self.profile("mine", owner=MEMBER_EMAIL)
+        self.admin.patch("/api/profiles/mine", json={"setup": self.SCRIPT})
+
+        self.assertEqual(self.admin.post("/api/profiles", json={"name": "admins", "from": "mine"}).status_code, 201)
+        self.assertEqual(member.post("/api/profiles", json={"name": "members", "from": "mine"}).status_code, 201)
+
+        self.assertEqual(self.stored_spec("admins")["setup"], self.SCRIPT)
+        self.assertNotIn("setup", self.stored_spec("members"), "a member copies only what they may set")
 
 
 class GithubRepositoryTests(MemberTestCase):

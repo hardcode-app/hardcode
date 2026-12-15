@@ -93,6 +93,11 @@ A change is complete when all of these are true:
   chart give them to a profile. The chart's check (`templates/operator.yaml`)
   and the operator's (`manifests.egress_option_problem`) must agree, and
   `tests/helm.py` runs both over the same samples.
+- A profile's setup script (`spec.setup`) runs in its VS Code container,
+  as that container's user, and nowhere with more privilege (no init
+  container, no sidecar). It is an admin's and the chart's to set, like
+  `envFrom`; it is bounded by the chart's timeout, and it never keeps VS
+  Code from starting (`images/vscode/run-setup.sh`).
 - The Docker sidecar's runc wrapper (`images/docker/hardcode_runc.py`)
   does one thing: it gives containers and build steps the proxy's CA. It
   changes nothing else in a container's spec, reads an image's files only

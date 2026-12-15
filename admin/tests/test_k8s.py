@@ -297,6 +297,24 @@ class LogTests(unittest.TestCase):
         self.assertIn(f"&limitBytes={LOG_BYTES}", self.read(since_seconds=1800))
         self.assertLessEqual(LOG_BYTES, 16 * 1024 * 1024)
 
+    def test_a_smaller_limit_may_be_asked_for(self):
+        self.assertIn("&limitBytes=4096", self.read(limit_bytes=4096))
+
+    def test_a_log_that_isnt_utf8_is_read_all_the_same(self):
+        # Whatever the container wrote, a byte of Latin-1 or a character
+        # cut by the byte limit: its bad bytes are replaced, never refused.
+        client = K8s(env={"K8S_API": "http://127.0.0.1:8001", "K8S_NAMESPACE": "ns"})
+        written = "[setup] café\n".encode("latin-1") + "[vscode] setup script: done in 1s\n".encode() + "é".encode()[:1]
+
+        response = mock.MagicMock(status=200)
+        response.read.return_value = written
+        response.__enter__.return_value = response
+
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            text = client.logs("p-vscode-0", "vscode")
+
+        self.assertEqual(text, "[setup] caf\ufffd\n[vscode] setup script: done in 1s\n\ufffd")
+
 
 class DryRunTests(unittest.TestCase):
     """

@@ -8,7 +8,9 @@ that the operator builds them, and that a member sees only their own and
 asks for an entry an admin then approves; that a forward gets its Service,
 its Ingress at the host the chart makes and its port in the VS Code pod's
 NetworkPolicy, and goes with them, and that the API server takes the CRD's
-forwards as its schema says. The VS Code image isn't loaded (it is 12 GB),
+forwards as its schema says; that a setup script reaches its ConfigMap and
+the VS Code container's mount, and the API server holds it to the CRD's
+length. The VS Code image isn't loaded (it is 12 GB),
 so vscode pods stay Pending, but squid and CoreDNS come up for real, and a
 small probe pod in a VS Code container's network position checks that the
 NetworkPolicies are enforced (kind's own network plugin enforces them). A
@@ -46,6 +48,8 @@ CLUSTER = os.environ.get("CLUSTER", "hardcode-e2e")
 NAMESPACE = "hardcode-e2e"
 NODE_MEMORY = os.environ.get("KIND_NODE_MEMORY", "8g")
 KEEP_CLUSTER = os.environ.get("KEEP_CLUSTER") == "1"
+
+CRD = ROOT / "helm" / "hardcode" / "crds" / "profiles.hardcode-app.github.io.yaml"
 
 ADMIN_IMAGE = "hardcode-admin:e2e"
 SQUID_IMAGE = os.environ.get("SQUID_IMAGE", "hardcode-squid:test")
@@ -887,6 +891,80 @@ def check_env_from(suite: Suite, kubectl: Kubectl, api: AdminApi, member: AdminA
     )
 
 
+def check_setup(suite: Suite, kubectl: Kubectl, api: AdminApi, member: AdminApi) -> None:
+    """
+    A setup script for team-b's VS Code container (spec.setup), given
+    through the API: the operator puts it in a ConfigMap of team-b's,
+    which only the VS Code container mounts, and takes both away with it;
+    its *member*, signed in, can't set it. The API server holds a Profile's
+    script to the CRD's maxLength in characters, as the chart counts them.
+    """
+    suite.section("a setup script for the VS Code container")
+
+    script = "if ! command -v e2e-tool >/dev/null; then\n  echo installing\nfi\n"
+
+    def mounts_of(container: str) -> str:
+        path = f'{{.spec.template.spec.containers[?(@.name=="{container}")].volumeMounts[*].name}}'
+        return kubectl.field("sts/team-b-vscode", path)
+
+    reply = api.call("PATCH", "/api/profiles/team-b", {"setup": script})
+    suite.check("an admin gives team-b a setup script", "error" not in reply, str(reply))
+    suite.check(
+        "...which the operator puts in a ConfigMap of team-b's",
+        harness.wait_until(lambda: kubectl.exists("configmap/team-b-setup"), 60, 2),
+        kubectl.field("profile/team-b", "{.status.message}"),
+    )
+    suite.check(
+        "...as it was given",
+        kubectl.field("configmap/team-b-setup", "{.data.setup\\.sh}") == script.strip(),
+        kubectl("get", "configmap", "team-b-setup", "-o", "yaml").text,
+    )
+    suite.check(
+        "...and the VS Code container mounts, and not the Docker sidecar",
+        harness.wait_until(lambda: "setup-script" in mounts_of("vscode").split(), 60, 2)
+        and "setup-script" not in mounts_of("docker").split(),
+        f"{mounts_of('vscode')} / {mounts_of('docker')}",
+    )
+
+    reply = member.call("PATCH", "/api/profiles/team-b", {"setup": None})
+    suite.check("a member can't change it", "only an admin can change setup" in str(reply), str(reply))
+
+    # What the CRD's schema forbids, refused by the API server itself; a
+    # dry run, which stores nothing. PyYAML comes from the build image.
+    import yaml
+
+    crd = yaml.safe_load(CRD.read_text(encoding="utf-8"))
+    spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+    longest = spec["properties"]["setup"]["maxLength"]
+    for case, setup, ok in (
+        ("the longest script the CRD takes, of characters of two bytes each", "é" * longest, True),
+        ("one character longer", "#" * (longest + 1), False),
+    ):
+        profile = {
+            "apiVersion": "hardcode-app.github.io/v1alpha1",
+            "kind": "Profile",
+            "metadata": {"name": "e2e-setup"},
+            "spec": {"setup": setup},
+        }
+        created = kubectl("create", "--dry-run=server", "-f", "-", input=json.dumps(profile))
+        if ok:
+            suite.check(f"the API server takes {case}", created.ok, created.text[-300:])
+        else:
+            suite.check(
+                f"the API server refuses {case}",
+                not created.ok and "spec.setup" in created.text,
+                created.text[-300:],
+            )
+
+    reply = api.call("PATCH", "/api/profiles/team-b", {"setup": None})
+    suite.check(
+        "taken away, its ConfigMap goes, and the mount with it",
+        harness.wait_until(lambda: not kubectl.exists("configmap/team-b-setup"), 60, 2)
+        and "setup-script" not in mounts_of("vscode").split(),
+        str(reply),
+    )
+
+
 def check_suspend_and_delete(suite: Suite, kubectl: Kubectl, api: AdminApi) -> None:
     suite.section("suspend and delete")
 
@@ -916,6 +994,7 @@ def run_checks(suite: Suite) -> None:
             check_policies_enforced(suite, kubectl)
             check_docker_sidecar(suite, kubectl)
             check_env_from(suite, kubectl, api, member)
+            check_setup(suite, kubectl, api, member)
             check_suspend_and_delete(suite, kubectl, api)
 
 

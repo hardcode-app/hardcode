@@ -156,6 +156,10 @@ class K8s:
         or the text as it came with *raw* (or when it isn't JSON). *accept*
         is the answer's form asked for (``METADATA_ONLY`` for an object's
         metadata alone).
+
+        A body that isn't UTF-8 has its bad bytes replaced (U+FFFD), never
+        refused: a container's log is whatever the container wrote, and a
+        log cut at a byte limit can end inside a character.
         """
         url = self.base + path
         if query:
@@ -171,10 +175,10 @@ class K8s:
 
         try:
             with urllib.request.urlopen(request, timeout=timeout, context=self.context) as response:
-                text = response.read().decode()
+                text = response.read().decode(errors="replace")
                 status = response.status
         except urllib.error.HTTPError as error:
-            text = error.read().decode()
+            text = error.read().decode(errors="replace")
             status = error.code
 
         if raw:
@@ -307,19 +311,21 @@ class K8s:
         container: str,
         since_seconds: Optional[int] = None,
         tail_lines: Optional[int] = None,
+        limit_bytes: int = LOG_BYTES,
     ) -> str:
         """
         A container's log, or ``""`` when there is none to read (no such pod,
         or a container that hasn't started): all of it, or only what it
         wrote in the last *since_seconds*, or only its last *tail_lines*
         lines, which the kubelet reads from the end of the file; never more
-        than ``LOG_BYTES``.
+        than *limit_bytes* (``LOG_BYTES`` unless less is asked for), from
+        its start.
         """
         query = {
             "container": container,
             "sinceSeconds": since_seconds,
             "tailLines": tail_lines,
-            "limitBytes": LOG_BYTES,
+            "limitBytes": limit_bytes,
         }
         status, text = self.request("GET", f"/api/v1/namespaces/{self.namespace}/pods/{pod}/log", query=query, raw=True)
         return text if status == 200 else ""

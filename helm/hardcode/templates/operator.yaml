@@ -203,6 +203,18 @@ spec:
             {{- end }}
             {{- end }}
             {{- /*
+              How long a profile's setup script may run at a start: a whole
+              number of minutes from 1 to 120 (manifests.SETUP_TIMEOUT_MAX),
+              always set, as the operator would otherwise take its own 10
+              without a word. A number from a values file is a float to
+              Helm, one from --set an int; a quoted "10" is refused.
+            */}}
+            {{- $setupTimeout := .Values.profileDefaults.setupTimeoutMinutes }}
+            {{- $setupNumber := or (kindIs "int64" $setupTimeout) (kindIs "float64" $setupTimeout) }}
+            {{- if not (and $setupNumber (regexMatch "^[0-9]+$" (toString $setupTimeout)) (ge (float64 $setupTimeout) 1.0) (le (float64 $setupTimeout) 120.0)) }}
+            {{- fail "profileDefaults.setupTimeoutMinutes is a whole number of minutes from 1 to 120 (e.g. 10): how long a profile's setup script may run at a start" }}
+            {{- end }}
+            {{- /*
               The host template names {name} exactly once (splitting on it
               gives two parts), and with a name in it is a host name:
               dot-separated parts of a-z, 0-9 and -, each up to 63

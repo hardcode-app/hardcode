@@ -31,6 +31,14 @@ The VS Code image's start-up scripts, run for real without the 12 GB image.
   apt as root, and apt's own message for a package the archive doesn't
   have. Against a fake sudo and apt-get (tests/fixtures/fake_sudo.py and
   fake_apt.py).
+- The profile's setup script, which the entrypoint runs on Kubernetes
+  (hardcode-run-setup), with the real bash and timeout: in the home, with
+  the container's environment, under bash -euo pipefail, its lines
+  prefixed; stopped with what it started at its timeout; never held up by
+  what it leaves running; and the line it ends with, as the operator reads
+  it. Then the real entrypoint, with the commands around it recording
+  their calls (tests/fixtures/fake_call.py): the packages, then the
+  script, then VS Code, which starts whatever became of the script.
 
 Every container is memory-capped.
 """
@@ -56,6 +64,8 @@ SSH_KEY = VSCODE / "ssh-key.sh"
 GITHUB = VSCODE / "github.sh"
 GH_WRAPPER = VSCODE / "gh.sh"
 INSTALL_PACKAGES = VSCODE / "install-packages.sh"
+RUN_SETUP = VSCODE / "run-setup.sh"
+ENTRYPOINT = VSCODE / "entrypoint.sh"
 FIXTURES = ROOT / "tests" / "fixtures"
 
 # The real Marketplace's answer about the Docker and Ruby tools' extensions
@@ -1183,6 +1193,328 @@ def check_package_install(suite: Suite, scratch: Path) -> None:
     suite.check("usage is checked", not usage.ok and "usage:" in usage.text, usage.text)
 
 
+def setup_reading(log: str) -> dict:
+    """
+    What the Kubernetes operator makes of a VS Code container's log: how its
+    setup script went at its start.
+    """
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin.manifests import setup_result
+
+    return setup_result(log)
+
+
+def alive(pid: int) -> bool:
+    """
+    Whether process *pid* is still running: there, and not a zombie waiting
+    to be reaped.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+    # The state comes after the command's name, which is in brackets.
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def user_name() -> str:
+    """
+    This process's user's name, as id -un says it.
+    """
+    return harness.run(["id", "-un"]).text.strip()
+
+
+class SetupWorld:
+    """
+    A home and a bin folder for hardcode-run-setup (the real one, and the
+    real bash and timeout), whose runs write to a file: a test sees when the
+    runner itself ends, whatever the script leaves running.
+    """
+
+    def __init__(self, scratch: Path):
+        self.scratch = scratch
+        self.home = scratch / "setup-home"
+        self.bin = scratch / "setup-bin"
+        self.home.mkdir()
+        self.bin.mkdir()
+        shutil.copyfile(RUN_SETUP, self.bin / "hardcode-run-setup")
+        (self.bin / "hardcode-run-setup").chmod(0o755)
+        self.runs = 0
+
+    def environment(self, **more: str) -> dict:
+        return {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "HOME": str(self.home),
+            "FROM_THE_PROFILE": "from the profile's env",
+            **more,
+        }
+
+    def run(self, script: str, seconds: object = 30, stdin: str = "", wait: float = 60) -> tuple[int, str, float]:
+        """
+        Run *script* bounded by *seconds*, with *stdin* offered on its
+        standard input: the runner's exit code, what it logged, and how
+        long the runner took.
+        """
+        self.runs += 1
+        script_path = self.scratch / f"setup-{self.runs}.sh"
+        script_path.write_text(script, encoding="utf-8")
+        log_path = self.scratch / f"setup-{self.runs}.log"
+
+        started = time.monotonic()
+        with open(log_path, "w", encoding="utf-8") as log:
+            runner = subprocess.Popen(
+                ["hardcode-run-setup", str(script_path), str(seconds)],
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=self.environment(),
+                cwd=self.scratch,
+                text=True,
+            )
+            runner.communicate(stdin, timeout=wait)
+
+        elapsed = time.monotonic() - started
+
+        # The prefixer may still be writing the last of a script that left
+        # something running: a moment for it.
+        time.sleep(0.3)
+
+        return runner.returncode, log_path.read_text(encoding="utf-8"), elapsed
+
+
+def check_setup_script(suite: Suite, scratch: Path) -> None:
+    """
+    hardcode-run-setup, which the VS Code container's entrypoint runs on
+    Kubernetes for the profile's setup script.
+    """
+    world = SetupWorld(scratch)
+
+    # In the home, as the container's user, with its environment; every
+    # line prefixed, a last line without a newline too, blank lines left
+    # out, and the result on a line of its own after them.
+    script = 'echo "in $PWD as $(id -un)"\necho\necho "$FROM_THE_PROFILE" >&2\nprintf "no newline"\n'
+    code, log, _ = world.run(script)
+    lines = log.splitlines()
+    suite.check(
+        "a script that succeeds runs in the home, with the container's environment",
+        code == 0
+        and f"[setup] in {world.home} as {user_name()}" in lines
+        and "[setup] from the profile's env" in lines,
+        log,
+    )
+    suite.check(
+        "...every line it writes prefixed, and the result on a line of its own, last",
+        "[setup] no newline" in lines
+        and "[setup] " not in lines
+        and "" not in lines
+        and re.match(r"^\[vscode\] setup script: done in \d+s$", lines[-1]) is not None,
+        log,
+    )
+    suite.check(
+        "...and the operator reads it as done",
+        setup_reading(log)["result"] == "done" and lines[0].startswith("[vscode] setup script: running it in"),
+        f"{setup_reading(log)}\n{log}",
+    )
+
+    # bash -euo pipefail: a failing command, a failing pipeline and an unset
+    # variable each stop it there.
+    for name, failing in (
+        ("a command that fails", "false"),
+        ("a pipeline that fails part of the way", "false | true"),
+        ("an unset variable", 'echo "$NOT_SET_ANYWHERE"'),
+    ):
+        code, log, _ = world.run(f"echo before\n{failing}\necho after\n")
+        suite.check(
+            f"{name} stops the script (bash -euo pipefail), said with its exit status",
+            code == 1
+            and "[setup] before" in log
+            and "[setup] after" not in log
+            and re.search(
+                r"^\[vscode\] WARNING: setup script: failed with exit status 1 after \d+s; VS Code starts anyway$",
+                log,
+                re.M,
+            )
+            and setup_reading(log)["result"] == "failed",
+            log,
+        )
+
+    code, log, _ = world.run("exit 3\n")
+    suite.check(
+        "an exit status of the script's own is said",
+        code == 1 and setup_reading(log)["message"].startswith("failed with exit status 3 after "),
+        log,
+    )
+
+    # Nothing on its standard input: a prompt gets an end of file at once.
+    code, log, _ = world.run('if read -r line; then echo "read: $line"; else echo nothing to read; fi\n', stdin="yes\n")
+    suite.check("the script's standard input is empty", code == 0 and "[setup] nothing to read" in log, log)
+
+    # At its timeout it is stopped, and so is what it started.
+    child_pid = scratch / "setup-child.pid"
+    code, log, elapsed = world.run(f"sleep 300 &\necho $! > {child_pid}\nwait\n", seconds=2)
+    child = int(child_pid.read_text(encoding="utf-8"))
+    suite.check(
+        "a script still running at its timeout is stopped, and said to be",
+        code == 1
+        and 2 <= elapsed < 8
+        and "[vscode] WARNING: setup script: timed out after 2s and was stopped; VS Code starts anyway" in log
+        and setup_reading(log)["result"] == "timedOut",
+        f"{elapsed:.1f}s\n{log}",
+    )
+    suite.check("...with what it started", harness.wait_until(lambda: not alive(child), 5, 0.2), f"pid {child}")
+
+    # One that ignores TERM is killed ten seconds later, and so is what it
+    # started that ignores TERM too: Ubuntu's timeout kills the script
+    # alone, and the runner the rest of its process group.
+    stubborn_pid = scratch / "setup-stubborn.pid"
+    stubborn = f"(trap '' TERM; exec sleep 300) &\necho $! > {stubborn_pid}\n"
+    code, log, elapsed = world.run(f"trap '' TERM\n{stubborn}sleep 300\n", seconds=1)
+    child = int(stubborn_pid.read_text(encoding="utf-8"))
+    suite.check(
+        "...and one that ignores TERM is killed ten seconds on",
+        code == 1 and 11 <= elapsed < 20 and setup_reading(log)["result"] == "timedOut",
+        f"{elapsed:.1f}s\n{log}",
+    )
+    suite.check(
+        "...with what it started that ignores TERM too",
+        harness.wait_until(lambda: not alive(child), 5, 0.2),
+        f"pid {child}",
+    )
+
+    # One that goes at TERM, leaving behind something that ignores it: that
+    # is killed once its ten seconds are up, and only then is the result
+    # said. bash's word for the killed script isn't in the log.
+    code, log, elapsed = world.run(f"{stubborn}sleep 300\n", seconds=1)
+    child = int(stubborn_pid.read_text(encoding="utf-8"))
+    suite.check(
+        "what a script stopped at its timeout leaves behind ignoring TERM is killed ten seconds on",
+        code == 1
+        and 11 <= elapsed < 20
+        and not alive(child)
+        and setup_reading(log)["result"] == "timedOut"
+        and "Killed" not in log
+        and "Terminated" not in log,
+        f"{elapsed:.1f}s, pid {child}\n{log}",
+    )
+
+    # What it leaves running holds nothing up, though it still writes to
+    # the log through the prefixer, which keeps the pipe open: the script's
+    # last line is in the log at once all the same, before the result.
+    leftover_pid = scratch / "setup-leftover.pid"
+    code, log, elapsed = world.run(f"(sleep 300; echo late) &\necho $! > {leftover_pid}\necho started it\n")
+    leftover = int(leftover_pid.read_text(encoding="utf-8"))
+    lines = log.splitlines()
+    suite.check(
+        "a process the script leaves running doesn't hold up the start",
+        code == 0 and elapsed < 10 and setup_reading(log)["result"] == "done",
+        f"{elapsed:.1f}s\n{log}",
+    )
+    suite.check(
+        "...and the script's last line is logged before the result",
+        "[setup] started it" in lines and lines.index("[setup] started it") < len(lines) - 1,
+        log,
+    )
+    os.kill(leftover, 9)
+
+    code, log, _ = world.run("echo never\n", seconds="ten")
+    suite.check(
+        "a timeout that isn't whole seconds is said, and nothing runs",
+        code == 1 and "[setup] never" not in log and "isn't a whole number of seconds" in log,
+        log,
+    )
+
+    missing = harness.run(
+        ["hardcode-run-setup", scratch / "no-such-script.sh", "5"],
+        env=world.environment(),
+    )
+    suite.check(
+        "a script that isn't there is said",
+        missing.code == 1 and setup_reading(missing.text)["result"] == "failed" and "no script to run" in missing.text,
+        missing.text,
+    )
+
+
+def check_entrypoint_setup_order(suite: Suite, scratch: Path) -> None:
+    """
+    The real entrypoint, with HARDCODE_PACKAGES and HARDCODE_SETUP set as
+    the operator sets them, and the commands around the script recording
+    their calls: the packages first, then the script, then VS Code, which
+    starts whether the script succeeds, fails or times out.
+    """
+    bin_dir = scratch / "entrypoint-bin"
+    bin_dir.mkdir()
+    for name in ("hardcode-install-packages", "hardcode-ssh-key", "hardcode-sync-extensions", "code"):
+        shutil.copyfile(FIXTURES / "fake_call.py", bin_dir / name)
+        (bin_dir / name).chmod(0o755)
+    for name, source in (("hardcode-run-setup", RUN_SETUP), ("hardcode-entrypoint", ENTRYPOINT)):
+        shutil.copyfile(source, bin_dir / name)
+        (bin_dir / name).chmod(0o755)
+
+    def start(script: Optional[str], seconds: str = "30") -> tuple[harness.Output, list[str]]:
+        home = scratch / f"entrypoint-home-{time.monotonic_ns()}"
+        home.mkdir()
+        calls = home / "calls.jsonl"
+        calls.write_text("", encoding="utf-8")
+
+        environment = {
+            key: value for key, value in os.environ.items() if not key.endswith("_PROXY") and not key.endswith("_proxy")
+        }
+        environment.update(
+            {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "HOME": str(home),
+                "FAKE_CALLS": str(calls),
+                "HARDCODE_PACKAGES": "jq",
+            },
+        )
+        if script is not None:
+            script_path = home / "setup.sh"
+            script_path.write_text(script, encoding="utf-8")
+            environment.update({"HARDCODE_SETUP": str(script_path), "HARDCODE_SETUP_TIMEOUT": seconds})
+
+        output = harness.run(["hardcode-entrypoint"], env=environment, timeout=60)
+        names = [json.loads(line)["name"] for line in calls.read_text(encoding="utf-8").splitlines() if line]
+
+        # The extensions' watcher starts in the background, just before VS Code.
+        return output, [name for name in names if name != "hardcode-sync-extensions"]
+
+    # The script records itself, with the variable the profile's
+    # environment gave the entrypoint.
+    record = 'printf \'{"name": "setup", "args": []}\\n\' >> "$FAKE_CALLS"\n'
+
+    output, calls = start(record)
+    suite.check(
+        "the entrypoint runs the profile's packages, then its setup script, then VS Code",
+        output.ok and calls == ["hardcode-ssh-key", "hardcode-install-packages", "setup", "code"],
+        f"{calls}\n{output.text}",
+    )
+
+    output, calls = start(record + "exit 7\n")
+    suite.check(
+        "...and VS Code starts when the script fails",
+        output.ok and calls[-2:] == ["setup", "code"] and "failed with exit status 7" in output.text,
+        f"{calls}\n{output.text}",
+    )
+
+    output, calls = start(record + "sleep 300\n", seconds="1")
+    suite.check(
+        "...or times out",
+        output.ok and calls[-2:] == ["setup", "code"] and "timed out after 1s" in output.text,
+        f"{calls}\n{output.text}",
+    )
+
+    output, calls = start(None)
+    suite.check(
+        "without a script (Compose, or a profile with none) nothing is run for it",
+        output.ok
+        and calls == ["hardcode-ssh-key", "hardcode-install-packages", "code"]
+        and "setup script" not in output.text,
+        f"{calls}\n{output.text}",
+    )
+
+
 def run_checks(suite: Suite) -> None:
     with harness.scratch_directory("hc-images-") as scratch, Docker() as docker:
         suite.section("ssh proxy configuration")
@@ -1212,6 +1544,10 @@ def run_checks(suite: Suite) -> None:
 
         suite.section("the profile's own Ubuntu packages, installed at start on Kubernetes")
         check_package_install(suite, scratch)
+
+        suite.section("the profile's setup script, run at start on Kubernetes")
+        check_setup_script(suite, scratch)
+        check_entrypoint_setup_order(suite, scratch)
 
 
 if __name__ == "__main__":

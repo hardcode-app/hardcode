@@ -18,8 +18,9 @@ A member sees only the profiles they own (``spec.owner``), and another's is
 blocked traffic, delete, and create up to their limit), and what their
 rights say with the allowlist: nothing, ask (each change that would let the
 sandbox reach more waits for an admin), or edit. The image, the Docker
-sidecar, the memory limits, the Ingress host, the forwards, the volumes and
-the rest of the settings, the shared list and the accounts are an admin's:
+sidecar, the memory limits, the Ingress host, the forwards, the volumes, the
+setup script and the rest of the settings, the shared list and the accounts
+are an admin's:
 a forward publishes a server in the sandbox, with no token, to whoever
 reaches its host, and the shared list reaches every profile. So is a
 profile's access option: which of the chart's named sets of Ingress
@@ -199,8 +200,9 @@ PATCH_RETRIES = 4
 # The largest request body the API reads, signing in included: anyone who
 # can reach the sign-in page could otherwise have the admin, and the operator
 # in the same process, read and parse as much as they send, in a container
-# of 256 MiB. A profile's whole allowlist as text, the largest body there
-# is, is a few kilobytes; one Kubernetes object can't exceed 1.5 MiB.
+# of 256 MiB. The largest bodies there are, a profile's whole allowlist as
+# text and its setup script (at most 65536 characters, 256 KiB as UTF-8),
+# fit with room to spare; one Kubernetes object can't exceed 1.5 MiB.
 MAX_BODY_BYTES = 1024 * 1024
 
 # How long the On your network card's Check waits for its names' lookups,
@@ -227,6 +229,7 @@ EDITABLE_FIELDS = (
     "resources",
     "env",
     "envFrom",
+    "setup",
     "vscodeHost",
     "networkPolicy",
     "upstreamDNS",
@@ -245,6 +248,9 @@ MEMORY_LIMITS = {"vscode": ("resources", "VS Code container"), "docker": ("docke
 # what a Secret's name is, as the refusals say.
 ENV_FROM_SHAPE = "envFrom is a list of {secret: <name>}, a Secret in this namespace each"
 SECRET_NAME_RULE = "a-z, 0-9, - and ., up to 253 characters, starting and ending with a letter or digit"
+
+# What a PATCH gives a profile's setup script as, in the words of a refusal.
+SETUP_SHAPE = "setup is the setup script, as text (bash), or empty or null for none"
 
 # What a member may change with PATCH /api/profiles/<name> on a profile of
 # theirs; everything else in EDITABLE_FIELDS, the memory limits and the
@@ -1099,6 +1105,20 @@ class AdminApi:
             raise HttpError(500, f"envFrom: {manifests.CRD_WITHOUT_ENV_FROM}; the profile was written without it")
 
     @staticmethod
+    def check_setup_kept(asked: dict, written: dict) -> None:
+        """
+        Refuse (500) a write that gave a profile a setup script (*asked*'s
+        ``setup``) the API server didn't keep (*written*): its Profile CRD
+        is older than the chart, and drops spec.setup, so the VS Code
+        container would quietly start without running it.
+        """
+        wanted = asked.get("setup")
+        kept = (written.get("spec") or {}).get("setup")
+
+        if wanted and kept != wanted:
+            raise HttpError(500, f"setup: {manifests.CRD_WITHOUT_SETUP}; the profile was written without it")
+
+    @staticmethod
     def check_egress_kept(asked: dict, written: dict) -> None:
         """
         Refuse (500) a write that gave a profile egress options (*asked*'s
@@ -1438,6 +1458,10 @@ class AdminApi:
         if "envFrom" in spec:
             spec["envFrom"] = self.env_from(spec["envFrom"])
 
+        # The setup script, as bash will read it.
+        if "setup" in spec:
+            spec["setup"] = self.setup_script(spec["setup"])
+
         # The whole allowlist, as the text editor sends it: a github:OWNER/REPO
         # line is written as its two entries, as the form's Add writes them.
         if "allowlist" in spec:
@@ -1486,6 +1510,29 @@ class AdminApi:
             names.append(name)
 
         return [{"secret": name} for name in names] or None
+
+    @staticmethod
+    def setup_script(value: object) -> Optional[str]:
+        """
+        A profile's setup script from a PATCH (``setup``), as the spec keeps
+        it: the text, with Windows' line endings made bash's (a carriage
+        return would end every command's last word); ``None``, which takes
+        the field away, for an empty or blank text or ``None``. 400 for
+        anything but text, or for one longer than the CRD takes
+        (``manifests.SETUP_MAX`` characters).
+        """
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise HttpError(400, SETUP_SHAPE)
+
+        script = value.replace("\r\n", "\n")
+        if not script.strip():
+            return None
+        if len(script) > manifests.SETUP_MAX:
+            raise HttpError(400, f"setup: a setup script is at most {manifests.SETUP_MAX} characters")
+
+        return script
 
     @staticmethod
     def memory_limits_asked(data: dict) -> dict:
@@ -2276,11 +2323,13 @@ class AdminApi:
         (``egress_names``); a copy never takes its source's, so that an
         empty choice is the chart's default, as the dialog says, and its
         direct paths are the ones the dialog shows chosen, nor its
-        ``envFrom``, whose Secrets are labelled for the source alone. A
-        member's is their own, and only as many as their rights allow; they
-        copy only their own profiles, and only what they may set themselves
-        (``MEMBER_COPIED``), and can't give it an image, a host, an owner,
-        an access option or egress options.
+        ``envFrom``, whose Secrets are labelled for the source alone; it
+        takes the rest of its source's spec, its ``setup`` script
+        included. A member's is their own, and only as many as their
+        rights allow; they copy only their own profiles, and only what they
+        may set themselves (``MEMBER_COPIED``: not the setup script), and
+        can't give it an image, a host, an owner, an access option or
+        egress options.
 
         With the chart's host templates, a name they make no host name of is
         refused: its VS Code host, or a forward's it would have (the chart's,
@@ -2469,8 +2518,9 @@ class AdminApi:
         empty: the chart's default), and its ``egress`` options
         (``egress_names``; empty: none), and change the VS Code container's
         and the Docker sidecar's memory limits (``memoryLimit``:
-        ``memory_limit_patch``), and the Secrets it takes environment
-        variables from (``envFrom``: ``env_from``). A member may change only
+        ``memory_limit_patch``), the Secrets it takes environment
+        variables from (``envFrom``: ``env_from``), and its setup script
+        (``setup``: ``setup_script``). A member may change only
         ``MEMBER_EDITABLE``.
         """
         user = self.require("full")
@@ -2513,6 +2563,7 @@ class AdminApi:
                 updated = self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, {"spec": patch}))
                 self.check_access_kept(patch, updated)
                 self.check_env_from_kept(patch, updated)
+                self.check_setup_kept(patch, updated)
                 self.check_egress_kept(patch, updated)
                 restarts = manifests.restarts(profile, updated, self.defaults)
                 return self.respond({**self.summarise(updated), **self.restarting(restarts, updated)})

@@ -472,3 +472,33 @@ tr.highlight td:first-child {
     white-space: pre-wrap;
     word-break: break-all;
 }
+
+/* A profile's setup script in the settings: a box of a few lines, which
+   grows when dragged, or the script as read-only text; under it, how it
+   went at the VS Code container's last start, in red when it didn't. */
+.setup-script {
+    min-width: 0;
+}
+
+.setup-script textarea {
+    min-height: 160px;
+}
+
+.setup-script pre {
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-2);
+    max-height: 320px;
+    overflow: auto;
+    white-space: pre;
+}
+
+.setup-result {
+    margin-top: 4px;
+}
+
+.setup-result.failed {
+    color: var(--danger);
+}

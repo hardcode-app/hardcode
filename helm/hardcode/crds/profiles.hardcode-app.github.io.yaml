@@ -113,6 +113,26 @@ spec:
                   items:
                     type: string
                     pattern: '^[a-z0-9][a-z0-9+.-]+$'
+                # The maxLength is the admin's manifests.SETUP_MAX; the
+                # admin's tests check it, and the chart's check of
+                # profiles[] has the same.
+                setup:
+                  type: string
+                  maxLength: 65536
+                  description: >-
+                    A bash script the VS Code container runs at every start, after the
+                    profile's packages and before VS Code: for tools the Ubuntu archive
+                    doesn't have, such as a vendor's CLI. It runs as the container's user
+                    (dev, who has sudo), in the home, with the profile's env and envFrom
+                    and the proxy settings, under bash -euo pipefail; its output goes to the
+                    container's log, each line starting [setup]. It is stopped after the
+                    chart's profileDefaults.setupTimeoutMinutes (10 by default). A failure
+                    or a timeout doesn't keep VS Code from starting: the profile's status
+                    says so (status.setup). The container's filesystem starts fresh each
+                    time, and only the home and the shared volume are kept, so a script
+                    checks before it acts. A change restarts the VS Code container's pod.
+                    Anyone who can read the Profile can read it: no secrets (use envFrom).
+                    Only admins and the chart set it.
                 owner:
                   type: string
                   description: >-
@@ -316,3 +336,12 @@ spec:
                   type: array
                   description: The egress options the profile has (spec.egress), each a path the proxy doesn't see.
                   items: { type: string }
+                setup:
+                  type: object
+                  description: How the setup script (spec.setup) went at the VS Code container's last start, while the profile has one.
+                  properties:
+                    result:
+                      type: string
+                      description: done, failed, timedOut, unknown (the container's log says nothing of it), or running.
+                    message: { type: string, description: "What the container's log says of it, such as: failed with exit status 3 after 4s." }
+                    startedAt: { type: string, description: When the VS Code container it ran in started. }

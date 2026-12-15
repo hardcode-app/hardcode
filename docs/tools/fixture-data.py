@@ -223,6 +223,26 @@ def declarative_requests(text: str, languages: list[str]) -> list[dict]:
     return found
 
 
+# team-a's setup script: the team's own CLI (a made-up one, from a made-up
+# company's server), one release, checked against its pinned sha256.
+SETUP_SCRIPT = """# ourctl, the team's CLI: one release, checked against its pinned sha256.
+ourctl_version=2.4.1
+ourctl_sha256=6f2d0c8e1b5a49e3a7c4d9f0b2e8a1c35d7f9e0a4b6c8d2e1f3a5b7c9d0e2f41
+folder="$HOME/.local/opt/ourctl-$ourctl_version"
+
+if [ ! -x "$folder/ourctl" ]; then
+  mkdir -p "$folder"
+  curl -fsSL -o "$folder/ourctl.part" "https://artifacts.ourcompany.example/ourctl/$ourctl_version/ourctl-linux-amd64"
+  echo "$ourctl_sha256  $folder/ourctl.part" | sha256sum --check --status
+  chmod +x "$folder/ourctl.part"
+  mv "$folder/ourctl.part" "$folder/ourctl"
+fi
+
+mkdir -p ~/.local/bin
+ln -sfn "$folder/ourctl" ~/.local/bin/ourctl
+"""
+
+
 def profile_object(name: str, spec: dict, phase: str, message: str, created: str, dns_ip: str) -> dict:
     """
     A Profile as the API server would return it, status included.
@@ -442,12 +462,19 @@ def main(stage: Path) -> None:
             "envFrom": [{"secret": "team-a-dev"}],
             # The dev database, directly.
             "egress": ["mssql"],
+            # The team's own CLI, which the Ubuntu archive doesn't have.
+            "setup": SETUP_SCRIPT,
         },
         "Ready",
         "",
         "2026-09-12T08:00:00Z",
         "10.96.41.7",
     )
+    team_a["status"]["setup"] = {
+        "result": "done",
+        "message": "done in 6s",
+        "startedAt": "2026-10-08T09:38:52Z",
+    }
     team_b = profile_object(
         "team-b",
         {"allowlist": template, "image": "ghcr.io/ourcompany/hardcode-vscode:1.3.2"},

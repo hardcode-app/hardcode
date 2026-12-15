@@ -303,7 +303,15 @@ languages while the chart's `profileDefaults.languages` is empty.
   Dockerfile steps are built by your computer's Docker, with your
   computer's network, not through the allowlist. On Kubernetes, a
   profile's packages are installed by its VS Code container at start,
-  through its proxy, from the Ubuntu archive every profile allows.
+  through its proxy, from the Ubuntu archive every profile allows, and
+  its setup script runs there too, inside the sandbox: as `dev`, with the
+  `sudo` that user has anyway, through the proxy and its allowlist, with
+  no access a terminal in VS Code doesn't have. It is bounded by the
+  chart's timeout, which stops it and what it started in its process
+  group (the profile's `env` can't lengthen it), and a failure or a
+  timeout doesn't keep VS Code from starting. What it
+  downloads is only as trustworthy as its check: the script pins each
+  download's sha256 ([Kubernetes](kubernetes.md#a-profiles-setup-script)).
 
 ### Your computer's resources
 
@@ -377,8 +385,9 @@ languages while the chart's `profileDefaults.languages` is empty.
   Taking something away is never held back.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
   Docker sidecar, the volumes and extra mounts, the environment (and the
-  Secrets it is taken from), the network policy settings, the Ingress
-  host, the access option, the egress options and the forwards. A member's
+  Secrets it is taken from), the setup script, the network policy
+  settings, the Ingress host, the access option, the egress options and
+  the forwards. A member's
   own profiles, and their copies of them, get the chart's defaults for
   these, as many as their rights allow; a copy keeps its source's
   allowlist, read-write entries included, but not its forwards.
@@ -408,6 +417,17 @@ languages while the chart's `profileDefaults.languages` is empty.
   a container's `env` precedence over `envFrom`. The rule is `envFrom`'s:
   `extraVolumes`, which only admins and the chart set too, mount what
   they name as it is, a Secret of the namespace included.
+- **A setup script is an admin's, and holds no secrets.** Only an admin,
+  or the chart, sets a profile's setup script (`spec.setup`): it runs in
+  the sandbox at every start, and a member's copy of a profile doesn't
+  take it. It is kept in the Profile, and in a ConfigMap the operator
+  makes, so anyone who can read either can read it, the profile's member
+  on its Settings tab included: a token it needs comes from a Secret,
+  through `envFrom`. The operator reads the VS Code container's log, once
+  per start, for the line that says how the script went; the script's
+  output is in that log for anyone who can read it. That status is the
+  sandbox's own word, which anything running in it can write: it tells
+  an admin how the script went, and is no evidence about the sandbox.
 - **The cluster's shared list is an admin's.** Its entries and forwards
   (the ConfigMap `hardcode-shared`) reach every profile, those made later
   and members' included, so only an admin adds or removes them; a profile

@@ -292,19 +292,24 @@ class FakeK8s:
         container: str,
         since_seconds: int | None = None,
         tail_lines: int | None = None,
+        limit_bytes: int | None = None,
     ) -> str:
         """
         A container's log from ``logs_by_pod`` (``"<pod>/<container>"``),
-        only its last *tail_lines* lines when asked, as the kubelet does.
-        Every read is recorded in ``log_reads``.
+        only its last *tail_lines* lines when asked, and no more than
+        *limit_bytes* characters, as the kubelet does. Every read is
+        recorded in ``log_reads``.
         """
-        self.log_reads.append({"pod": pod, "container": container, "since": since_seconds, "tail": tail_lines})
+        read = {"pod": pod, "container": container, "since": since_seconds, "tail": tail_lines}
+        if limit_bytes is not None:
+            read["limit"] = limit_bytes
+        self.log_reads.append(read)
         text = self.logs_by_pod.get(f"{pod}/{container}", "")
 
-        if tail_lines is None:
-            return text
+        if tail_lines is not None:
+            text = "".join(text.splitlines(keepends=True)[-tail_lines:])
 
-        return "".join(text.splitlines(keepends=True)[-tail_lines:])
+        return text[:limit_bytes] if limit_bytes is not None else text
 
     def watch(self, *args, **kwargs) -> None:
         return None

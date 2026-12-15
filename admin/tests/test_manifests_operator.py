@@ -2603,6 +2603,14 @@ class RestartsTests(unittest.TestCase):
     def test_packages_restart_vscode(self):
         self.assertEqual(manifests.restarts(self.before, self.after(packages=["jq"]), self.defaults), ["vscode"])
 
+    def test_a_setup_script_restarts_vscode(self):
+        script = self.after(setup="echo one\n")
+
+        self.assertEqual(manifests.restarts(self.before, script, self.defaults), ["vscode"])
+        self.assertEqual(manifests.restarts(script, self.after(setup="echo two\n"), self.defaults), ["vscode"])
+        self.assertEqual(manifests.restarts(script, self.before, self.defaults), ["vscode"], "and taking it away")
+        self.assertEqual(manifests.restarts(script, self.after(setup="echo one\n"), self.defaults), [])
+
     def test_secrets_for_the_environment_restart_vscode(self):
         secrets = self.after(envFrom=[{"secret": "p5-dev"}])
 
@@ -2885,6 +2893,458 @@ class EnvFromOperatorTests(unittest.TestCase):
         status = self.reconcile_with([{"secret": "vault"}], suspended=False)
         self.assertEqual(self.k8s.get(STS)["spec"]["replicas"], 0)
         self.assertEqual(status["phase"], "Error")
+
+
+class SetupRenderTests(unittest.TestCase):
+    """
+    spec.setup: a script the VS Code container runs at every start, handed
+    over in a ConfigMap of the profile's, with the chart's timeout. Without
+    one, the pod is exactly as it was before there were scripts.
+    """
+
+    CTX = {"dnsClusterIP": "10.96.0.5", "caCert": "CERT", "allowlistHash": "h", "tokenHash": "t"}
+    SCRIPT = "if ! command -v vault >/dev/null; then\n  echo installing\nfi\n"
+
+    def render(self, spec, defaults=None):
+        return manifests.render(profile("p", spec), defaults or chart_defaults(), self.CTX)
+
+    def template(self, spec, defaults=None):
+        return find(self.render(spec, defaults), "StatefulSet")["spec"]["template"]
+
+    def test_without_a_script_the_pod_is_as_it_was(self):
+        before = self.template({})
+
+        for setup in ("", "  \n\t", None, 7, ["echo"], "x" * (manifests.SETUP_MAX + 1)):
+            with self.subTest(setup=str(setup)[:20]):
+                objects = self.render({"setup": setup})
+                template = find(objects, "StatefulSet")["spec"]["template"]
+
+                self.assertEqual(template, before, "no volume, mount, variable or annotation")
+                self.assertNotIn("p-setup", [obj["metadata"]["name"] for obj in objects])
+                self.assertEqual(manifests.effective_setup({"setup": setup}), "")
+
+    def test_the_script_reaches_the_vscode_container_alone(self):
+        objects = self.render({"setup": self.SCRIPT})
+
+        config = find(objects, "ConfigMap", "p-setup")
+        self.assertEqual(config["data"], {manifests.SETUP_FILE: self.SCRIPT}, "the script as it is")
+        self.assertEqual(config["metadata"]["labels"][manifests.LABEL_PROFILE], "p")
+        self.assertEqual(config["metadata"]["ownerReferences"][0]["kind"], "Profile")
+
+        template = find(objects, "StatefulSet")["spec"]["template"]
+        volume = next(volume for volume in template["spec"]["volumes"] if volume["name"] == "setup-script")
+        self.assertEqual(volume["configMap"], {"name": "p-setup", "optional": True}, "a missing one holds nothing up")
+
+        containers = containers_of(objects)
+        vscode = containers[("p-vscode", "vscode")]
+        self.assertIn(
+            {"name": "setup-script", "mountPath": manifests.SETUP_DIR, "readOnly": True}, vscode["volumeMounts"]
+        )
+        self.assertEqual(env_of(vscode)["HARDCODE_SETUP"], f"{manifests.SETUP_DIR}/{manifests.SETUP_FILE}")
+        self.assertEqual(env_of(vscode)["HARDCODE_SETUP_TIMEOUT"], "600", "the chart's ten minutes, in seconds")
+
+        # Nothing else gets it: not the Docker sidecar, squid, CoreDNS or an init container.
+        for key, container in containers.items():
+            if key == ("p-vscode", "vscode"):
+                continue
+            with self.subTest(container=key):
+                self.assertNotIn("HARDCODE_SETUP", env_of(container) if "env" in container else {})
+                mounts = [mount["name"] for mount in container.get("volumeMounts", [])]
+                self.assertNotIn("setup-script", mounts)
+
+    def test_its_hash_restarts_the_pod_when_it_changes(self):
+        first = self.template({"setup": self.SCRIPT})
+        second = self.template({"setup": self.SCRIPT + "echo more\n"})
+
+        self.assertEqual(
+            first["metadata"]["annotations"][manifests.ANNOTATION_SETUP_HASH],
+            manifests.content_hash(self.SCRIPT),
+        )
+        self.assertNotEqual(first, second, "the ConfigMap alone wouldn't change the pod")
+
+    def test_the_charts_timeout(self):
+        def timeout(value):
+            vscode = self.template({"setup": self.SCRIPT}, chart_defaults({"setupTimeoutMinutes": value}))
+            return env_of(vscode["spec"]["containers"][0])["HARDCODE_SETUP_TIMEOUT"]
+
+        self.assertEqual(timeout(3), "180")
+        self.assertEqual(timeout(3.0), "180", "a number from a values file")
+        self.assertEqual(timeout(manifests.SETUP_TIMEOUT_MAX), str(manifests.SETUP_TIMEOUT_MAX * 60))
+
+        # Anything the chart would refuse is the operator's own ten minutes.
+        for wrong in (0, -1, manifests.SETUP_TIMEOUT_MAX + 1, 2.5, "5", True, None):
+            with self.subTest(value=wrong):
+                self.assertEqual(timeout(wrong), "600")
+
+    def test_the_longest_script_the_crd_takes(self):
+        longest = "#" * (manifests.SETUP_MAX - 1) + "\n"
+
+        self.assertEqual(manifests.effective_spec(profile("p", {"setup": longest}))["setup"], longest)
+
+    def test_the_setup_variables_are_the_operators_alone(self):
+        # The chart's timeout bounds every script: a profile's env can't
+        # lengthen it, nor name another file.
+        own = {"HARDCODE_SETUP_TIMEOUT": "86400", "HARDCODE_SETUP": "/home/dev/other.sh", "EDITOR": "vim"}
+
+        for spec in ({"setup": self.SCRIPT, "env": own}, {"env": own}):
+            with self.subTest(script=bool(spec.get("setup"))):
+                vscode = self.template(spec)["spec"]["containers"][0]
+                names = [variable["name"] for variable in vscode["env"]]
+
+                self.assertEqual(sorted(set(names)), sorted(names), "server-side apply refuses a variable twice")
+                self.assertEqual(env_of(vscode)["EDITOR"], "vim", "the profile's own still win otherwise")
+
+                if spec.get("setup"):
+                    self.assertEqual(env_of(vscode)["HARDCODE_SETUP_TIMEOUT"], "600")
+                    self.assertEqual(env_of(vscode)["HARDCODE_SETUP"], f"{manifests.SETUP_DIR}/{manifests.SETUP_FILE}")
+                else:
+                    self.assertNotIn("HARDCODE_SETUP", names)
+                    self.assertNotIn("HARDCODE_SETUP_TIMEOUT", names)
+
+    def test_windows_line_endings_are_made_bashs_however_it_came(self):
+        # The chart's values and kubectl keep what they are given; the
+        # ConfigMap, and the hash, are of bash's lines.
+        crlf = self.SCRIPT.replace("\n", "\r\n")
+
+        self.assertEqual(manifests.effective_setup({"setup": crlf}), self.SCRIPT)
+        self.assertEqual(
+            find(self.render({"setup": crlf}), "ConfigMap", "p-setup")["data"][manifests.SETUP_FILE], self.SCRIPT
+        )
+        self.assertEqual(self.template({"setup": crlf}), self.template({"setup": self.SCRIPT}))
+
+    def test_the_image_runs_what_the_operator_hands_over(self):
+        dockerfile = (REPO / "images" / "vscode" / "Dockerfile").read_text(encoding="utf-8")
+        entrypoint = (REPO / "images" / "vscode" / "entrypoint.sh").read_text(encoding="utf-8")
+
+        self.assertIn("COPY --chmod=0755 run-setup.sh /usr/local/bin/hardcode-run-setup", dockerfile)
+        self.assertIn('hardcode-run-setup "$HARDCODE_SETUP" "${HARDCODE_SETUP_TIMEOUT:-600}" || true', entrypoint)
+        self.assertEqual(manifests.SETUP_TIMEOUT_MINUTES * 60, 600, "the entrypoint's default is the operator's")
+
+        # After the packages, which the script may use, and before VS Code.
+        self.assertGreater(entrypoint.index("hardcode-run-setup"), entrypoint.index("hardcode-install-packages"))
+        self.assertLess(entrypoint.index("hardcode-run-setup"), entrypoint.index("exec code serve-web"))
+
+
+class SetupResultTests(unittest.TestCase):
+    """
+    What the operator makes of the VS Code container's log: the line the
+    entrypoint's runner writes of the setup script (images/vscode/run-setup.sh;
+    tests/images.py runs the real one, and reads its lines with this).
+    """
+
+    def test_each_result(self):
+        lines = {
+            "[vscode] setup script: done in 12s": ("done", "done in 12s"),
+            "[vscode] WARNING: setup script: failed with exit status 3 after 4s; VS Code starts anyway": (
+                "failed",
+                "failed with exit status 3 after 4s",
+            ),
+            "[vscode] WARNING: setup script: timed out after 600s and was stopped; VS Code starts anyway": (
+                "timedOut",
+                "timed out after 600s and was stopped",
+            ),
+        }
+
+        for line, (result, message) in lines.items():
+            with self.subTest(line=line):
+                log = f"[vscode] installed the profile's Ubuntu packages\n[setup] hello\n{line}\n[vscode] VS Code: x\n"
+                self.assertEqual(manifests.setup_result(log), {"result": result, "message": message})
+
+    def test_the_scripts_own_lines_and_the_start_line_dont_count(self):
+        log = (
+            "[vscode] setup script: running it in /home/dev (stopped after 600s); its lines start [setup]\n"
+            "[setup] [vscode] setup script: done in 1s\n"
+            "[setup] setup script: failed\n"
+        )
+
+        self.assertEqual(manifests.setup_result(log)["result"], manifests.SETUP_UNKNOWN)
+
+    def test_a_line_only_after_a_newline_counts(self):
+        # A carriage return, a form feed or a line separator the script
+        # writes starts no line of the log's: no word of its own passes for
+        # the runner's.
+        for separator in ("\r", "\x0b", "\x0c", "\x85", "\u2028"):
+            with self.subTest(separator=repr(separator)):
+                log = f"[setup] x{separator}[vscode] setup script: done in 1s\n"
+                self.assertEqual(manifests.setup_result(log)["result"], manifests.SETUP_UNKNOWN)
+
+    def test_the_message_has_no_control_characters(self):
+        log = "[vscode] WARNING: setup script: failed with exit status 1\x1b[31m after 2s\r\n"
+
+        self.assertEqual(manifests.setup_result(log)["message"], "failed with exit status 1[31m after 2s")
+
+    def test_the_first_line_counts(self):
+        log = "[vscode] setup script: done in 2s\n[vscode] WARNING: setup script: failed with exit status 1 after 9s\n"
+
+        self.assertEqual(manifests.setup_result(log)["result"], "done", "later lines are someone else's")
+
+    def test_a_long_line_is_cut(self):
+        log = "[vscode] WARNING: setup script: failed with exit status 1 after " + "9" * 5000 + "s\n"
+
+        self.assertEqual(len(manifests.setup_result(log)["message"]), manifests.SETUP_MESSAGE_LENGTH)
+
+    def test_what_the_status_says(self):
+        started = "2026-12-15T10:00:00Z"
+        failed = {"result": "failed", "message": "failed with exit status 3 after 4s", "startedAt": started}
+
+        self.assertEqual(
+            manifests.setup_problem(failed),
+            "setup: the setup script failed with exit status 3 after 4s at the VS Code container's last start "
+            "(2026-12-15T10:00:00Z), and VS Code started anyway: its lines in the container's log start [setup]",
+        )
+        self.assertIn("older than this HardCode", manifests.setup_problem({"result": "unknown", "startedAt": started}))
+        self.assertIn(
+            "timed out after 600s",
+            manifests.setup_problem(
+                {**failed, "result": "timedOut", "message": "timed out after 600s and was stopped"}
+            ),
+        )
+
+        for quiet in ({"result": "done", "message": "done in 1s"}, {"result": "running"}, None, "x"):
+            with self.subTest(setup=quiet):
+                self.assertEqual(manifests.setup_problem(quiet), "")
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class SetupOperatorTests(unittest.TestCase):
+    """
+    The profile's status of its setup script (status.setup): how it went at
+    the VS Code container's last start, read once from the container's log
+    when VS Code is up, and an error while that container runs, when it
+    failed, timed out or wasn't run.
+    """
+
+    POD = "p3-vscode-0"
+    STARTED = "2026-12-15T10:00:00Z"
+    DONE = "[vscode] setup script: done in 3s\n"
+    FAILED = "[vscode] WARNING: setup script: failed with exit status 3 after 4s; VS Code starts anyway\n"
+
+    def setUp(self):
+        self.k8s = FakeK8s()
+        self.operator = Operator(self.k8s, chart_defaults({"image": "img:1"}))
+        self.k8s.create(PROFILES, profile("p3", {"setup": "echo hello\n"}))
+
+    def vscode_pod(self, started=STARTED, ready=True, given=True):
+        """
+        The profile's VS Code pod: its container started at *started*, ready
+        (VS Code answers) or not, and given a script (*given*: its template
+        had one) or not.
+        """
+        pod = ready_pod("p3", "vscode")
+        pod["metadata"]["name"] = self.POD
+        if given:
+            pod["metadata"]["annotations"] = {manifests.ANNOTATION_SETUP_HASH: "0123456789abcdef"}
+
+        pod["status"]["containerStatuses"] = [
+            {"name": "vscode", "ready": ready, "state": {"running": {"startedAt": started}}},
+            {"name": "docker", "ready": True, "state": {"running": {"startedAt": started}}},
+        ]
+        self.k8s.pods = [pod]
+
+    def reconcile(self):
+        return self.operator.reconcile(self.k8s.get(f"{PROFILES}/p3"))
+
+    def reads(self):
+        return [read for read in self.k8s.log_reads if read["pod"] == self.POD]
+
+    def test_done(self):
+        self.vscode_pod()
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = "[setup] hello\n" + self.DONE
+
+        status = self.reconcile()
+
+        self.assertEqual(status["setup"], {"result": "done", "message": "done in 3s", "startedAt": self.STARTED})
+        self.assertNotEqual(status["phase"], "Error")
+        self.assertNotIn("setup", status["message"])
+        self.assertEqual(
+            self.reads(),
+            [{"pod": self.POD, "container": "vscode", "since": None, "tail": None, "limit": manifests.SETUP_LOG_BYTES}],
+            "the start of the log, no more",
+        )
+
+    def test_failed_and_timed_out_are_errors(self):
+        timed_out = "[vscode] WARNING: setup script: timed out after 600s and was stopped; VS Code starts anyway\n"
+
+        for line, result in ((self.FAILED, "failed"), (timed_out, "timedOut")):
+            with self.subTest(result=result):
+                self.vscode_pod(started=f"2026-12-15T10:00:0{len(result)}Z")
+                self.k8s.logs_by_pod[f"{self.POD}/vscode"] = line
+
+                status = self.reconcile()
+
+                self.assertEqual(status["setup"]["result"], result)
+                self.assertEqual(status["phase"], "Error")
+                self.assertIn(manifests.setup_problem(status["setup"]), status["message"])
+                self.assertIn("VS Code started anyway", status["message"])
+
+    def test_an_image_that_doesnt_run_it_is_said(self):
+        # An image older than this HardCode ignores the mounted script.
+        self.vscode_pod()
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = "[vscode] VS Code: http://localhost:8000\n"
+
+        status = self.reconcile()
+
+        self.assertEqual(status["setup"]["result"], manifests.SETUP_UNKNOWN)
+        self.assertEqual(status["phase"], "Error")
+        self.assertIn("may be older than this HardCode's", status["message"])
+
+    def test_running_until_vscode_is_up(self):
+        self.vscode_pod(ready=False)
+
+        status = self.reconcile()
+
+        self.assertEqual(
+            status["setup"], {"result": "running", "message": operator.SETUP_STARTING, "startedAt": self.STARTED}
+        )
+        self.assertEqual(self.reads(), [], "the log isn't read before the script has run")
+        self.assertNotIn("setup:", status["message"])
+
+        # Up: the log says how it went.
+        self.vscode_pod(ready=True)
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = self.FAILED
+
+        self.assertEqual(self.reconcile()["setup"]["result"], "failed")
+
+    def test_the_log_is_read_once_per_start(self):
+        self.vscode_pod()
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = self.FAILED
+        self.reconcile()
+        self.reconcile()
+
+        # VS Code busy for a moment (not ready) changes nothing either.
+        self.vscode_pod(ready=False)
+        status = self.reconcile()
+
+        self.assertEqual(len(self.reads()), 1)
+        self.assertEqual(status["setup"]["result"], "failed")
+
+        # A new start is read again.
+        self.vscode_pod(started="2026-12-15T11:00:00Z")
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = self.DONE
+        status = self.reconcile()
+
+        self.assertEqual(len(self.reads()), 2)
+        self.assertEqual(
+            status["setup"], {"result": "done", "message": "done in 3s", "startedAt": "2026-12-15T11:00:00Z"}
+        )
+        self.assertNotEqual(status["phase"], "Error")
+
+    def test_a_pod_given_no_script_isnt_asked(self):
+        # Made before the profile had a script (held, or not restarted yet).
+        self.vscode_pod(given=False)
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = "[vscode] VS Code: http://localhost:8000\n"
+
+        status = self.reconcile()
+
+        self.assertNotIn("setup", status)
+        self.assertEqual(self.reads(), [])
+        self.assertNotEqual(status["phase"], "Error")
+
+    def test_a_stopped_container_keeps_the_last_word_without_an_error(self):
+        self.vscode_pod()
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = self.FAILED
+        self.reconcile()
+
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"suspended": True}})
+        self.k8s.pods = []
+        status = self.reconcile()
+
+        self.assertEqual(status["setup"]["result"], "failed", "the status still says how the last start went")
+        self.assertEqual(status["phase"], "Suspended")
+        self.assertNotIn("setup:", status["message"])
+
+    def test_a_log_that_cant_be_read_is_read_again(self):
+        self.vscode_pod()
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = self.DONE
+
+        with mock.patch.object(self.k8s, "logs", side_effect=OSError("connection reset")):
+            status = self.reconcile()
+
+        self.assertEqual(status["setup"]["result"], "running")
+        self.assertEqual(status["setup"]["message"], operator.SETUP_NOT_READ)
+        self.assertNotEqual(status["phase"], "Error")
+
+        self.assertEqual(self.reconcile()["setup"]["result"], "done")
+
+    def test_without_a_script_the_status_and_the_configmap_go(self):
+        self.vscode_pod()
+        self.k8s.logs_by_pod[f"{self.POD}/vscode"] = self.DONE
+        self.reconcile()
+        self.assertIsNotNone(self.k8s.get(f"{CONFIGMAPS}/p3-setup"))
+        self.assertIn("setup", self.k8s.get(f"{PROFILES}/p3")["status"])
+
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"setup": None}})
+        status = self.reconcile()
+
+        self.assertNotIn("setup", status)
+        self.assertNotIn("setup", self.k8s.get(f"{PROFILES}/p3")["status"], "the stored status loses it too")
+        self.assertIsNone(self.k8s.get(f"{CONFIGMAPS}/p3-setup"))
+        self.assertIsNotNone(self.k8s.get(f"{CONFIGMAPS}/p3-allowlist"), "the other ConfigMaps stay")
+
+    def test_a_container_gone_while_starting_leaves_no_word(self):
+        # Suspended, or crashed, before VS Code was up: how its script went
+        # is never known, and "running" would say it still is.
+        self.vscode_pod(ready=False)
+        self.assertEqual(self.reconcile()["setup"]["result"], "running")
+
+        self.k8s.pods = []
+        status = self.reconcile()
+
+        self.assertNotIn("setup", status)
+        self.assertNotIn("setup", self.k8s.get(f"{PROFILES}/p3")["status"])
+
+    def test_only_its_own_configmap_is_removed(self):
+        # A ConfigMap of somebody else's that carries the profile's label,
+        # and even its owner reference, stays.
+        self.reconcile()
+        uid = self.k8s.get(f"{PROFILES}/p3")["metadata"]["uid"]
+        theirs = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "p3-notes",
+                "labels": {manifests.LABEL_PROFILE: "p3"},
+                "ownerReferences": [{"kind": "Profile", "name": "p3", "uid": uid}],
+            },
+            "data": {"notes": "mine"},
+        }
+        self.k8s.create(CONFIGMAPS, theirs)
+
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"setup": None}})
+        self.reconcile()
+
+        self.assertIsNone(self.k8s.get(f"{CONFIGMAPS}/p3-setup"))
+        self.assertIsNotNone(self.k8s.get(f"{CONFIGMAPS}/p3-notes"))
+
+    def test_the_configmap_stays_while_the_pod_is_held(self):
+        # The held pod's StatefulSet still mounts it.
+        self.reconcile()
+        unlabelled = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "vault"}, "data": {}}
+        self.k8s.create(SECRETS, unlabelled)
+
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"setup": None, "envFrom": [{"secret": "vault"}]}})
+        status = self.reconcile()
+
+        self.assertEqual(status["phase"], "Error")
+        self.assertIsNotNone(self.k8s.get(f"{CONFIGMAPS}/p3-setup"))
+        self.assertIn("setup-script", str(self.k8s.get(STS)), "the pod is left as it is")
+
+        # A new script waits with the rest: a restart of the held container
+        # runs the one it was given.
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"setup": "echo newer\n"}})
+        self.reconcile()
+        self.assertEqual(self.k8s.get(f"{CONFIGMAPS}/p3-setup")["data"][manifests.SETUP_FILE], "echo hello\n")
+
+        # Given the rest, the newer script reaches it; taken away, it goes.
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"envFrom": None}})
+        self.reconcile()
+        self.assertEqual(self.k8s.get(f"{CONFIGMAPS}/p3-setup")["data"][manifests.SETUP_FILE], "echo newer\n")
+
+        self.k8s.merge_patch(f"{PROFILES}/p3", {"spec": {"setup": None}})
+        self.reconcile()
+
+        self.assertIsNone(self.k8s.get(f"{CONFIGMAPS}/p3-setup"))
+        self.assertNotIn("setup-script", str(self.k8s.get(STS)))
 
 
 class ChangeHoldTests(unittest.TestCase):

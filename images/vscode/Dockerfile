@@ -390,8 +390,10 @@ COPY --chmod=0755 ssh-key.sh /usr/local/bin/hardcode-ssh-key
 COPY --chmod=0755 github.sh /usr/local/bin/hardcode-github
 COPY --chmod=0755 gh.sh /usr/local/bin/gh
 # On Kubernetes, where the image is shared, the entrypoint installs the
-# profile's own Ubuntu packages with it as the VS Code container starts.
+# profile's own Ubuntu packages with it as the VS Code container starts,
+# and then runs the profile's setup script, bounded, with the other.
 COPY --chmod=0755 install-packages.sh /usr/local/bin/hardcode-install-packages
+COPY --chmod=0755 run-setup.sh /usr/local/bin/hardcode-run-setup
 
 # ---------------------------------------------------------------------------
 # Everything below is installed into the user's home. On first start Docker

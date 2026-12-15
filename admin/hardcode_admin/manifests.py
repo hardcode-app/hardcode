@@ -40,6 +40,12 @@ OPERATOR = "hardcode-operator"
 ANNOTATION_ALLOWLIST_HASH = f"{GROUP}/allowlist-hash"
 ANNOTATION_TOKEN_HASH = f"{GROUP}/token-hash"
 
+# On the VS Code pod's template, while the profile has a setup script: the
+# script's hash. The script reaches the pod in a ConfigMap, which the
+# template doesn't otherwise change with, and a change of it restarts the
+# pod, as a change of its packages does.
+ANNOTATION_SETUP_HASH = f"{GROUP}/setup-hash"
+
 # On a profile: when a new VS Code token was last asked for (the admin's
 # rotate_token writes it), which the operator records in the profile's
 # status once VS Code has it.
@@ -84,7 +90,9 @@ PLURALS = {
 
 # Kinds a profile may or may not have, depending on its spec, by their API
 # version. The operator removes the ones that are no longer wanted. Of the
-# Services, only the forwards' ever is: the others are always wanted.
+# Services, only the forwards' ever is: the others are always wanted. (The
+# setup script's ConfigMap, the one ConfigMap a profile may not have, is
+# removed by its name: Operator.prune_setup.)
 OPTIONAL_KINDS = {
     "Ingress": "networking.k8s.io/v1",
     "NetworkPolicy": "networking.k8s.io/v1",
@@ -241,6 +249,72 @@ ENV_FROM_HELD = (
 # everything else.
 TOKEN_HELD = "the new VS Code token waits too: VS Code keeps the one it has"
 
+# What the admin says when the cluster's Profile CRD dropped the setup
+# script an admin gave a profile.
+CRD_WITHOUT_SETUP = (
+    "the cluster's Profile CRD is older than this chart (it has no spec.setup): "
+    "apply the chart's CRD with kubectl apply -f crds/"
+)
+
+# A profile's setup script (spec.setup), which the VS Code container runs at
+# every start on Kubernetes (images/vscode/run-setup.sh): the longest, in
+# characters, as the CRD's maxLength (the admin's tests check that they
+# agree); and where the container finds it, the profile's ConfigMap of it
+# mounted as a folder.
+SETUP_MAX = 65536
+SETUP_DIR = "/etc/hardcode/setup"
+SETUP_FILE = "setup.sh"
+
+# How long a setup script may run at a start before it is stopped, in
+# minutes, unless the chart's profileDefaults.setupTimeoutMinutes says
+# otherwise; and the longest that may say, as the chart checks it.
+SETUP_TIMEOUT_MINUTES = 10
+SETUP_TIMEOUT_MAX = 120
+
+# The variables the VS Code container's entrypoint runs the setup script
+# with: its file and its timeout. The operator's alone, whatever the
+# profile's env says, so that the chart's timeout bounds every script.
+SETUP_VARIABLES = ("HARDCODE_SETUP", "HARDCODE_SETUP_TIMEOUT")
+
+# The line the VS Code container logs at each start of how its setup script
+# went (images/vscode/run-setup.sh): "[vscode] setup script: done in 12s",
+# or after "[vscode] WARNING: ", "setup script: failed with exit status 3
+# after 4s" or "setup script: timed out after 600s and was stopped", each
+# of those two followed by "; VS Code starts anyway". Searched for with ^ at
+# the start of a line: only after a newline, as the log has its lines (a
+# carriage return or a form feed the script writes starts no line of its
+# own). Its group 1 is what happened, and group 2 the rest of what it says,
+# up to the semicolon.
+SETUP_RESULT_LINE = re.compile(
+    r"^\[vscode\] (?:WARNING: )?setup script: (done|failed|timed out)\b([^;\n]*)",
+    re.MULTILINE,
+)
+
+# How much of the VS Code container's log is read, from its start, for
+# that line: it comes after the packages' and the script's output, and
+# before VS Code's own. More than any setup writes, and a small read for an
+# admin with 256 MiB: the log is whatever the sandbox writes.
+SETUP_LOG_BYTES = 4 * 1024 * 1024
+
+# Control characters, which a status message doesn't keep.
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+# What a profile's status.setup.result says of each line, and of a log
+# without one.
+SETUP_RESULTS = {"done": "done", "failed": "failed", "timed out": "timedOut"}
+SETUP_UNKNOWN = "unknown"
+
+# What status.setup.result says while the VS Code container that runs the
+# script hasn't started VS Code yet.
+SETUP_RUNNING = "running"
+
+# The longest status.setup.message: anything in the container can write
+# to its log.
+SETUP_MESSAGE_LENGTH = 300
+
+# What status.setup.message says when the log has no word of the script.
+SETUP_NO_WORD = "the start of the VS Code container's log says nothing of the setup script"
+
 
 @dataclass(frozen=True)
 class SecretCheck:
@@ -381,6 +455,13 @@ class Names:
     @property
     def extensions(self) -> str:
         return f"{self.profile}-vscode-extensions"
+
+    @property
+    def setup(self) -> str:
+        """
+        The ConfigMap of the profile's setup script, while it has one.
+        """
+        return f"{self.profile}-setup"
 
     @property
     def proxy_ca(self) -> str:
@@ -1654,6 +1735,88 @@ def effective_packages(spec: dict) -> list[str]:
     return list(dict.fromkeys(name for name in named if packages.PACKAGE_NAME.match(name)))
 
 
+def effective_setup(spec: dict) -> str:
+    """
+    The profile's setup script (``spec.setup``), or ``""`` for none. One
+    that is blank, one that isn't text, and one longer than ``SETUP_MAX``
+    (which the CRD refuses) are none: the VS Code pod is then as it is
+    without one.
+
+    Windows' line endings are made bash's, whichever way the script came
+    (the admin's API, the chart's values, kubectl): a carriage return
+    would end every command's last word.
+    """
+    script = spec.get("setup")
+    if not isinstance(script, str) or not script.strip() or len(script) > SETUP_MAX:
+        return ""
+
+    return script.replace("\r\n", "\n")
+
+
+def setup_timeout_minutes(defaults: Optional[dict] = None) -> int:
+    """
+    How long a profile's setup script may run at a start before it is
+    stopped, in minutes: the chart's ``profileDefaults.setupTimeoutMinutes``,
+    a whole number from 1 to ``SETUP_TIMEOUT_MAX``, which the chart checks.
+    Anything else, and nothing, is ``SETUP_TIMEOUT_MINUTES``.
+    """
+    minutes = _whole_number((defaults or {}).get("setupTimeoutMinutes"))
+    if minutes is None or not 1 <= minutes <= SETUP_TIMEOUT_MAX:
+        return SETUP_TIMEOUT_MINUTES
+
+    return minutes
+
+
+def setup_result(log: str) -> dict:
+    """
+    How the setup script went at a VS Code container's start, from the
+    container's log (*log*, from its start): ``result`` (``done``,
+    ``failed``, ``timedOut``, or ``unknown`` when the log has no word of
+    it) and ``message``, the line's own words ("failed with exit status 3
+    after 4s"), without control characters. The first such line counts:
+    the script runs once per start, before VS Code, and anything later is
+    someone else's. The log is searched as it is, never split into a list
+    of its lines.
+    """
+    found = SETUP_RESULT_LINE.search(log)
+    if not found:
+        return {"result": SETUP_UNKNOWN, "message": SETUP_NO_WORD}
+
+    message = CONTROL_CHARACTERS.sub("", f"{found.group(1)}{found.group(2)}").strip()
+
+    return {"result": SETUP_RESULTS[found.group(1)], "message": message[:SETUP_MESSAGE_LENGTH]}
+
+
+def setup_problem(setup: Optional[dict]) -> str:
+    """
+    What a profile's status message says, as an error, of the setup script
+    at its VS Code container's last start (*setup*, the status's
+    ``setup``): that it failed, timed out, or said nothing in the log (an
+    image older than this HardCode doesn't run it). ``""`` while it runs,
+    once it has run, and without one.
+    """
+    if not isinstance(setup, dict):
+        return ""
+
+    result = setup.get("result")
+    started = setup.get("startedAt") or "unknown"
+    where = f"at the VS Code container's last start ({started})"
+
+    if result in ("failed", "timedOut"):
+        return (
+            f"setup: the setup script {setup.get('message')} {where}, and VS Code started anyway: "
+            "its lines in the container's log start [setup]"
+        )
+
+    if result == SETUP_UNKNOWN:
+        return (
+            f"setup: {SETUP_NO_WORD} {where}: its image (spec.image) may be older than this HardCode's, "
+            "and not run it, or the script wrote more than that before it ended"
+        )
+
+    return ""
+
+
 def is_secret_name(name: Any) -> bool:
     """
     Whether *name* is a Secret's name (``SECRET_NAME``, ``SECRET_NAME_MAX``).
@@ -1825,6 +1988,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     ``envFrom`` names the Secrets the VS Code container takes environment
     variables from (``env_from_secrets``): names only, never their data.
 
+    ``setup`` is the profile's setup script (``effective_setup``; ``""``
+    for none), and ``setupTimeoutMinutes`` how long it may run at a start
+    (``setup_timeout_minutes``), which only the chart sets.
+
     ``vscodeHost`` is the host its Ingress gets, from the chart's template
     when there is one (``vscode_host``), and ``vscodeHostNote`` what its
     status says about that. ``forwards`` are its forwards
@@ -1890,6 +2057,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "languages": languages,
         "extensions": list(spec.get("extensions") or []),
         "packages": effective_packages(spec),
+        "setup": effective_setup(spec),
+        "setupTimeoutMinutes": setup_timeout_minutes(defaults),
         "suspended": bool(spec.get("suspended")),
         "user": spec.get("user") or "dev",
         "upstreamDNS": pick("upstreamDNS", fallback="/etc/resolv.conf"),
@@ -2190,9 +2359,25 @@ def _config_maps(build: _Build) -> list[dict]:
     or removes extensions by itself, so a change doesn't restart the pod.
     CoreDNS's is too, and CoreDNS reloads it by itself: a change of the
     profile's egress options restarts nothing.
+
+    With a setup script, its ConfigMap too, which the VS Code container
+    runs at every start: the script's hash on the pod's template restarts
+    the pod when it changes (``_vscode_statefulset``). Without one, there is
+    no such ConfigMap, and the operator removes one left from before.
     """
     spec = build.spec
     wanted = langs.extension_list(spec["languages"], spec["extensions"])
+
+    setup = []
+    if spec["setup"]:
+        setup = [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": build.meta(build.names.setup, "config"),
+                "data": {SETUP_FILE: spec["setup"]},
+            },
+        ]
 
     return [
         {
@@ -2222,7 +2407,7 @@ def _config_maps(build: _Build) -> list[dict]:
                 COREDNS_DIRECT: direct_server_blocks(build.direct_names),
             },
         },
-    ]
+    ] + setup
 
 
 def _squid_service(build: _Build) -> dict:
@@ -2439,7 +2624,13 @@ def _vscode_env(build: _Build) -> list[dict]:
     entrypoint reads): a change of them restarts the pod. Without any,
     the variable isn't there, and the pod is as it was.
 
-    The profile's own win: one of ours with the same name is left out, since
+    With a setup script, HARDCODE_SETUP names its file (``SETUP_DIR``),
+    and HARDCODE_SETUP_TIMEOUT gives the seconds it may run for: the
+    entrypoint runs it after the packages. Without one, neither is there.
+    These two are the operator's alone (``SETUP_VARIABLES``): the profile's
+    env can't set them, so the chart's timeout bounds every script.
+
+    The profile's own win, but for those two: one of ours with the same name is left out, since
     the same variable twice in one container is something server-side apply
     refuses, and the profile would never start.
     """
@@ -2474,10 +2665,19 @@ def _vscode_env(build: _Build) -> list[dict]:
     if spec["packages"]:
         wanted = [{"name": "HARDCODE_PACKAGES", "value": packages.join(spec["packages"])}]
 
-    ours = proxy_env(build.proxy_url) + docker + settings + wanted
-    custom = [{"name": name, "value": str(value)} for name, value in spec["env"].items()]
+    setup = []
+    if spec["setup"]:
+        setup = [
+            {"name": "HARDCODE_SETUP", "value": f"{SETUP_DIR}/{SETUP_FILE}"},
+            {"name": "HARDCODE_SETUP_TIMEOUT", "value": str(spec["setupTimeoutMinutes"] * 60)},
+        ]
 
-    return [variable for variable in ours if variable["name"] not in spec["env"]] + custom
+    ours = proxy_env(build.proxy_url) + docker + settings + wanted + setup
+    custom = [{"name": name, "value": str(value)} for name, value in spec["env"].items() if name not in SETUP_VARIABLES]
+
+    kept = [variable for variable in ours if variable["name"] not in spec["env"] or variable["name"] in SETUP_VARIABLES]
+
+    return kept + custom
 
 
 def _vscode_container(build: _Build) -> dict:
@@ -2489,12 +2689,19 @@ def _vscode_container(build: _Build) -> dict:
     the token) or the profile's own ``env`` sets keeps that value whatever
     a Secret has, and of two Secrets with the same key, the later wins.
     Without any, the key isn't there, and the pod is as it was.
+
+    With a setup script, its ConfigMap is mounted read-only at
+    ``SETUP_DIR``, where the entrypoint finds it (HARDCODE_SETUP).
     """
     spec = build.spec
 
     env_from = {}
     if spec["envFrom"]:
         env_from = {"envFrom": [{"secretRef": {"name": secret}} for secret in spec["envFrom"]]}
+
+    setup = []
+    if spec["setup"]:
+        setup = [{"name": "setup-script", "mountPath": SETUP_DIR, "readOnly": True}]
 
     return {
         "name": "vscode",
@@ -2515,6 +2722,7 @@ def _vscode_container(build: _Build) -> dict:
             {"name": "dshm", "mountPath": "/dev/shm"},
             # A directory, not a subPath: only then does a change reach the pod.
             {"name": "extensions", "mountPath": "/etc/hardcode/extensions", "readOnly": True},
+            *setup,
             *spec["extraVolumeMounts"],
         ],
     }
@@ -2634,6 +2842,18 @@ def _vscode_statefulset(build: _Build) -> dict:
         *spec["extraVolumes"],
     ]
 
+    # A new token changes the pod template, which restarts the server with it.
+    annotations = {ANNOTATION_TOKEN_HASH: build.ctx.get("tokenHash", "")}
+
+    # The setup script reaches the pod in its ConfigMap, which the
+    # template doesn't change with: its hash does, so a change of it
+    # restarts the pod, and the new script runs. Optional: a pod whose
+    # ConfigMap has gone still starts (VS Code is never held up by its
+    # script), and the entrypoint says there was no script to run.
+    if spec["setup"]:
+        volumes.append({"name": "setup-script", "configMap": {"name": names.setup, "optional": True}})
+        annotations[ANNOTATION_SETUP_HASH] = content_hash(spec["setup"])
+
     if spec["docker"]["enabled"]:
         containers.append(_docker_container(build))
 
@@ -2666,8 +2886,7 @@ def _vscode_statefulset(build: _Build) -> dict:
             "template": {
                 "metadata": {
                     "labels": build.labels("vscode"),
-                    # A new token changes the pod template, which restarts the server with it.
-                    "annotations": {ANNOTATION_TOKEN_HASH: build.ctx.get("tokenHash", "")},
+                    "annotations": annotations,
                 },
                 "spec": {
                     "automountServiceAccountToken": False,

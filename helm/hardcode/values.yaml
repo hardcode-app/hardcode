@@ -156,6 +156,12 @@ profileDefaults:
     pruneHours: 24
   coredns:
     image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+  # How long a profile's setup script (its spec.setup, below) may run at a
+  # start of its VS Code container, in minutes, from 1 to 120. Then it is
+  # stopped, with what it started, and VS Code starts without the rest of
+  # it; the profile's status says so. A profile's env can't change it. A
+  # change restarts the VS Code pod of every profile with a script.
+  setupTimeoutMinutes: 10
   # The CPU and memory every container the operator creates asks for and is
   # limited to: standard Kubernetes resources blocks (requests and limits).
   # The operator has its own for each, so that a runaway build or proxy is
@@ -380,7 +386,7 @@ profileDefaults:
 # unless admin.declarative is true). Every key of an entry but name goes
 # into the Profile's spec as it is given: any field of a Profile's spec
 # (see the CRD, crds/profiles.hardcode-app.github.io.yaml), such as user,
-# home, shared, docker, resources, dockerResources, env, envFrom,
+# home, shared, docker, resources, dockerResources, env, envFrom, setup,
 # extraVolumes, extraVolumeMounts, networkPolicy, imagePullSecrets,
 # clientRanges or access, and the API server checks them against the CRD
 # as Helm applies them. A key the chart leaves out is the profile's
@@ -406,6 +412,17 @@ profileDefaults:
 # extensions: VS Code extensions of the profile's own (publisher.name).
 # packages: Ubuntu packages of the profile's own, which the VS Code container
 # installs as it starts (the image is shared here): each start takes longer.
+# setup: a bash script the VS Code container runs at every start, after the
+# packages and before VS Code, for tools the archive doesn't have (a
+# vendor's CLI): as dev (who has sudo), in the home, with the profile's env,
+# envFrom and the proxy, under bash -euo pipefail, stopped after
+# profileDefaults.setupTimeoutMinutes. A failure doesn't keep VS Code from
+# starting; the status says so. Only the home and the shared volume are
+# kept from one start to the next: check before acting, cache downloads in
+# the home, pin each one's sha256, and give its hosts allowlist entries.
+# No secrets: anyone who can read the Profile can read it (use envFrom).
+# Up to 65536 characters; --set-file profiles[0].setup=setup.sh reads it
+# from a file. docs/kubernetes.md has a worked example.
 # forwards: forwards of the profile's own ({name, port}), besides
 # profileDefaults.forwards; served while profileDefaults.forwardHostTemplate
 # is set.
@@ -426,4 +443,5 @@ profiles: []
 #    egress: []             # e.g. [mssql], from profileDefaults.egress.options
 #    forwards: []           # e.g. [{name: django, port: 9000}]
 #    envFrom: []            # e.g. [{secret: default-dev}], labelled for the profile
+#    setup: ""              # a bash script run at every start, e.g. setup: |, then its lines
 #    suspended: false

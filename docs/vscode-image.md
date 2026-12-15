@@ -97,8 +97,11 @@ connection, not through the sandbox's allowlist. Only add steps you trust.
 To go back to HardCode's image alone, delete the Dockerfile and rebuild.
 
 On Kubernetes, packages are installed each time the sandbox starts, which
-makes starting slower. Dockerfile steps aren't available there; an
-administrator can give the profile an image of its own instead.
+makes starting slower. Dockerfile steps aren't available there, as the
+image is shared: an administrator gives the profile a setup script
+instead, which the sandbox runs each time it starts, after the packages
+([A profile's setup script](kubernetes.md#a-profiles-setup-script)), or
+an image of its own.
 
 ## What is kept, and what isn't
 
@@ -393,9 +396,16 @@ the app compare with the profile's to say when a rebuild is due.
    The files in your home folder are only written when missing, so your
    own edits win; delete one to have it written again. Codex's first
    configuration is written the same way.
-5. Starts installing the profile's extensions in the background, and
+5. On Kubernetes, installs the profile's own Ubuntu packages, then runs
+   its setup script (`hardcode-run-setup`), each line it writes logged
+   after `[setup]`, and stops it after the chart's timeout
+   ([A profile's setup script](kubernetes.md#a-profiles-setup-script)).
+   Neither keeps VS Code from starting when it fails. With the `hardcode`
+   command, the image has the packages and the profile's own steps
+   already, and neither runs.
+6. Starts installing the profile's extensions in the background, and
    keeps following the list.
-6. Starts VS Code. Its token is never written to the container's log:
+7. Starts VS Code. Its token is never written to the container's log:
    `hardcode open` gives the address with it.
 
 ### The extensions' progress

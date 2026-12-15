@@ -347,6 +347,35 @@ spec.access: …`. A status that says the CRD *is older than this chart* is
 the other case: apply the chart's CRD with `kubectl apply -f crds/`
 ([Kubernetes](kubernetes.md#running-it-day-to-day)).
 
+### A profile is in `Error`: *setup: the setup script failed*
+
+Its [setup script](kubernetes.md#a-profiles-setup-script) failed or timed
+out at the VS Code container's last start, and VS Code started without
+the rest of it. The container's log has every line the script wrote,
+each after `[setup]`, then how it ended:
+
+```sh
+kubectl -n <ns> logs <name>-vscode-0 -c vscode | grep setup
+```
+
+A download refused by the proxy (`curl: (22) … 403`, or a name that
+doesn't resolve) needs an allowlist entry for its host; a sha256 that
+doesn't match is a pin to check, or a download that isn't the release
+you pinned. *Timed out* is the chart's `profileDefaults.setupTimeoutMinutes`
+(10 minutes by default): a slow download, or a command waiting for
+something that never comes. Fix the script on the **Settings** tab, which
+restarts the container with it; the status follows once VS Code is up.
+A change saved while a script still hangs waits for it, up to the
+timeout, since Kubernetes replaces the pod only once VS Code is up:
+`kubectl -n <ns> delete pod <name>-vscode-0` starts it again at once,
+with the change. *The start of the VS Code container's log says nothing
+of the setup script* means its image doesn't run one (a profile's own
+`spec.image` older than this HardCode), or the script wrote more than
+4 MiB before it ended. A tool the script puts outside the home is
+installed again at every start; one that is missing after a restart
+was skipped because the script's check found something it keeps in the
+home, while the install went elsewhere: check for the tool itself.
+
 ### The allowlist works, but the sandbox reaches anything
 
 The cluster's network plugin (CNI) doesn't enforce NetworkPolicy. The

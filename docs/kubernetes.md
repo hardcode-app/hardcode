@@ -403,12 +403,14 @@ its pods reach nothing at all, the options' services included.
 | give a sandbox to a member | **Owner** on the **Settings** tab | `spec.owner` |
 | choose who may reach a sandbox's Ingresses | **Access** on the **Settings** tab | `spec.access` ([access options](#who-may-reach-a-profile-access-options)) |
 | let a sandbox reach a service in the cluster, such as a dev database | **Direct egress** on the **Settings** tab | `spec.egress` ([egress options](#services-in-the-cluster-egress-options)) |
+| install a tool the Ubuntu archive doesn't have, such as a vendor's CLI | **Setup script** on the **Settings** tab | `spec.setup` ([setup script](#a-profiles-setup-script)) |
 | decide what a member asked for | **Approve** or **Deny** on **Requests** (**Done** or **Decline** where the deployment defines the profiles) | `POST /api/requests/{id}/approve` |
 
 Changes are live within seconds: the operator applies a profile's
 changes five seconds after its last one, so several changes in a row are
 one restart of the pods they touch (the proxy and DNS server for the
-allowlist; VS Code for its settings, packages and a new token), and an
+allowlist; VS Code for its settings, packages, setup script and a new
+token), and an
 allowlist change made while they are still restarting for the last one
 waits for that restart to end (two minutes at most), then five seconds
 more. The profile is *Pending* meanwhile, its message saying so, and the
@@ -434,6 +436,9 @@ admin says so as an admin saves options, and the profile goes without
 them (no rule, no names) until the CRD is applied and they are given
 again; the chart's `profiles[]` lose it without a word, as `envFrom`
 does, so apply the CRD before a release whose profiles have `egress`.
+Of `spec.setup`, likewise: the admin says so as an admin saves a script
+(`it has no spec.setup`), and the VS Code container starts without
+running it; apply the CRD before a release whose profiles have `setup`.
 The first operator that knows egress options restarts each
 profile's CoreDNS once, as its configuration moves into a ConfigMap of
 its own (`<profile>-coredns`). Of `spec.access`, a profile meant for a narrow
@@ -630,6 +635,163 @@ with the same key, the one named later wins.
   In declarative mode it comes through `profiles[]`, like every other
   field.
 
+## A profile's setup script
+
+On Kubernetes the VS Code image is shared. `spec.packages` installs
+Ubuntu packages as the container starts, but a tool the archive doesn't
+have, such as a vendor's CLI (HashiCorp's Vault, say) or a pinned binary
+from a release page, needs a step of its own. A profile's own `spec.image`
+works too, but it has to be built again for every HardCode release. A
+**setup script** (`spec.setup`) is the lighter way: a bash script the VS
+Code container runs at every start. With the `hardcode` command, a
+profile's own Dockerfile steps do this job instead, once, as its image is
+built ([Your own packages and steps](vscode-image.md#your-own-packages-and-steps)).
+
+Give it in the chart's values,
+
+```yaml
+profiles:
+  - name: ryan
+    packages: [jq]
+    setup: |
+      # bash, run at every start of ryan's VS Code container
+      …
+```
+
+or from a file with `--set-file 'profiles[0].setup=setup.sh'`, or on the
+admin UI's **Settings** tab (**Setup script**), or in `spec.setup` with
+`kubectl edit profile ryan`. Up to 65536 characters.
+
+**How it runs:**
+
+- At **every start** of the VS Code container: after the profile's
+  packages, so it can use them, and before VS Code.
+- As the container's user, `dev`, who has `sudo` without a password; in
+  the home; with the container's environment: the proxy settings, the
+  profile's `env` and the Secrets of its `envFrom`.
+- Under `bash -euo pipefail`: the first command that fails, an unset
+  variable, or a pipeline that fails part of the way ends it. Its standard
+  input is empty, so nothing waits for an answer.
+- Its output goes to the VS Code container's log, each line starting
+  `[setup]` (blank lines are left out), and one line says how it went:
+  `[vscode] setup script: done in 12s`, or a `WARNING:` that it failed or
+  timed out (`kubectl logs ryan-vscode-0 -c vscode | grep setup`).
+- It is **stopped after `profileDefaults.setupTimeoutMinutes`** (10 by
+  default, up to 120): `TERM` to it and what it started, then `KILL` to
+  whatever of that is left ten seconds later, so a hung download can't
+  keep VS Code down. A process it moves out of its process group
+  (`setsid`) is out of reach, and so is one it leaves running when it
+  ends: both keep running. The profile's `env` can't change the timeout:
+  `HARDCODE_SETUP` and `HARDCODE_SETUP_TIMEOUT` are the operator's.
+- **A failure or a timeout doesn't keep VS Code from starting.** The
+  profile's status says so, and nobody has to read the log to find out:
+  `status.setup` has the `result` (`done`, `failed`, `timedOut`, or
+  `running` while the container starts), the log's words for it (`failed
+  with exit status 3 after 4s`) and when that container started. While
+  that container runs, a failure or a timeout puts the profile in
+  `Error`, its message saying `setup: the setup script failed with exit
+  status 3 after 4s at the VS Code container's last start (…), and VS Code
+  started anyway`. The operator reads the log once per start, once VS Code
+  is up, its first 4 MiB. `unknown` means those have no word of the
+  script: a VS Code image older than this HardCode (a profile's own
+  `spec.image`, say) doesn't run it, or the script wrote more than that.
+  The status is what the sandbox's own log says: it tells an admin how
+  the script went, and is no check on what runs in the sandbox.
+- **A change of the script restarts the VS Code pod**, as a change of its
+  packages does, and so does a change of the chart's timeout, for every
+  profile with a script. A change made while the script is still running
+  waits for VS Code to come up, after the script ends or its timeout:
+  Kubernetes replaces a StatefulSet's pod only once it is ready. To start
+  again at once, delete the pod (`kubectl delete pod ryan-vscode-0`); it
+  is made again with the change. The script reaches the container in a ConfigMap
+  of the profile's, `<profile>-setup`, mounted at `/etc/hardcode/setup`;
+  a profile without a script has neither, and its pod is as it was.
+- **Only admins and the chart set it.** Members see it on the Settings
+  tab. In declarative mode it comes through `profiles[]`, like every other
+  field.
+
+**Writing one:**
+
+- **It runs on every start, and the container's filesystem starts fresh
+  each time.** Only the home and the shared folder persist; what a script
+  puts anywhere else (with `sudo`, under `/usr/local`) is gone at the next
+  start, and done again. So every step checks before it acts: skip an
+  install when the tool is already there, and keep downloads in the home
+  rather than fetching them on every start.
+- **Check for the version, not just the name.** Install into a folder
+  named for the version in the home (`~/.local/opt/vault-1.2.3`) and link
+  it into `~/.local/bin`, which is on the `PATH`. Then raising the pinned
+  version installs the new one, and the script can remove the one before,
+  so an old copy isn't kept for ever.
+- **Removing a line from the script doesn't uninstall what it already put
+  in the home.** Remove that by hand, or have the script remove it.
+- **Verify every download against a sha256 pinned in the script**, never
+  against the vendor's checksum file fetched alongside it: a compromised
+  release comes with a matching checksum file. Take the pin once, from a
+  release you've checked (HashiCorp signs each release's `SHA256SUMS`:
+  check the signature with their key, then copy the line of the file you
+  download).
+- **Downloads go through the proxy**, so their hosts need allowlist
+  entries: `releases.hashicorp.com/vault/` for the one below.
+- **No secrets in the script.** Anyone who can read the Profile can read
+  it, members on its Settings tab included. A token belongs in a Secret,
+  given through [`envFrom`](#secrets-in-a-profiles-environment); the
+  script reads it from its environment.
+
+**An example: the Vault CLI**, one release, checked against its pinned
+sha256, and installed only when that release isn't in the home yet. Fill
+in the release you want and its sha256 (for an arm64 cluster,
+`linux_arm64` and its own); raise both together to move to another, and
+the one before is removed:
+
+```bash
+# The Vault CLI: one release, checked against the sha256 pinned here, and
+# installed only when that release isn't in the home yet. Raise both
+# together to move to another; the one before is removed.
+vault_version="X.Y.Z"
+vault_sha256="<the sha256 of vault_X.Y.Z_linux_amd64.zip>"
+
+zip="vault_${vault_version}_linux_amd64.zip"
+folder="$HOME/.local/opt/vault-$vault_version"
+download="$HOME/.cache/setup/$zip"
+
+if [ ! -x "$folder/vault" ]; then
+  # Downloaded once, into the home: a start that fails after it doesn't
+  # fetch it again.
+  if [ ! -f "$download" ]; then
+    mkdir -p "$(dirname "$download")"
+    curl -fsSL -o "$download.part" "https://releases.hashicorp.com/vault/$vault_version/$zip"
+    mv "$download.part" "$download"
+  fi
+
+  # Against the pin, never a checksum file fetched alongside.
+  if ! echo "$vault_sha256  $download" | sha256sum --check --status; then
+    rm -f "$download"
+    echo "$zip doesn't match the pinned sha256; removed it" >&2
+    exit 1
+  fi
+
+  rm -rf "$folder.part" "$folder"
+  mkdir -p "$folder.part"
+  unzip -q "$download" vault -d "$folder.part"
+  mv "$folder.part" "$folder"
+  rm -f "$download"
+fi
+
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$folder/vault" "$HOME/.local/bin/vault"
+
+# The releases pinned before this one.
+find "$HOME/.local/opt" -maxdepth 1 -name 'vault-[0-9]*' ! -name "vault-$vault_version" -exec rm -rf {} +
+
+vault version
+```
+
+with the allowlist entry `releases.hashicorp.com/vault/`. The VS Code
+image has `curl` and `unzip`. A Vault token for the CLI belongs in a
+Secret the profile takes its environment from (`VAULT_TOKEN`, with
+`VAULT_ADDR` in its `env`), not here.
+
 ## Keeping a team's sandboxes safe
 
 Everything in [Staying safe](staying-safe.md) applies to each sandbox.
@@ -742,6 +904,7 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.upstreamDNS` | `/etc/resolv.conf` | where allowlisted names resolve (the node's resolvers), or IPs |
 | `profileDefaults.home`, `.shared`, `.docker` | sizes 20Gi / 5Gi / 30Gi, default StorageClass; `docker.enabled: true`, `docker.privileged: true` | volumes and the Docker sidecar |
 | `profileDefaults.docker.pruneHours` | `24` | clean up unused Docker images and build cache after this many hours: every hour, each Docker sidecar removes the images no container uses (running or stopped) that were built or pulled longer ago than that, and the build cache unused that long (`docker image prune --all` and `docker builder prune --all`, `--filter until=<hours>h`). Never containers, volumes or networks. Nothing else removes them, and the daemon's volume would fill up. The one surprise: an image someone built and hasn't run for that long goes too, and is built again when next needed. A whole number from 1 to 8760; `0`, empty or `null`: never (anything else fails at `helm` time). A profile can set its own (`spec.docker.pruneHours`). Each run is logged in the sidecar's log (`[prune] …`), a failure too. A change restarts the VS Code pod of every profile that takes this one |
+| `profileDefaults.setupTimeoutMinutes` | `10` | how long a profile's [setup script](#a-profiles-setup-script) may run at a start of its VS Code container before it is stopped, with everything it started; VS Code starts anyway, and the status says so. A whole number of minutes from 1 to 120 (anything else fails at `helm` time). A change restarts the VS Code pod of every profile with a script |
 | `profileDefaults.builtInResources` | `true` | whether the operator gives containers resources of its own: its requests and memory limits (below) where nothing is configured, and a memory limit on any block without one. `false` for clusters that run their pods without requests or limits on purpose: each container then gets exactly the block configured for it, and none without one. Give `resources` and `dockerResources` as `null` too, as `values.yaml` sets them ([below](#a-cluster-without-requests-or-limits)) |
 | `profileDefaults.resources`, `.dockerResources` | 250m CPU / 1Gi requests, 8Gi limit; 100m / 256Mi, 4Gi | the VS Code container's and the sidecar's resources (Kubernetes `resources` blocks: requests and limits, CPU and memory). A profile can set its own. While `builtInResources` is on, a profile's without a memory limit gets the limit set here (and, without one here either, the built-in 8Gi / 4Gi) |
 | `profileDefaults.squidResources`, `.corednsResources` | unset: the operator's own, 50m / 128Mi requests and a 512Mi limit; 20m / 32Mi and 128Mi | squid's and CoreDNS's resources; the CRD has no fields for them, so only the chart sets them |
@@ -816,6 +979,8 @@ spec:
   home: { size: 50Gi }
   envFrom:
     - secret: team-a-dev          # labelled hardcode-app.github.io/profile: team-a
+  setup: |                        # bash, at every start of the VS Code container
+    …
 ```
 
 | `spec.` field | Default | Meaning |
@@ -824,7 +989,8 @@ spec:
 | `languages` | `profileDefaults.languages`, or all of them | the languages and tools the profile is built around: `python`, `node`, `java`, `android`, `dotnet`, `go`, `rust`, `cpp`, `ruby`, `perl`, `build_essentials`, `docker`, `kubernetes`, `claude_cli`, `codex_cli` (an empty list: none). They decide the VS Code container's extensions and the allowlist entries HardCode provides. See [below](#languages-on-kubernetes) |
 | `extensions` | `[]` | VS Code extensions of the profile's own (`publisher.name`, up to 100), kept installed besides those every VS Code container has and those of its languages; a change is installed or removed in the running container, without a restart; only publishers with a domain the Marketplace has verified |
 | `owner` | empty | the email of the admin UI account the profile belongs to: that member sees and manages it there. Empty: only admins see it. The operator doesn't use it |
-| `packages` | `[]` | Ubuntu packages of the profile's own (up to 200). The VS Code container installs them through its proxy each time it starts, which makes starting slower; a change restarts it. For more than packages, use `image` |
+| `packages` | `[]` | Ubuntu packages of the profile's own (up to 200). The VS Code container installs them through its proxy each time it starts, which makes starting slower; a change restarts it. For more than packages, use `setup` |
+| `setup` | empty | a bash script the VS Code container runs at every start, after its packages and before VS Code, up to 65536 characters: as `dev` (with `sudo`), in the home, with the profile's `env`, `envFrom` and the proxy, under `bash -euo pipefail`, its lines in the container's log after `[setup]`, and stopped after the chart's `setupTimeoutMinutes`. A failure or a timeout doesn't keep VS Code from starting; `status.setup` says how it went. A change restarts the VS Code pod. No secrets: anyone who can read the Profile can read it. Only admins and the chart set it ([A profile's setup script](#a-profiles-setup-script)) |
 | `image`, `squidImage`, `docker.image`, `coredns.image`, `imagePullPolicy`, `imagePullSecrets` | `profileDefaults` | images |
 | `suspended` | `false` | scale the VS Code container, squid and CoreDNS to 0; volumes stay |
 | `user` | `dev` | the VS Code container user (the image's `USERNAME`); sets the home mount path |
@@ -836,7 +1002,7 @@ spec:
 | `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`, `docker.pruneHours`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar. `docker.pruneHours`: the profile's own hours for cleaning up unused Docker images and build cache (1 to 8760), `0` for never; unset, the chart's. The admin's Settings tab changes it |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
-| `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead. Plain values, in the Profile itself: a secret belongs in `envFrom` |
+| `env` | `{}` | extra environment for the VS Code container (`VSCODE_DEFAULT_FOLDER`, …); a name the operator also sets (the proxy, the CA bundle) takes this value instead, but for the setup script's `HARDCODE_SETUP` and `HARDCODE_SETUP_TIMEOUT`, which are the operator's. Plain values, in the Profile itself: a secret belongs in `envFrom` |
 | `envFrom` | `[]` | Secrets in the namespace whose keys become environment variables of the VS Code container, and of no other container: `[{secret: team-a-dev}]`, up to 20, each once. Only a Secret labelled `hardcode-app.github.io/profile` with the profile's name is used, never one of the operator's own: for any other, or one that doesn't exist yet, the operator leaves the VS Code pod as it is, and the status names the Secret and why. A variable `env` or the operator sets keeps that value. A change restarts the VS Code pod; a change of a Secret's values reaches it at its next start ([Secrets in a profile's environment](#secrets-in-a-profiles-environment)). Only admins and the chart set it |
 | `extraVolumes`, `extraVolumeMounts` | `[]` | mounted into both the VS Code container and docker: the Kubernetes equivalent of `hardcode mount`. The pod has no `fsGroup`, and `chown-volumes` leaves these alone: their files must be readable (and writable, where they should be) by uid 1000 by their own owner and mode, such as a Secret's or ConfigMap's default mode, 0644 |
 | `networkPolicy.enabled`, `.squidEgressCIDR`, `.squidEgressExcept` | `profileDefaults` | |
@@ -854,7 +1020,9 @@ admin shows `Deleting` while Kubernetes removes a deleted profile),
 `changes apply a few seconds after the last one`, and what couldn't be
 made, such as `forward django not served: …` or `Ingresses not applied:
 its access option ryan isn't one of the chart's …`), `direct` (the egress
-options in force, when it has any), `observedGeneration`,
+options in force, when it has any), `setup` (how its setup script went at
+the VS Code container's last start, when it has one: `result`, `message`
+and `startedAt`), `observedGeneration`,
 `dnsClusterIP`, `proxyURL`, `vscodeService`, `tokenSecret`,
 `tokenRotatedAt` (when the new token VS Code was last given was asked
 for) and `lastReconciled`. `kubectl get profiles` (short name `hcp`) shows the
@@ -965,9 +1133,17 @@ ConfigMap's, and what is wrong with any of them.
   nameserver). The Ingresses come last, each on its own: a host the API
   refuses puts the profile in `Error` with the reason, but leaves the
   isolated pods, and the other Ingresses, in place. It **removes** an
-  Ingress, the forwards' Service or NetworkPolicies the profile no longer
-  wants (host cleared, a forward gone, policies switched off, an access
-  option the chart doesn't have).
+  Ingress, the forwards' Service, NetworkPolicies or the setup script's
+  ConfigMap the profile no longer wants (host cleared, a forward gone,
+  policies switched off, an access option the chart doesn't have, the
+  script taken away).
+- A profile's setup script goes into a ConfigMap of its own
+  (`<profile>-setup`), which the VS Code container mounts, with the
+  script's hash on the pod's template, so a change restarts it. Once the
+  container is ready (the script runs before VS Code), the operator reads
+  its log from the start, once per start, for the line that says how the
+  script went, and keeps it in `status.setup`
+  ([A profile's setup script](#a-profiles-setup-script)).
 - For each Secret a profile's `spec.envFrom` names, it asks the API
   server for the Secret's metadata alone (`PartialObjectMetadata`, never
   its data) and checks its label, after making its own: one the profile
@@ -1112,8 +1288,9 @@ credential. Its ServiceAccount has a namespaced Role: full access to
 those a profile's `envFrom` names, it asks for the metadata alone),
 `services`, `deployments`, `statefulsets`, `networkpolicies`,
 `ingresses`; read access
-to `pods` and `pods/log` (for the blocked-traffic view, and how far a VS
-Code container has got with its extensions); read and patch on
+to `pods` and `pods/log` (for the blocked-traffic view, how far a VS
+Code container has got with its extensions, and how its setup script
+went); read and patch on
 `persistentvolumeclaims` (to grow volumes). Nothing cluster-wide: install
 one release per namespace.
 
@@ -1128,6 +1305,8 @@ one release per namespace.
 | `hardcode allowlist` | the admin's **Allowlist** tab, or `GET /api/profiles/{name}` (its `allowlist`) |
 | `profiles/<name>/proxy/allowlist.txt` | the `<profile>-allowlist` ConfigMap |
 | `hardcode extension add` / `remove` | `spec.extensions`, on the admin's **Extensions** tab, which also shows how far the installing has got |
+| `hardcode package add` / `remove` | `spec.packages`, installed as the VS Code container starts |
+| a profile's own Dockerfile steps (`image/Dockerfile`, built once) | `spec.setup`, a script the VS Code container runs at every start ([A profile's setup script](#a-profiles-setup-script)) |
 | `hardcode mount` | `spec.extraVolumes` + `spec.extraVolumeMounts`, applied to vscode and docker |
 | `hardcode forward` | `spec.forwards`, on the admin's **Forwards** tab (or **All forwards**, for every profile): an Ingress per forward, at the host the chart's `forwardHostTemplate` makes; `kubectl port-forward` to the VS Code pod while the chart has none |
 | the gateway | an Ingress per profile (`vscodeHost`) and per forward, or `kubectl port-forward` |

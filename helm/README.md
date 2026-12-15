@@ -149,7 +149,8 @@ ones: `admin.email`/`admin.password` (or `admin.existingSecret`),
 `admin.image`, `admin.ingress`, `admin.url` and `admin.smtp` (the admins'
 emails about members' requests), `profileDefaults.*` (images, sizes, docker,
 `docker.pruneHours`: after how many hours every Docker sidecar cleans up
-unused images and build cache, 24 by default, network policy, Ingress class for profiles with a VS
+unused images and build cache, 24 by default, `setupTimeoutMinutes`: how
+long a profile's setup script may run at a start, 10 by default, network policy, Ingress class for profiles with a VS
 Code host, `vscodeHostTemplate` to name every profile's host from its
 name, `forwardHostTemplate` and `forwards` for forwards,
 `networkPolicy.ingressFrom` for who may reach the VS Code pods,
@@ -163,6 +164,10 @@ one GitHub repository's two entries. A profile's `envFrom` names Secrets,
 each labelled `hardcode-app.github.io/profile: <name>`, whose keys become
 its VS Code container's environment
 ([Secrets in a profile's environment](../docs/kubernetes.md#secrets-in-a-profiles-environment)).
+A profile's `setup` is a bash script its VS Code container runs at every
+start, for tools the Ubuntu archive doesn't have
+([A profile's setup script](../docs/kubernetes.md#a-profiles-setup-script)):
+`setup: |` and its lines, or `--set-file 'profiles[0].setup=setup.sh'`.
 
 **Access options** decide who may reach each profile through your
 Ingress controller, without HardCode ever handling an address: each is a
