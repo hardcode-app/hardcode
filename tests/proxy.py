@@ -51,6 +51,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Union
@@ -305,6 +306,27 @@ NOTHING_ALLOWED = [
     Request("deny-all: rw URL refused too", "POST", "http://origin.test/upload/file"),
 ]
 
+# A profile's CoreDNS on Kubernetes, with an egress option's names: the
+# allowlist it is rendered from, the option's one name, and the names the
+# cluster's DNS knows (Docker's DNS, from a container's aliases, stands in
+# for it): the option's, one under it, one beside it, the option's with a
+# search domain after it, the allowlist's and one nobody allowed.
+EGRESS_ALLOWLIST = "pypi.org\n"
+EGRESS_NAME = "mssql.mssql.svc.cluster.local"
+CLUSTER_NAMES = [
+    EGRESS_NAME,
+    f"db.{EGRESS_NAME}",
+    "other.mssql.svc.cluster.local",
+    f"{EGRESS_NAME}.team-a.svc.cluster.local",
+    "pypi.org",
+    "www.pypi.org",
+    "example.com",
+]
+
+# How long CoreDNS may take to see a change of its configuration: the
+# rendered Corefile's reload 2s, with its jitter, a few times over.
+COREDNS_RELOAD_SECONDS = 20
+
 
 def read_lines(path: Path) -> list[str]:
     """
@@ -327,6 +349,18 @@ def write_manifest(policy: Path) -> None:
     """
     lines = [f"{sha256_of(policy / name)}  {name}\n" for name in POLICY_FILES]
     (policy / "manifest").write_text("".join(lines), encoding="utf-8")
+
+
+def coredns_image() -> str:
+    """
+    The CoreDNS image the chart runs for every profile (values.yaml's
+    profileDefaults.coredns.image), pinned there.
+    """
+    import yaml
+
+    values = yaml.safe_load((ROOT / "helm" / "hardcode" / "values.yaml").read_text(encoding="utf-8"))
+
+    return values["profileDefaults"]["coredns"]["image"]
 
 
 class ProxyTest:
@@ -935,6 +969,167 @@ class ProxyTest:
             described = " or ".join(f"'{outcome}'" for outcome in wanted)
             self.suite.check(request.name, got.startswith(wanted), f"wanted {described}, got '{got}'")
 
+    # -- a profile's CoreDNS on Kubernetes ------------------------------------
+
+    def start_coredns(self, name: str, network: str, volumes: Sequence[str], config: str) -> None:
+        """
+        Start the chart's CoreDNS image on *network*, reading *config*
+        among *volumes*, and wait until it answers.
+        """
+        self.docker.run(
+            coredns_image(),
+            "-conf",
+            config,
+            memory="128m",
+            name=name,
+            detach=True,
+            network=network,
+            volumes=volumes,
+        )
+
+        def answers() -> bool:
+            return " TIMEOUT" not in self.dns_answers(name, network, ["pypi.org"])["pypi.org"]
+
+        if not harness.wait_until(answers, timeout=30, interval=0.5):
+            self.suite.abort(f"{name} never answered", self.docker.logs(name))
+
+    def dns_answers(self, server: str, network: str, names: Sequence[str]) -> dict[str, str]:
+        """
+        What *server* answers for each of *names*, as ``dns_query.py``
+        says it (``NOERROR 10.89.0.5``, ``NXDOMAIN``), by name.
+        """
+        output = self.docker.run(
+            harness.BUILD_IMAGE,
+            "python3",
+            FIXTURES / "dns_query.py",
+            server,
+            *names,
+            memory="64m",
+            network=network,
+            volumes=[f"{FIXTURES}:{FIXTURES}:ro"],
+        )
+
+        answers = {name: "TIMEOUT (no answer at all)" for name in names}
+        for line in output.text.splitlines():
+            name, _, said = line.partition(" ")
+            if name in answers:
+                answers[name] = said
+
+        return answers
+
+    def check_egress_names(self) -> None:
+        """
+        A profile's CoreDNS as the operator configures it on Kubernetes:
+        the renderer's Corefile, and after it the server blocks of the
+        profile's egress options (``manifests.coredns_top`` and
+        ``direct_server_blocks``). With none it answers exactly as the
+        renderer's Corefile alone does; with one, it answers that option's
+        name from its own resolv.conf (the cluster's DNS, in a pod) and
+        nothing new besides: not a name under it, beside it or with a
+        search domain after it. Each change takes without a restart, and
+        taking the option away takes its name away again.
+        """
+        sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+        from hardcode_admin import manifests
+
+        network = f"{NETWORK}-dns"
+        created = self.docker.create_network(network, "--internal")
+        self.suite.require("a network for CoreDNS", created.ok, created.text)
+
+        # The cluster's DNS: every name in CLUSTER_NAMES is this container.
+        self.docker.run(
+            SQUID_IMAGE,
+            "infinity",
+            memory="32m",
+            name=f"{NETWORK}-cluster",
+            detach=True,
+            network=network,
+            aliases=CLUSTER_NAMES,
+            entrypoint="sleep",
+        )
+        cluster = self.address_on(f"{NETWORK}-cluster", network)
+
+        accepted, rendered, log = self.render(EGRESS_ALLOWLIST, "egress-dns")
+        self.suite.require("the allowlist renders", accepted, log)
+
+        # The ConfigMap the operator mounts, as the kubelet updates it.
+        operator = self.scratch / "egress-dns-operator"
+        operator.mkdir()
+        (operator / manifests.COREDNS_TOP).write_text(manifests.coredns_top(), encoding="utf-8")
+        direct = operator / manifests.COREDNS_DIRECT
+        direct.write_text(manifests.direct_server_blocks([]), encoding="utf-8")
+
+        rendered_mount = f"{rendered}:/etc/coredns:ro"
+        operator_mount = f"{operator}:{manifests.COREDNS_CONFIG}:ro"
+
+        # As before egress options: the renderer's Corefile alone.
+        self.start_coredns(f"{NETWORK}-dns-before", network, [rendered_mount], "/etc/coredns/Corefile")
+        before = self.dns_answers(f"{NETWORK}-dns-before", network, CLUSTER_NAMES)
+        self.suite.check(
+            "the renderer's Corefile alone: the allowlist's names, and nothing else",
+            before
+            == {
+                **{name: "NXDOMAIN" for name in CLUSTER_NAMES},
+                "pypi.org": f"NOERROR {cluster}",
+                "www.pypi.org": f"NOERROR {cluster}",
+            },
+            json.dumps(before, indent=2),
+        )
+
+        profile = f"{NETWORK}-dns-profile"
+        config = f"{manifests.COREDNS_CONFIG}/{manifests.COREDNS_TOP}"
+        self.start_coredns(profile, network, [rendered_mount, operator_mount], config)
+        started = harness.run(["docker", "inspect", "--format", "{{.State.StartedAt}}", profile]).text
+
+        none = self.dns_answers(profile, network, CLUSTER_NAMES)
+        self.suite.check(
+            "with no egress options, the profile's CoreDNS answers exactly as before",
+            none == before,
+            json.dumps(none, indent=2),
+        )
+
+        # The option: its name and nothing new besides.
+        direct.write_text(manifests.direct_server_blocks([EGRESS_NAME]), encoding="utf-8")
+
+        def answered() -> bool:
+            return self.dns_answers(profile, network, [EGRESS_NAME])[EGRESS_NAME] == f"NOERROR {cluster}"
+
+        self.suite.check(
+            f"given the option, it answers {EGRESS_NAME} from the cluster's DNS",
+            harness.wait_until(answered, timeout=COREDNS_RELOAD_SECONDS, interval=1),
+            self.docker.logs(profile),
+        )
+
+        chosen = self.dns_answers(profile, network, CLUSTER_NAMES)
+        different = {name: said for name, said in chosen.items() if said != before[name]}
+        self.suite.check(
+            "...and nothing new besides: not a name under it, beside it or with a search domain after it",
+            different == {EGRESS_NAME: f"NOERROR {cluster}"},
+            json.dumps(chosen, indent=2),
+        )
+
+        # Taken away again: exactly as before.
+        direct.write_text(manifests.direct_server_blocks([]), encoding="utf-8")
+
+        def forgotten() -> bool:
+            return self.dns_answers(profile, network, [EGRESS_NAME])[EGRESS_NAME] == "NXDOMAIN"
+
+        self.suite.check(
+            "the option taken away, its name gets NXDOMAIN again",
+            harness.wait_until(forgotten, timeout=COREDNS_RELOAD_SECONDS, interval=1),
+            self.docker.logs(profile),
+        )
+
+        after = self.dns_answers(profile, network, CLUSTER_NAMES)
+        self.suite.check("...and it answers exactly as before", after == before, json.dumps(after, indent=2))
+
+        restarted = harness.run(["docker", "inspect", "--format", "{{.State.StartedAt}}", profile]).text
+        self.suite.check(
+            "CoreDNS took each change in place, without a restart",
+            restarted == started,
+            f"started {started}, then {restarted}",
+        )
+
 
 def run_checks(suite: Suite) -> None:
     # Containers go before the scratch directory they mount.
@@ -1022,6 +1217,10 @@ def run_checks(suite: Suite) -> None:
         empty = scratch / "empty" / "squid"
         test.start_squid(f"{NETWORK}-deny-all", empty, ca_private, tls, POLICY_HOSTS)
         test.check_requests(NOTHING_ALLOWED, ca_public)
+
+        suite.section("a profile's CoreDNS on Kubernetes: its egress options' names")
+        docker.remove(f"{NETWORK}-deny-all")
+        test.check_egress_names()
 
 
 if __name__ == "__main__":

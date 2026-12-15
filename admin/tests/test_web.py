@@ -172,6 +172,7 @@ class WebTests(unittest.TestCase):
                 "declarative": False,
                 "accessOptions": [],
                 "accessDefault": "",
+                "egressOptions": [],
                 "crdProblem": "",
             },
         )

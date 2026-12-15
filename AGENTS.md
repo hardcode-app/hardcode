@@ -86,6 +86,13 @@ A change is complete when all of these are true:
   `ip_forward`, read-only filesystems, `no-new-privileges`, resource limits,
   `max_filedescriptors`) without saying so explicitly and updating
   [docs/security.md](docs/security.md).
+- Egress options (`profileDefaults.egress`) are the one path out of a
+  sandbox that doesn't go through the proxy. Only the chart defines them:
+  peers by `namespaceSelector` and `podSelector`, never an `ipBlock`;
+  ports always listed; exact DNS names, no wildcards. Only admins and the
+  chart give them to a profile. The chart's check (`templates/operator.yaml`)
+  and the operator's (`manifests.egress_option_problem`) must agree, and
+  `tests/helm.py` runs both over the same samples.
 - The Docker sidecar's runc wrapper (`images/docker/hardcode_runc.py`)
   does one thing: it gives containers and build steps the proxy's CA. It
   changes nothing else in a container's spec, reads an image's files only

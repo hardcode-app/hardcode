@@ -36,7 +36,8 @@ and CoreDNS the DNS server that answers name lookups.
   On Kubernetes, a namespace-wide policy the chart installs denies all
   traffic to and from every sandbox pod before any profile exists; each
   profile's own policies then allow the VS Code container exactly two
-  destinations, its squid and its CoreDNS, and let nothing in but
+  destinations, its squid and its CoreDNS (and the services in the
+  cluster of the egress options an admin gave it, below), and let nothing in but
   VS Code's port and the ports of its forwards, from the peers the chart
   names (`profileDefaults.networkPolicy.ingressFrom`; anywhere without
   them). Those policies are applied before the pods they isolate, and an
@@ -78,6 +79,26 @@ and CoreDNS the DNS server that answers name lookups.
   sandbox's containers or your computer; the command refuses a pin to any
   address of your computer before it is written.
   `tests/proxy.py` checks all of this against the real squid.
+- **An egress option is a path around the proxy, and only that.** On
+  Kubernetes, the chart can name direct paths to services in the cluster
+  that squid can't carry, such as a dev database
+  (`profileDefaults.egress.options`), and an admin, or the chart, gives a
+  profile some by name (`spec.egress`). Each is one more rule in the VS
+  Code pod's NetworkPolicy: the option's peers, by `namespaceSelector`
+  and `podSelector` (the chart refuses an `ipBlock`, and a peer whose
+  selectors are all empty, which would be every pod of a namespace or of
+  the cluster), on the ports it lists (it refuses an option without
+  them, which would be every port). And its exact names, no wildcard, in
+  the profile's CoreDNS, answered from the cluster's DNS: a name under
+  one, or any other, is filtered as before. What goes over such a path
+  isn't seen, checked or logged by squid, and the Docker sidecar's
+  containers share the pod's network, so they have it too. A member sees
+  each option's description, names and ports, never its peers, and can't
+  give or change one. A profile that names an option the chart doesn't
+  have goes without it, its status saying so. `tests/helm.py` checks that
+  the chart and the operator refuse the same options, and
+  `tests/proxy.py` runs the real CoreDNS with the operator's
+  configuration: the option's name is answered, and nothing new besides.
 - **DNS can't carry data out.** A name that isn't allowed gets NXDOMAIN
   ("no such name") from CoreDNS and is logged; queries straight to
   outside resolvers have no route.
@@ -335,8 +356,9 @@ languages while the chart's `profileDefaults.languages` is empty.
 - **A sandbox's policy is changed from outside it.** On Kubernetes, a
   profile's allowlist changes only through the admin UI's accounts or the
   Kubernetes API. The sandbox can't reach the admin: its policies let it
-  reach its own proxy and DNS server, nothing else (the end-to-end test
-  checks the admin among what it is refused).
+  reach its own proxy and DNS server, and the services of the egress
+  options it was given, nothing else (the end-to-end test checks the
+  admin among what it is refused).
 - **Two roles, checked on every request.** An admin can do everything. A
   member works only on the profiles whose `spec.owner` is their email;
   anyone else's is `404` to them, as if it weren't there. The account is
@@ -356,7 +378,7 @@ languages while the chart's `profileDefaults.languages` is empty.
 - **What weakens a sandbox stays an admin's**: the image, the privileged
   Docker sidecar, the volumes and extra mounts, the environment (and the
   Secrets it is taken from), the network policy settings, the Ingress
-  host, the access option and the forwards. A member's
+  host, the access option, the egress options and the forwards. A member's
   own profiles, and their copies of them, get the chart's defaults for
   these, as many as their rights allow; a copy keeps its source's
   allowlist, read-write entries included, but not its forwards.
@@ -530,6 +552,17 @@ languages while the chart's `profileDefaults.languages` is empty.
   ([development.md](development.md#dependencies)).
 
 ## Not covered
+
+- **An egress option's traffic isn't inspected.** On Kubernetes, a
+  profile with egress options reaches those services in the cluster
+  directly, from the VS Code container and from the Docker sidecar's
+  containers: the allowlist doesn't apply to that traffic, and *Blocked
+  traffic* doesn't show it. What the service lets a client do (a
+  database's own accounts and rights) is all that limits it, and a
+  service that can reach further (a database that fetches URLs, say) can
+  be made to. Options are off until the chart names some, and the admin
+  UI marks each profile that has one (*direct: mssql*)
+  ([Kubernetes](kubernetes.md#services-in-the-cluster-egress-options)).
 
 - **A device you give a profile weakens the sandbox.** `hardcode device on`
   gives the VS Code container a device of your computer: `/dev/kvm`,

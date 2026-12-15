@@ -295,6 +295,96 @@ profileDefaults:
 A dev server seldom has a sign-in of its own: set it. `kubectl
 port-forward` doesn't go through these policies, and keeps working.
 
+## Services in the cluster: egress options
+
+A sandbox's only way out is its proxy, and squid carries HTTP, HTTPS and
+the `ssh` entries' tunnels, nothing else. A dev database in the cluster
+(SQL Server, Postgres) speaks a protocol of its own, and a `lan` line
+can't help: it may not point into the cluster's own ranges, and a policy
+written against a Service's address never matches anyway, since
+kube-proxy rewrites it to a pod's before the policy is checked. Egress
+options are the way: direct paths from a profile's VS Code pod to pods in
+the cluster, which the chart names and a profile picks by name.
+
+```yaml
+profileDefaults:
+  egress:
+    options:
+      mssql:
+        description: The dev cluster's SQL Server
+        # NetworkPolicy peers: namespaceSelector and/or podSelector only
+        to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: mssql } }
+            podSelector: { matchLabels: { app: mssql } }
+        ports: [{ port: 1433, protocol: TCP }]
+        # Exact names the profile's CoreDNS answers from the cluster's DNS
+        names: [mssql.mssql.svc.cluster.local]
+profiles:
+  - name: team-a
+    egress: [mssql]
+```
+
+A profile names its options in `spec.egress`. Only an admin picks them,
+on the profile's **Settings** tab or as they make it, and the chart for
+its own profiles; a member sees each option's description, names and
+ports, never its peers. For each option a profile has, the operator:
+
+- **adds one egress rule to the VS Code pod's NetworkPolicy**: the
+  option's `to` and `ports`, nothing else. It is a direct path, not
+  through the proxy: squid doesn't see what goes over it, check it or log
+  it. The Docker sidecar shares the pod's network, so its containers and
+  builds reach the service too. The policy sees the pods behind a
+  Service, after kube-proxy has rewritten its address and port, so
+  `ports` are the pods' own (the Service's `targetPort`), and a peer
+  selects the pods: give it a `namespaceSelector`, as above, since a
+  `podSelector` alone selects pods in HardCode's own namespace, where the
+  profiles' pods are.
+- **has the profile's CoreDNS answer the option's `names`**, exactly,
+  from the cluster's DNS (the CoreDNS pod's own resolver). Not a name
+  under one (`x.mssql.mssql.svc.cluster.local`) or beside it: every other
+  name is filtered as before, `NXDOMAIN` unless the allowlist has it. List
+  the Service's full name, as above; the VS Code container's search
+  domains (`<namespace>.svc.cluster.local`, `svc.cluster.local`,
+  `cluster.local`) complete a shorter one to it, so `mssql.mssql` works
+  too. A name the allowlist answers already (one of its entries' hosts,
+  or a name under one) stays the allowlist's.
+
+The service's namespace must let the profile's pods in, if policies of
+its own keep other namespaces out.
+
+A change of a profile's options, or of the chart's, restarts nothing: the
+operator rewrites the NetworkPolicy, which takes effect at once, and the
+ConfigMap CoreDNS reads the names from (`<profile>-coredns`), which
+reaches the CoreDNS pod when the kubelet next syncs its volumes (within
+a minute or so) and CoreDNS then reloads within seconds. So a name goes
+on answering a little while after its option is taken away, while the
+path itself is closed. The profile's status lists the options in force
+(`direct`), and the admin UI marks the profile *direct: mssql*: a path
+the proxy doesn't see.
+
+The chart checks the options as it is deployed: each name a-z, 0-9 and
+`-`; `to` at least one peer, each a `namespaceSelector`, a `podSelector`
+or both, at least one of them selecting by labels (empty selectors alone
+are every pod of a namespace, the other profiles' included, or of the
+cluster), labels and expressions the API server takes (In and NotIn with
+values, Exists and DoesNotExist with none), and never an `ipBlock`;
+`ports` at least one, each a number from 1 to 65535 (`endPort` for a
+range; TCP unless `protocol` says `UDP` or `SCTP`): an option reaches
+only the ports it lists; `names` exact DNS names, no wildcards; and
+nothing else. A profile of its own (`profiles[]`) may name only options
+it has, each once. The checks keep an option from being refused by the
+API server, which would hold up the profile's policies; how narrow a
+selector is stays the chart's to decide (`DoesNotExist` on a label no
+pod has matches every pod).
+
+**It fails closed.** A profile that names an option the chart doesn't
+have (one removed since, or a name written with `kubectl`) goes without
+it, rule and names, and its status says so (`egress option mssql left
+out: it isn't one of the chart's (profileDefaults.egress.options)`); the
+rest of the profile runs. A profile with `networkPolicy.enabled: false`
+has no policy to add the rule to: while the chart's `defaultDeny` is on,
+its pods reach nothing at all, the options' services included.
+
 ## Running it day to day
 
 | To | In the admin UI | Or |
@@ -312,6 +402,7 @@ port-forward` doesn't go through these policies, and keeps working.
 | let someone sign in | **＋ Add person** on **People** | `POST /api/users` |
 | give a sandbox to a member | **Owner** on the **Settings** tab | `spec.owner` |
 | choose who may reach a sandbox's Ingresses | **Access** on the **Settings** tab | `spec.access` ([access options](#who-may-reach-a-profile-access-options)) |
+| let a sandbox reach a service in the cluster, such as a dev database | **Direct egress** on the **Settings** tab | `spec.egress` ([egress options](#services-in-the-cluster-egress-options)) |
 | decide what a member asked for | **Approve** or **Deny** on **Requests** (**Done** or **Decline** where the deployment defines the profiles) | `POST /api/requests/{id}/approve` |
 
 Changes are live within seconds: the operator applies a profile's
@@ -338,7 +429,14 @@ is written. Of `spec.envFrom`, the admin says so as an admin saves it
 spec.envFrom)`), and the VS Code container goes without the Secrets until
 the CRD is applied and they are given again; the chart's `profiles[]`
 are written by Helm, which says nothing, so apply the CRD before a
-release whose profiles have `envFrom`. Of `spec.access`, a profile meant for a narrow
+release whose profiles have `envFrom`. Of `spec.egress`, likewise: the
+admin says so as an admin saves options, and the profile goes without
+them (no rule, no names) until the CRD is applied and they are given
+again; the chart's `profiles[]` lose it without a word, as `envFrom`
+does, so apply the CRD before a release whose profiles have `egress`.
+The first operator that knows egress options restarts each
+profile's CoreDNS once, as its configuration moves into a ConfigMap of
+its own (`<profile>-coredns`). Of `spec.access`, a profile meant for a narrow
 [access option](#who-may-reach-a-profile-access-options) would quietly
 get the default. So while the chart has access options, the operator
 checks the installed CRD as it starts and at every pass: it asks the API
@@ -599,6 +697,11 @@ On a cluster, also:
   admin is emailed about each request, with a link that only opens the
   portal; set `admin.url` (or the admin's Ingress) so the link goes to
   the right place.
+- **Keep egress options narrow.** Each is a path around the proxy: what
+  goes over it isn't checked or logged, and the Docker sidecar's
+  containers share it. Select the service's own pods by their labels in
+  its own namespace, list only its ports, and give it only to the profiles
+  that need it ([egress options](#services-in-the-cluster-egress-options)).
 - **Names on your network are off.** A profile's *On your network* names
   are ignored until the chart sets `profileDefaults.lan.enabled: true`;
   a profile can't switch it on. When it is on, each name in use gets one
@@ -654,8 +757,9 @@ The [security model](security.md#not-covered) lists every limit.
 | `profileDefaults.forwards` | `[]` | the forwards every profile has, first: `[{name: app, port: 3000}]`; a name once, a port from 1 to 65535 other than 8000 and 2376 (checked at `helm` time). The cluster's shared forwards and a profile's own come after them |
 | `profileDefaults.forwardIngressAnnotations`, `.forwardIngressTLSSecret` | empty: the VS Code Ingress's (`ingressAnnotations`, `ingressTLSSecret`) | the forwards' Ingresses' annotations (your sign-in: a forward has no token) and TLS Secret (forwards usually sit under a wildcard certificate of their own) |
 | `profileDefaults.access.options`, `.access.default` | `{}`, empty | named sets of Ingress annotations a profile picks by name (`spec.access`): each option's `ingressAnnotations` over the chart's on VS Code's Ingress, and its `forwardIngressAnnotations` (when it has none, its `ingressAnnotations`; `{}`: nothing) over the forwards' annotations; a `description` for the admin UI, and nothing else (checked at `helm` time). `default` is the option of a profile without its own. A profile naming an option that isn't one gets no Ingresses ([access options](#who-may-reach-a-profile-access-options)) |
+| `profileDefaults.egress.options` | `{}` | direct paths from a profile's VS Code pod to services in the cluster, not through the proxy, by name, which a profile picks (`spec.egress`): each option's `to` (NetworkPolicy peers: a `namespaceSelector`, a `podSelector` or both, selecting by labels; never an `ipBlock`), `ports` (at least one: `{port, protocol, endPort}`) and `names` (exact DNS names its CoreDNS answers from the cluster's DNS), with a `description` for the admin UI, and nothing else (checked at `helm` time). A profile naming an option that isn't one goes without it ([egress options](#services-in-the-cluster-egress-options)) |
 | `profileDefaults.networkPolicy.ingressFrom` | `[]`: anywhere | the NetworkPolicy peers (`namespaceSelector`, `podSelector`, `ipBlock`) that may reach a VS Code pod, on VS Code's port and its forwards', e.g. your ingress controller's namespace; anything else fails at `helm` time. Only the chart sets it ([Forwards](#forwards)) |
-| `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options` (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists'. In it, a `github:OWNER/REPO` line, read-only or `rw`, is written into the Profile as that repository's two entries, `github.com/OWNER/REPO.git` and `api.github.com/repos/OWNER/REPO` (as `hardcode allow github:OWNER/REPO` writes them), and `off github:OWNER/REPO` as their two `off` lines; one that isn't a repository fails at `helm` time ([GitHub](github.md)) |
+| `profiles[]` | `[]` | profiles to create with the chart: `name`, and any field of a profile's spec ([below](#the-profile-resource)), each put into the Profile as it is given. `allowlist` empty or left out is the bundled `files/allowlist.txt` (`--set-file 'profiles[0].allowlist=template/allowlist.txt'` for the repository's); `languages` left out is `profileDefaults.languages`, and `[]` is none; `access` must be one of `profileDefaults.access.options`, and each of `egress` one of `profileDefaults.egress.options`, once (checked at `helm` time). The allowlist is the profile's own part, as it is: the operator adds the entries HardCode provides to the profile's languages, and the shared lists'. In it, a `github:OWNER/REPO` line, read-only or `rw`, is written into the Profile as that repository's two entries, `github.com/OWNER/REPO.git` and `api.github.com/repos/OWNER/REPO` (as `hardcode allow github:OWNER/REPO` writes them), and `off github:OWNER/REPO` as their two `off` lines; one that isn't a repository fails at `helm` time ([GitHub](github.md)) |
 
 ### A cluster without requests or limits
 
@@ -728,6 +832,7 @@ spec:
 | `vscodeHost` | empty | create an Ingress for VS Code on this host; empty means port-forward only. Ignored while the chart's `profileDefaults.vscodeHostTemplate` names every profile's host: the status's message says so |
 | `vscodeToken` | empty | a fixed connection token; empty means generated once and kept in the token Secret |
 | `access` | empty: `profileDefaults.access.default`, or none | the access option its Ingresses get, by name: one of the chart's `profileDefaults.access.options`. A name the chart doesn't have leaves the profile without any Ingress, and its status says so ([access options](#who-may-reach-a-profile-access-options)) |
+| `egress` | `[]` | the chart's egress options the profile has, by name (`profileDefaults.egress.options`, up to 20): direct paths from its VS Code pod, and its Docker sidecar's containers, to services in the cluster, not through the proxy, and their exact names in its CoreDNS. One the chart doesn't have is left out, and the status says so. A change restarts nothing. Only admins and the chart set it ([egress options](#services-in-the-cluster-egress-options)) |
 | `forwards` | `[]` | forwards of the profile's own (`{name, port}`, up to 20, a name once), served at the host the chart's `forwardHostTemplate` makes, after the chart's and the cluster's shared forwards; an entry with the name of one of those gives it its port, and `{name, enabled: false}` switches it off ([Forwards](#forwards)) |
 | `home`, `shared`, `docker` (`size`, `storageClass`; `docker.enabled`, `docker.privileged`, `docker.pruneHours`) | `profileDefaults` | sizes apply to new volumes and grow existing ones where the StorageClass allows expansion; they can't shrink. `docker.enabled: false` runs the profile without the privileged sidecar. `docker.pruneHours`: the profile's own hours for cleaning up unused Docker images and build cache (1 to 8760), `0` for never; unset, the chart's. The admin's Settings tab changes it |
 | `resources`, `dockerResources` | `profileDefaults` | the VS Code container's and the sidecar's resources. While the chart's `builtInResources` is on, a memory limit is added when these leave it out (`profileDefaults`', or the operator's own); with it off, they are used as given. The admin's Settings change their memory limit ([admin](admin.md#settings)); a pod has no process limit per container |
@@ -748,7 +853,8 @@ admin shows `Deleting` while Kubernetes removes a deleted profile),
 `waiting for vscode (ImagePullBackOff)`, or
 `changes apply a few seconds after the last one`, and what couldn't be
 made, such as `forward django not served: …` or `Ingresses not applied:
-its access option ryan isn't one of the chart's …`), `observedGeneration`,
+its access option ryan isn't one of the chart's …`), `direct` (the egress
+options in force, when it has any), `observedGeneration`,
 `dnsClusterIP`, `proxyURL`, `vscodeService`, `tokenSecret`,
 `tokenRotatedAt` (when the new token VS Code was last given was asked
 for) and `lastReconciled`. `kubectl get profiles` (short name `hcp`) shows the
@@ -984,10 +1090,18 @@ build needs the certificate copied in. Moving the sidecar to HardCode's
 image comes next.
 
 NetworkPolicies: the VS Code pod may talk to its squid on 3128 and its
-CoreDNS on 53, and accept 8000 and its forwards' ports (from
+CoreDNS on 53, and to each of its egress options' peers on that option's
+ports, and accept 8000 and its forwards' ports (from
 `networkPolicy.ingressFrom`'s peers, or anywhere without them); squid may
 reach `squidEgressCIDR` (minus the exceptions) and kube-system DNS;
 CoreDNS may send DNS anywhere.
+
+CoreDNS reads its configuration from the ConfigMap `<profile>-coredns`
+(`/etc/hardcode/coredns/Corefile`): the Corefile the allowlist is rendered
+into, then a server block for each name of the profile's egress options
+(`direct.server`), which forwards that exact name to the CoreDNS pod's
+own resolver and answers `NXDOMAIN` for a name under it. Its `reload`
+sees a change of either within seconds, without a restart.
 
 ### RBAC
 

@@ -771,6 +771,10 @@ class Operator:
         # chart can't check them, so every profile's status says so.
         notes += manifests.chart_allowlist_problems(self.defaults)
 
+        # An egress option the chart no longer has (or can't give) is left
+        # out, which takes its path away: said, and nothing else held up.
+        notes += spec["egressProblems"]
+
         ca_cert = self._proxy_ca(profile, names)
         token = self._vscode_token(profile, names, spec)
 
@@ -1082,7 +1086,9 @@ class Operator:
         Suspended, or Error when something it asked for couldn't be applied
         (*errors*). Its message ends with the *notes* and the *errors*.
         With *ctx*'s ``vscodeHeld`` (its VS Code StatefulSet wasn't
-        applied), a new token asked for isn't recorded as given.
+        applied), a new token asked for isn't recorded as given. ``direct``
+        names the egress options it has, while it has any: paths out of the
+        sandbox the proxy doesn't see.
         """
         namespace = profile["metadata"]["namespace"]
         selector = f"{manifests.LABEL_PROFILE}={profile['metadata']['name']}"
@@ -1161,7 +1167,12 @@ class Operator:
         if ctx.get("vscodeHeld"):
             rotated = (profile.get("status") or {}).get("tokenRotatedAt", "")
 
+        # The egress options it has, each a path the proxy doesn't see;
+        # nothing at all without any, as before there were options.
+        direct = {"direct": spec["egress"]} if spec["egress"] else {}
+
         return {
+            **direct,
             "observedGeneration": profile["metadata"].get("generation"),
             "phase": phase,
             "message": message,
@@ -1178,10 +1189,19 @@ class Operator:
         """
         Write the profile's status, unless nothing but the timestamp would
         change: every write is a watch event, and a reconcile that triggers
-        itself never settles.
+        itself never settles. A key of *previous* that *status* leaves out
+        is removed.
         """
         if previous is not None and _without_timestamp(previous) == status:
             return
 
         stamped = {**status, "lastReconciled": datetime.now(timezone.utc).isoformat()}
-        self.k8s.merge_patch(f"{profiles_path(self.k8s.namespace)}/{name}/status", {"status": stamped})
+
+        # A merge patch keeps what it doesn't name, so a key the new status
+        # leaves out (direct, once a profile has no egress options) is
+        # taken away by name; otherwise it would stay, and the status would
+        # differ from the stored one, and be written again, every pass.
+        dropped = {key: None for key in previous or {} if key not in stamped}
+
+        path = f"{profiles_path(self.k8s.namespace)}/{name}/status"
+        self.k8s.merge_patch(path, {"status": {**dropped, **stamped}})

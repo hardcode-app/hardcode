@@ -152,6 +152,26 @@ spec:
                     without any Ingress, VS Code's or its forwards', and its status says
                     why: it never falls back to the default.
                   pattern: '^$|^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+                # The pattern is the chart's rule for an option's name in
+                # profileDefaults.egress.options, and maxItems the admin's
+                # MAX_EGRESS; the admin's tests check both.
+                egress:
+                  type: array
+                  x-kubernetes-list-type: set
+                  maxItems: 20
+                  description: >-
+                    Direct egress: the chart's profileDefaults.egress.options this profile
+                    has, by name, each a path from the VS Code pod straight to a service in
+                    the cluster (a database, say), not through the proxy. Each adds one
+                    egress rule to the VS Code pod's NetworkPolicy, to the option's peers on
+                    its ports, and the profile's CoreDNS answers the option's names, exactly,
+                    from the cluster's DNS. The Docker sidecar shares the pod's network, so
+                    its containers have the path too. A change restarts nothing. A name the
+                    chart doesn't have (one removed from it, say) is left out, and the
+                    profile's status says so. Only admins and the chart set it.
+                  items:
+                    type: string
+                    pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
                 vscodeToken: { type: string, description: Fixed VS Code connection token; empty means generated. }
                 # The pattern is the admin's manifests.FORWARD_NAME and
                 # maxItems its MAX_FORWARDS; the admin's tests check both.
@@ -292,3 +312,7 @@ spec:
                 tokenSecret: { type: string }
                 tokenRotatedAt: { type: string }
                 lastReconciled: { type: string }
+                direct:
+                  type: array
+                  description: The egress options the profile has (spec.egress), each a path the proxy doesn't see.
+                  items: { type: string }

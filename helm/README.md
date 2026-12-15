@@ -11,12 +11,13 @@ kind: Profile                         what the operator builds from it
 apiVersion: hardcode-app.github.io/v1alpha1
 metadata: { name: team-a }            team-a-vscode     StatefulSet (VS Code + rootless Docker) + Service [+ Ingress]
 spec:                                 team-a-squid      Deployment + Service: inspecting proxy
-  languages: [python, docker]         team-a-coredns    Deployment + Service: filtering DNS (VS Code's only nameserver)
+  languages: [python, docker]         team-a-coredns    Deployment + Service: filtering DNS (VS Code's only nameserver), + a ConfigMap
   extensions: [eamodio.gitlens]       team-a-allowlist  ConfigMap, rendered by an init container in both
   allowlist: |                        team-a-vscode-extensions ConfigMap: the extensions VS Code installs as it runs
     api.anthropic.com   rw            team-a-proxy-ca   Secret (CA key + cert, generated once) + a ConfigMap with the cert
     github.com/team-a                 team-a-vscode-token Secret
   image: reg.example.com/vscode:1.0   three NetworkPolicies: the VS Code pod can reach squid and that DNS, nothing else
+                                      (but the services of the egress options it is given, directly)
   vscodeHost: a.code.example.com      team-a-forwards   Service, and an Ingress per forward (team-a-forward.django)
   forwards: [{name: django, port: 9000}]
 ```
@@ -104,8 +105,8 @@ Ingress, each one's status says why, and the admin UI tells admins
   as text), blocked traffic from its squid and CoreDNS pods with one-click
   allow, its forwards (a server in the sandbox at an address of its own;
   admins add and switch them), the VS Code URL and token, settings (image,
-  host, access option, volume size, Docker sidecar, Secrets for its
-  environment, suspend), delete.
+  host, access option, direct egress, volume size, Docker sidecar, Secrets
+  for its environment, suspend), delete.
 - **Requests**: members' requests for allowlist entries, to approve or deny
   (emailed to every admin when `admin.smtp` is set).
 - **All allowlists** and **All forwards**: the entries and the forwards
@@ -194,6 +195,34 @@ nothing over them). An option sets annotations only: hosts
 and TLS Secrets stay the chart's. A profile naming an option the chart
 doesn't have gets no Ingress at all, and its status says why: it never
 falls back to the default.
+
+**Egress options** are direct paths from a profile's VS Code pod to
+services in the cluster that the proxy can't carry, such as a dev
+database: each is NetworkPolicy peers (`namespaceSelector` and
+`podSelector` only, never an `ipBlock`), the ports it reaches (at least
+one), and the exact names the profile's CoreDNS answers for it from the
+cluster's DNS. A profile picks them by name (`spec.egress`, which only
+admins and the chart set); the proxy doesn't see that traffic, and the
+Docker sidecar's containers share it. A change restarts nothing.
+
+```yaml
+profileDefaults:
+  egress:
+    options:
+      mssql:
+        description: The dev cluster's SQL Server
+        to:
+          - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: mssql } }
+            podSelector: { matchLabels: { app: mssql } }
+        ports: [{ port: 1433, protocol: TCP }]
+        names: [mssql.mssql.svc.cluster.local]
+profiles:
+  - name: team-a
+    egress: [mssql]
+```
+
+A profile naming an option the chart doesn't have goes without it, and
+its status says so ([details](../docs/kubernetes.md#services-in-the-cluster-egress-options)).
 
 Every container the operator creates has CPU and memory requests and a
 memory limit of the operator's own unless the chart gives it a

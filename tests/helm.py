@@ -1246,6 +1246,378 @@ def check_github_lines(suite: Suite) -> None:
     )
 
 
+# An egress option the chart takes: the dev cluster's SQL Server, by its
+# namespace's and its pods' labels, on its one port, with its Service's
+# name for the profile's CoreDNS to answer.
+MSSQL_OPTION = {
+    "description": "The dev cluster's SQL Server",
+    "to": [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mssql"}},
+            "podSelector": {"matchLabels": {"app": "mssql"}},
+        },
+    ],
+    "ports": [{"port": 1433, "protocol": "TCP"}],
+    "names": ["mssql.mssql.svc.cluster.local"],
+}
+
+
+def egress_option(**changes: object) -> dict:
+    """
+    ``MSSQL_OPTION`` with *changes* laid over it; a change to None takes
+    the key away.
+    """
+    option = {**MSSQL_OPTION, **changes}
+
+    return {key: value for key, value in option.items() if value is not None}
+
+
+# An option with a matchExpressions peer, a range of ports and UDP.
+CACHE_OPTION = egress_option(
+    description="The dev cluster's Redis",
+    to=[
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "cache"}},
+            "podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["redis"]}]},
+        },
+    ],
+    ports=[{"port": 6379, "endPort": 6380}, {"port": 6379, "protocol": "UDP"}],
+    names=["redis.cache.svc.cluster.local"],
+)
+
+# Egress options the chart and the operator must judge alike: what the
+# chart takes, the operator gives a profile; what it refuses, the operator
+# leaves out. Each is (its name, its settings).
+EGRESS_OPTION_SAMPLES = [
+    ("mssql", MSSQL_OPTION),
+    ("mssql", egress_option(description=None, names=None)),
+    ("mssql", egress_option(names=[])),
+    ("cache", CACHE_OPTION),
+    ("mssql", egress_option(to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "Exists"}]}}])),
+    ("mssql", egress_option(to=[{"namespaceSelector": {"matchLabels": {"team": "data"}}}])),
+    ("mssql", egress_option(to=[{"ipBlock": {"cidr": "10.96.12.7/32"}}])),
+    ("mssql", egress_option(to=[{"ipBlock": {"cidr": "10.96.12.7/32"}, "podSelector": {"matchLabels": {"a": "b"}}}])),
+    ("mssql", egress_option(to=None)),
+    ("mssql", egress_option(to=[])),
+    ("mssql", egress_option(to={"podSelector": {"matchLabels": {"app": "mssql"}}})),
+    ("mssql", egress_option(to=[{}])),
+    ("mssql", egress_option(to=["mssql"])),
+    ("mssql", egress_option(to=[{"podSelector": {}}])),
+    ("mssql", egress_option(to=[{"namespaceSelector": {}, "podSelector": {}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"app": "mssql"}, "matchFields": {}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"replicas": 1}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": ["app"]}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "Equals"}]}}])),
+    (
+        "mssql",
+        egress_option(to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": "a"}]}}]),
+    ),
+    ("mssql", egress_option(to=[{"podSelector": {"matchExpressions": [{"operator": "Exists"}]}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchExpressions": {"key": "app"}}}])),
+    ("mssql", egress_option(to=[{"serviceSelector": {"matchLabels": {"app": "mssql"}}}])),
+    ("mssql", egress_option(ports=None)),
+    ("mssql", egress_option(ports=[])),
+    ("mssql", egress_option(ports=[1433])),
+    ("mssql", egress_option(ports=[{"protocol": "TCP"}])),
+    ("mssql", egress_option(ports=[{"port": "1433"}])),
+    ("mssql", egress_option(ports=[{"port": "tds"}])),
+    ("mssql", egress_option(ports=[{"port": 0}])),
+    ("mssql", egress_option(ports=[{"port": 65536}])),
+    ("mssql", egress_option(ports=[{"port": 1433.5}])),
+    ("mssql", egress_option(ports=[{"port": 1433, "protocol": "tcp"}])),
+    ("mssql", egress_option(ports=[{"port": 1433, "protocol": "ICMP"}])),
+    ("mssql", egress_option(ports=[{"port": 1433, "endPort": 1432}])),
+    ("mssql", egress_option(ports=[{"port": 1433, "endPort": 65536}])),
+    ("mssql", egress_option(ports=[{"port": 1433, "endPort": "1434"}])),
+    ("mssql", egress_option(ports=[{"port": 1433, "name": "tds"}])),
+    ("mssql", egress_option(names="mssql.mssql.svc.cluster.local")),
+    ("mssql", egress_option(names=["*.mssql.svc.cluster.local"])),
+    ("mssql", egress_option(names=[".mssql.svc.cluster.local"])),
+    ("mssql", egress_option(names=["mssql"])),
+    ("mssql", egress_option(names=["10.96.12.7"])),
+    ("mssql", egress_option(names=["MSSQL.mssql.svc.cluster.local"])),
+    ("mssql", egress_option(names=["mssql.mssql.svc.cluster.local."])),
+    ("mssql", egress_option(names=["mssql_db.mssql.svc.cluster.local"])),
+    ("mssql", egress_option(names=[f"{'a' * 64}.mssql.svc.cluster.local"])),
+    ("mssql", egress_option(names=[5])),
+    ("mssql", egress_option(description=5)),
+    ("mssql", egress_option(cidr="10.96.12.7/32")),
+    ("mssql", "a database"),
+    ("MSSQL", MSSQL_OPTION),
+    ("-mssql", MSSQL_OPTION),
+    ("ms_sql", MSSQL_OPTION),
+    # The whole of a name, as Go's regexMatch has it: Python's $ also
+    # matches before a final newline.
+    ("mssql\n", MSSQL_OPTION),
+    ("mssql", egress_option(names=["mssql.mssql.svc.cluster.local\n"])),
+    # Labels and expressions the API server takes, and ones it refuses,
+    # which would hold up a profile's whole reconcile.
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "mssql", "tier": ""}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"app": "Ms_SQL.2022"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"app": "my app"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"app": "-mssql"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"app": "a" * 64}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"": "mssql"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"Example.com/app": "mssql"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"a/b/app": "mssql"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {"/app": "mssql"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchLabels": {f"{'a' * 64}": "mssql"}}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchExpressions": [{"key": "", "operator": "Exists"}]}}])),
+    ("mssql", egress_option(to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "In"}]}}])),
+    (
+        "mssql",
+        egress_option(to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "NotIn", "values": []}]}}]),
+    ),
+    (
+        "mssql",
+        egress_option(
+            to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "Exists", "values": ["a"]}]}}]
+        ),
+    ),
+    (
+        "mssql",
+        egress_option(
+            to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["a b"]}]}}]
+        ),
+    ),
+    (
+        "mssql",
+        egress_option(
+            to=[
+                {
+                    "podSelector": {
+                        "matchExpressions": [{"key": "example.com/role", "operator": "In", "values": ["primary", ""]}],
+                    },
+                },
+            ],
+        ),
+    ),
+    (
+        "mssql",
+        egress_option(
+            to=[{"podSelector": {"matchExpressions": [{"key": "app", "operator": "DoesNotExist", "values": []}]}}]
+        ),
+    ),
+]
+
+# profileDefaults.egress as a whole, as for ACCESS_SETTINGS_SAMPLES.
+EGRESS_SETTINGS_SAMPLES = [
+    None,
+    {},
+    {"options": None},
+    {"options": {}},
+    {"options": {"mssql": MSSQL_OPTION}},
+    False,
+    0,
+    "",
+    [],
+    "mssql",
+    {"options": False},
+    {"options": []},
+    {"options": 0},
+    {"options": "mssql"},
+    {"Options": {}},
+    {"default": "mssql", "options": {"mssql": MSSQL_OPTION}},
+]
+
+
+def check_egress_options(suite: Suite) -> None:
+    """
+    profileDefaults.egress: direct paths to services in the cluster, handed
+    to the operator as they are; refused at helm's time unless every
+    option's peers are selectors, never an ipBlock, its ports are listed
+    and its names are exact DNS names. A chart profile names options the
+    chart has, each once, or the chart is refused.
+    """
+
+    def with_egress(value: object) -> tuple[harness.Output, list[dict]]:
+        """
+        The admin rendered with *value* at profileDefaults.egress, given as
+        JSON.
+        """
+        return render_admin(options=("--set-json", f"profileDefaults.egress={json.dumps(value)}"))
+
+    rendered, documents = render_admin()
+    suite.require("the admin renders", rendered.ok, rendered.text)
+    suite.check(
+        "by default, no egress options",
+        profile_defaults(documents)["egress"] == {"options": {}},
+        json.dumps(profile_defaults(documents).get("egress")),
+    )
+
+    egress = {"options": {"mssql": MSSQL_OPTION, "cache": CACHE_OPTION}}
+    rendered, documents = with_egress(egress)
+    suite.require("the admin renders with egress options", rendered.ok, rendered.text)
+    suite.check(
+        "the egress options reach the operator as they are",
+        profile_defaults(documents)["egress"] == egress,
+        json.dumps(profile_defaults(documents).get("egress"), indent=2),
+    )
+
+    # Each refusal, and the words that say what is wrong.
+    refused = {
+        "an ipBlock peer": (
+            egress_option(to=[{"ipBlock": {"cidr": "10.96.12.7/32"}}]),
+            "mssql's to: a peer can't be an ipBlock: policy sees a Service's pods, not its address",
+        ),
+        "an option without ports": (
+            egress_option(ports=None),
+            "mssql needs ports: an option reaches the ports it lists, never all of them",
+        ),
+        "an empty list of ports": (
+            egress_option(ports=[]),
+            "mssql needs ports: an option reaches the ports it lists, never all of them",
+        ),
+        "a port without a number": (
+            egress_option(ports=[{"protocol": "TCP"}]),
+            "mssql's ports: each has a port, a number from 1 to 65535",
+        ),
+        "a named port": (
+            egress_option(ports=[{"port": "tds"}]),
+            "mssql's ports: each has a port, a number from 1 to 65535",
+        ),
+        "a wildcard name": (
+            egress_option(names=["*.mssql.svc.cluster.local"]),
+            "mssql's names: *.mssql.svc.cluster.local isn't an exact DNS name (no wildcards",
+        ),
+        "a name with a leading dot": (
+            egress_option(names=[".mssql.svc.cluster.local"]),
+            "isn't an exact DNS name (no wildcards",
+        ),
+        "an address as a name": (
+            egress_option(names=["10.96.12.7"]),
+            "mssql's names: 10.96.12.7 isn't an exact DNS name",
+        ),
+        "an option without peers": (
+            egress_option(to=None),
+            "mssql needs to: the NetworkPolicy peers it reaches",
+        ),
+        "a peer of empty selectors": (
+            egress_option(to=[{"namespaceSelector": {}, "podSelector": {}}]),
+            "mssql's to: a peer selects by labels (matchLabels or matchExpressions)",
+        ),
+        "a peer that isn't selectors": (
+            egress_option(to=[{"serviceSelector": {"matchLabels": {"app": "mssql"}}}]),
+            "mssql's to: a peer has namespaceSelector and podSelector, not serviceSelector",
+        ),
+        "a misspelt key of an option": (
+            egress_option(cidr="10.96.12.7/32"),
+            "mssql has cidr, but an egress option has only description, to, ports and names",
+        ),
+    }
+    for case, (option, said) in refused.items():
+        rendered, _ = with_egress({"options": {"mssql": option}})
+        suite.check(f"{case} is refused", not rendered.ok and said in rendered.text, rendered.text)
+
+    rendered, _ = with_egress({"optoins": {}})
+    suite.check(
+        "a misspelt key of egress is refused",
+        not rendered.ok and "profileDefaults.egress has options, not optoins" in rendered.text,
+        rendered.text,
+    )
+
+    check_egress_agree(suite, with_egress)
+
+    # A chart profile's options: on its Profile when the chart has them,
+    # and refused when it doesn't, twice, or not as a list of names.
+    options = ("--set-json", f"profileDefaults.egress={json.dumps(egress)}")
+    rendered, profiles = profiles_rendered(
+        "profiles[0].name=ryans",
+        "profiles[0].egress[0]=mssql",
+        "profiles[0].egress[1]=cache",
+        options=options,
+    )
+    suite.check(
+        "a chart profile names egress options",
+        rendered.ok and profiles[0]["spec"].get("egress") == ["mssql", "cache"],
+        rendered.text,
+    )
+
+    rendered, profiles = profiles_rendered("profiles[0].name=ryans", options=options)
+    suite.check(
+        "a chart profile that names none has none",
+        rendered.ok and "egress" not in profiles[0]["spec"],
+        rendered.text,
+    )
+
+    refused_profiles = {
+        "naming an option the chart doesn't have": (
+            ("profiles[0].egress[0]=postgres",),
+            options,
+            "profiles: ryans's egress postgres isn't one of profileDefaults.egress.options (cache, mssql)",
+        ),
+        "naming an option, on a chart without any": (
+            ("profiles[0].egress[0]=mssql",),
+            (),
+            "profiles: ryans's egress mssql isn't one of profileDefaults.egress.options (none)",
+        ),
+        "naming an option twice": (
+            ("profiles[0].egress[0]=mssql", "profiles[0].egress[1]=mssql"),
+            options,
+            "profiles: ryans's egress names mssql twice",
+        ),
+        "giving a name rather than a list": (
+            ("profiles[0].egress=mssql",),
+            options,
+            "profiles: ryans's egress is a list of egress options' names, e.g. [mssql]",
+        ),
+        "naming an option of digits, as a number": (
+            ("profiles[0].egress[0]=123",),
+            options,
+            "profiles: ryans's egress lists options' names, as text: 123 isn't",
+        ),
+    }
+    for case, (settings, helm_options, said) in refused_profiles.items():
+        rendered, _ = profiles_rendered("profiles[0].name=ryans", *settings, options=helm_options)
+        suite.check(
+            f"a chart profile {case} is refused",
+            not rendered.ok and said in rendered.text,
+            rendered.text,
+        )
+
+
+def check_egress_agree(suite: Suite, with_egress) -> None:
+    """
+    The chart's checks of profileDefaults.egress and the operator's agree:
+    on each option in ``EGRESS_OPTION_SAMPLES``
+    (``manifests.egress_option_problem``) and on each value of the whole in
+    ``EGRESS_SETTINGS_SAMPLES`` (``manifests.egress_settings_problem``).
+    The chart renders exactly those the operator finds nothing wrong with.
+    *with_egress* renders the admin with a value at profileDefaults.egress.
+    """
+    sys.path[:0] = [str(ROOT / "cli"), str(ROOT / "admin")]
+    from hardcode_admin import manifests
+
+    for name, settings in EGRESS_OPTION_SAMPLES:
+        rendered, _ = with_egress({"options": {name: settings}})
+        problem = manifests.egress_option_problem(name, settings)
+        suite.check(
+            f"the chart and the operator agree on egress option {json.dumps(name)} {json.dumps(settings)}",
+            rendered.ok == (problem == ""),
+            f"the chart {'renders' if rendered.ok else 'refuses'} it; the operator says {problem!r}\n{rendered.text}",
+        )
+
+    for sample in EGRESS_SETTINGS_SAMPLES:
+        rendered, documents = with_egress(sample)
+
+        # What the operator would have, as for access's samples.
+        if rendered.ok:
+            given = profile_defaults(documents)
+        elif isinstance(sample, dict):
+            merged = {"options": {}, **sample}
+            given = {"egress": {key: value for key, value in merged.items() if value is not None}}
+        else:
+            given = {"egress": sample}
+
+        problem = manifests.egress_settings_problem(given)
+        suite.check(
+            f"the chart and the operator agree on egress {json.dumps(sample)}",
+            rendered.ok == (problem == ""),
+            f"the chart {'renders' if rendered.ok else 'refuses'} it; the operator says {problem!r}",
+        )
+
+
 # A chart profile with every field of a Profile's spec: the values the
 # sample-maker (spec_sample) can't make from the CRD's schema alone, by
 # field. A string with a pattern needs one here, as does a list of them, so
@@ -1253,6 +1625,7 @@ def check_github_lines(suite: Suite) -> None:
 SPEC_SAMPLES = {
     "allowlist": "# A profile's own\nexample.com\ngithub.com/team-a/app.git   rw\noff pypi.org\n",
     "access": "ryan",
+    "egress": ["mssql"],
     "vscodeHost": "team-a.code.example.com",
     "extensions": ["eamodio.gitlens", "ms-python.black-formatter"],
     "packages": ["jq", "postgresql-client"],
@@ -1333,9 +1706,12 @@ def check_profile_passthrough(suite: Suite) -> None:
         f"add one to SPEC_SAMPLES in tests/helm.py: {', '.join(missing)}",
     )
 
-    # The option the sample names, so that the chart takes it.
+    # The options the sample names, so that the chart takes them.
     values = {
-        "profileDefaults": {"access": {"options": {SPEC_SAMPLES["access"]: {"description": "Ryan only"}}}},
+        "profileDefaults": {
+            "access": {"options": {SPEC_SAMPLES["access"]: {"description": "Ryan only"}}},
+            "egress": {"options": {name: MSSQL_OPTION for name in SPEC_SAMPLES["egress"]}},
+        },
         "profiles": [{"name": "everything", **entry}],
     }
 
@@ -1447,6 +1823,9 @@ def run_checks(suite: Suite) -> None:
 
     suite.section("access options")
     check_access_options(suite)
+
+    suite.section("egress options")
+    check_egress_options(suite)
 
     suite.section("declarative mode")
     check_declarative(suite)

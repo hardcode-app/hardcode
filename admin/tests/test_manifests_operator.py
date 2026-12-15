@@ -421,6 +421,7 @@ class RenderTests(unittest.TestCase):
                 "ConfigMap/p1-allowlist",
                 "ConfigMap/p1-vscode-extensions",
                 "ConfigMap/p1-proxy-ca-cert",
+                "ConfigMap/p1-coredns",
                 "Service/p1-squid",
                 "Service/p1-dns",
                 "Service/p1-vscode",

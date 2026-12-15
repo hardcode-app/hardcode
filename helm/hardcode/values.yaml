@@ -328,6 +328,53 @@ profileDefaults:
   access:
     default: ""
     options: {}
+  # Egress options: direct paths from a profile's VS Code pod to services in
+  # the cluster that an HTTP proxy can't carry (a database: SQL Server,
+  # PostgreSQL), not through the proxy. A profile has the ones it names
+  # (spec.egress; admins pick them in the admin UI, and members see their
+  # descriptions). None by default.
+  #
+  # For each option a profile has, the operator adds one egress rule to its
+  # VS Code pod's NetworkPolicy, to the option's peers on its ports, and
+  # nothing else; and the profile's CoreDNS answers the option's names,
+  # exactly (not the names under them), from the cluster's DNS, while
+  # every other name is filtered as ever. The Docker sidecar shares the
+  # pod's network: its containers have the same paths. A change restarts
+  # nothing (the policy, and CoreDNS's configuration, which it reloads).
+  # The proxy never sees this traffic: nothing checks it against the
+  # allowlist or logs it, so make the service ask for its own sign-in.
+  #
+  # Each name is a-z, 0-9 and -, up to 63 characters; each option has:
+  #   description  optional, shown in the admin UI
+  #   to           NetworkPolicy peers: namespaceSelector, podSelector or
+  #                both, at least one selecting by labels, with labels and
+  #                expressions the API server takes. Never an ipBlock:
+  #                kube-proxy rewrites a Service's address to its pod's
+  #                before the policy is checked, so an ipBlock on a
+  #                ClusterIP or a LoadBalancer IP never matches (an address
+  #                outside the cluster is a "lan" line's). Give a
+  #                namespaceSelector: a podSelector alone selects pods in
+  #                HardCode's own namespace, where the profiles' are.
+  #   ports        required, each {port, protocol (TCP by default), endPort
+  #                for a range}: the pods' own ports (a Service's
+  #                targetPort), since the policy sees the pods
+  #   names        exact DNS names (no wildcards) the profile's CoreDNS
+  #                answers; the service's full name, as a client asks for it
+  # The target's namespace must let the HardCode namespace in, if its own
+  # policies keep others out. A profile that names an option this list no
+  # longer has loses that path, and its status says so; the chart refuses
+  # a profiles[] entry that names one it doesn't have.
+  # egress:
+  #   options:
+  #     mssql:
+  #       description: The dev cluster's SQL Server
+  #       to:
+  #         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: mssql } }
+  #           podSelector: { matchLabels: { app: mssql } }
+  #       ports: [{ port: 1433, protocol: TCP }]
+  #       names: [mssql.mssql.svc.cluster.local]
+  egress:
+    options: {}
 
 # Profiles to create with the chart (the admin UI and kubectl can add more,
 # unless admin.declarative is true). Every key of an entry but name goes
@@ -364,6 +411,8 @@ profileDefaults:
 # is set.
 # access: one of profileDefaults.access.options, by name; the chart refuses
 # one that isn't.
+# egress: profileDefaults.egress.options by name, e.g. [mssql]: direct
+# paths, not through the proxy; the chart refuses one it doesn't have.
 profiles: []
 #  - name: default
 #    allowlist: ""
@@ -374,6 +423,7 @@ profiles: []
 #    image: ""
 #    vscodeHost: ""
 #    access: ""             # e.g. developers, from profileDefaults.access.options
+#    egress: []             # e.g. [mssql], from profileDefaults.egress.options
 #    forwards: []           # e.g. [{name: django, port: 9000}]
 #    envFrom: []            # e.g. [{secret: default-dev}], labelled for the profile
 #    suspended: false

@@ -374,6 +374,217 @@ spec:
             {{- if and $accessDefault (not (hasKey $accessOptions $accessDefault)) }}
             {{- fail (printf "profileDefaults.access.default is %s, which isn't one of profileDefaults.access.options" $accessDefault) }}
             {{- end }}
+            {{- /*
+              Egress options: direct paths from a profile's VS Code pod to
+              services in the cluster (a database, say), not through the
+              proxy, which a profile picks by name (spec.egress). egress has
+              options and nothing else, as access does. Each option's name
+              is a DNS label, as spec.egress's items are, and the option a
+              map of its description (text), to, ports and names, nothing
+              else:
+              - to: NetworkPolicy peers, at least one, each a
+                namespaceSelector, a podSelector or both, and at least one
+                of them selecting by labels (empty selectors alone are
+                every pod of the namespace, the other profiles' included,
+                or of the cluster). Never an ipBlock: kube-proxy rewrites
+                a Service's address to a pod's before the policy is
+                checked, so an ipBlock on it never matches; an address
+                outside the cluster is a lan line's.
+              - ports: at least one, each a port number (and a protocol,
+                and endPort for a range): no option reaches every port.
+              - names: exact DNS names, no wildcard, which the profile's
+                CoreDNS answers from the cluster's DNS.
+              It is the operator's manifests.egress_option_problem written
+              again for Helm: tests/helm.py checks that they agree.
+            */}}
+            {{- $egress := .Values.profileDefaults.egress }}
+            {{- if kindIs "invalid" $egress }}
+            {{- $egress = dict }}
+            {{- end }}
+            {{- if not (kindIs "map" $egress) }}
+            {{- fail "profileDefaults.egress is a map: options (each option's to, ports and names, by name)" }}
+            {{- end }}
+            {{- range $key, $_ := $egress }}
+            {{- if ne $key "options" }}
+            {{- fail (printf "profileDefaults.egress has options, not %s" $key) }}
+            {{- end }}
+            {{- end }}
+            {{- $egressOptions := $egress.options }}
+            {{- if kindIs "invalid" $egressOptions }}
+            {{- $egressOptions = dict }}
+            {{- end }}
+            {{- if not (kindIs "map" $egressOptions) }}
+            {{- fail "profileDefaults.egress.options maps each option's name to its description, to, ports and names" }}
+            {{- end }}
+            {{- range $optionName, $option := $egressOptions }}
+            {{- $where := printf "profileDefaults.egress.options: %s" $optionName }}
+            {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $optionName) }}
+            {{- fail (printf "profileDefaults.egress.options: %q isn't an option's name: a-z, 0-9 and -, up to 63 characters, not starting or ending with -" $optionName) }}
+            {{- end }}
+            {{- if not (kindIs "map" $option) }}
+            {{- fail (printf "%s is a map of its description, to, ports and names" $where) }}
+            {{- end }}
+            {{- range $key, $_ := $option }}
+            {{- if not (has $key (list "description" "to" "ports" "names")) }}
+            {{- fail (printf "%s has %s, but an egress option has only description, to, ports and names" $where $key) }}
+            {{- end }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" $option.description) (kindIs "string" $option.description)) }}
+            {{- fail (printf "%s's description is text" $where) }}
+            {{- end }}
+            {{- /* to: the peers, each selectors only. */}}
+            {{- if or (not (kindIs "slice" $option.to)) (empty $option.to) }}
+            {{- fail (printf "%s needs to: the NetworkPolicy peers it reaches (namespaceSelector, podSelector)" $where) }}
+            {{- end }}
+            {{- range $peer := $option.to }}
+            {{- if or (not (kindIs "map" $peer)) (empty $peer) }}
+            {{- fail (printf "%s's to: each peer has a namespaceSelector, a podSelector or both" $where) }}
+            {{- end }}
+            {{- if hasKey $peer "ipBlock" }}
+            {{- fail (printf "%s's to: a peer can't be an ipBlock: policy sees a Service's pods, not its address, so select them by namespaceSelector and podSelector (an address outside the cluster is a lan line's)" $where) }}
+            {{- end }}
+            {{- $narrow := false }}
+            {{- range $selectorKey, $selector := $peer }}
+            {{- if not (has $selectorKey (list "namespaceSelector" "podSelector")) }}
+            {{- fail (printf "%s's to: a peer has namespaceSelector and podSelector, not %s" $where $selectorKey) }}
+            {{- end }}
+            {{- $selectorWhere := printf "%s's to: a peer's %s" $where $selectorKey }}
+            {{- if not (kindIs "map" $selector) }}
+            {{- fail (printf "%s is a label selector (matchLabels, matchExpressions)" $selectorWhere) }}
+            {{- end }}
+            {{- range $key, $_ := $selector }}
+            {{- if not (has $key (list "matchLabels" "matchExpressions")) }}
+            {{- fail (printf "%s has matchLabels and matchExpressions, not %s" $selectorWhere $key) }}
+            {{- end }}
+            {{- end }}
+            {{- $labels := $selector.matchLabels }}
+            {{- if not (kindIs "invalid" $labels) }}
+            {{- if not (kindIs "map" $labels) }}
+            {{- fail (printf "%s's matchLabels is a map of labels, each a name and a text" $selectorWhere) }}
+            {{- end }}
+            {{- range $label, $text := $labels }}
+            {{- if not (kindIs "string" $text) }}
+            {{- fail (printf "%s's matchLabels is a map of labels, each a name and a text (quote %s's)" $selectorWhere $label) }}
+            {{- end }}
+            {{- if not (include "hardcode.isLabelKey" $label) }}
+            {{- fail (printf "%s's matchLabels: %q isn't a label's key (up to 63 letters, digits, -, _ and ., starting and ending with a letter or a digit, after a DNS name and / if any)" $selectorWhere $label) }}
+            {{- end }}
+            {{- if not (include "hardcode.isLabelValue" $text) }}
+            {{- fail (printf "%s's matchLabels: %s's value %q isn't a label's value (empty, or up to 63 letters, digits, -, _ and ., starting and ending with a letter or a digit)" $selectorWhere $label $text) }}
+            {{- end }}
+            {{- end }}
+            {{- if not (empty $labels) }}
+            {{- $narrow = true }}
+            {{- end }}
+            {{- end }}
+            {{- $expressions := $selector.matchExpressions }}
+            {{- if not (kindIs "invalid" $expressions) }}
+            {{- if not (kindIs "slice" $expressions) }}
+            {{- fail (printf "%s's matchExpressions is a list of {key, operator, values}" $selectorWhere) }}
+            {{- end }}
+            {{- range $expression := $expressions }}
+            {{- if not (kindIs "map" $expression) }}
+            {{- fail (printf "%s's matchExpressions is a list of {key, operator, values}" $selectorWhere) }}
+            {{- end }}
+            {{- range $key, $_ := $expression }}
+            {{- if not (has $key (list "key" "operator" "values")) }}
+            {{- fail (printf "%s's matchExpressions is a list of {key, operator, values}" $selectorWhere) }}
+            {{- end }}
+            {{- end }}
+            {{- if or (not (kindIs "string" $expression.key)) (not (has $expression.operator (list "In" "NotIn" "Exists" "DoesNotExist"))) }}
+            {{- fail (printf "%s's matchExpressions: each has a key and an operator (In, NotIn, Exists, DoesNotExist)" $selectorWhere) }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $expression.values) }}
+            {{- if not (kindIs "slice" $expression.values) }}
+            {{- fail (printf "%s's matchExpressions: each one's values are a list of texts" $selectorWhere) }}
+            {{- end }}
+            {{- range $expression.values }}
+            {{- if not (kindIs "string" .) }}
+            {{- fail (printf "%s's matchExpressions: each one's values are a list of texts" $selectorWhere) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- /* As the API server takes them: In and NotIn with values, Exists and DoesNotExist with none. */}}
+            {{- if not (include "hardcode.isLabelKey" $expression.key) }}
+            {{- fail (printf "%s's matchExpressions: %q isn't a label's key (up to 63 letters, digits, -, _ and ., starting and ending with a letter or a digit)" $selectorWhere $expression.key) }}
+            {{- end }}
+            {{- $valueCount := len (default (list) $expression.values) }}
+            {{- if and (has $expression.operator (list "In" "NotIn")) (eq $valueCount 0) }}
+            {{- fail (printf "%s's matchExpressions: In and NotIn need values" $selectorWhere) }}
+            {{- end }}
+            {{- if and (has $expression.operator (list "Exists" "DoesNotExist")) (gt $valueCount 0) }}
+            {{- fail (printf "%s's matchExpressions: Exists and DoesNotExist take no values" $selectorWhere) }}
+            {{- end }}
+            {{- range $expression.values }}
+            {{- if not (include "hardcode.isLabelValue" .) }}
+            {{- fail (printf "%s's matchExpressions: %q isn't a label's value (empty, or up to 63 letters, digits, -, _ and ., starting and ending with a letter or a digit)" $selectorWhere .) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if not (empty $expressions) }}
+            {{- $narrow = true }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if not $narrow }}
+            {{- fail (printf "%s's to: a peer selects by labels (matchLabels or matchExpressions): empty selectors alone are every pod of the namespace, or of the cluster" $where) }}
+            {{- end }}
+            {{- end }}
+            {{- /* ports: each a number, as an int (--set) or a float (a values file, --set-json). */}}
+            {{- if or (not (kindIs "slice" $option.ports)) (empty $option.ports) }}
+            {{- fail (printf "%s needs ports: an option reaches the ports it lists, never all of them" $where) }}
+            {{- end }}
+            {{- range $port := $option.ports }}
+            {{- if not (kindIs "map" $port) }}
+            {{- fail (printf "%s's ports: each is {port, protocol, endPort}, e.g. {port: 1433, protocol: TCP}" $where) }}
+            {{- end }}
+            {{- range $key, $_ := $port }}
+            {{- if not (has $key (list "port" "protocol" "endPort")) }}
+            {{- fail (printf "%s's ports: a port has port, protocol and endPort, not %s" $where $key) }}
+            {{- end }}
+            {{- end }}
+            {{- $isNumber := or (kindIs "float64" $port.port) (kindIs "int64" $port.port) (kindIs "int" $port.port) }}
+            {{- if not $isNumber }}
+            {{- fail (printf "%s's ports: each has a port, a number from 1 to 65535" $where) }}
+            {{- end }}
+            {{- $number := int $port.port }}
+            {{- if or (lt $number 1) (gt $number 65535) (ne (float64 $number) (float64 $port.port)) }}
+            {{- fail (printf "%s's ports: each has a port, a number from 1 to 65535" $where) }}
+            {{- end }}
+            {{- if not (or (kindIs "invalid" $port.protocol) (has $port.protocol (list "TCP" "UDP" "SCTP"))) }}
+            {{- fail (printf "%s's ports: a port's protocol is TCP, UDP or SCTP, not %v" $where $port.protocol) }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $port.endPort) }}
+            {{- $endIsNumber := or (kindIs "float64" $port.endPort) (kindIs "int64" $port.endPort) (kindIs "int" $port.endPort) }}
+            {{- if not $endIsNumber }}
+            {{- fail (printf "%s's ports: endPort is a number from the port's (%d) to 65535" $where $number) }}
+            {{- end }}
+            {{- $end := int $port.endPort }}
+            {{- if or (lt $end $number) (gt $end 65535) (ne (float64 $end) (float64 $port.endPort)) }}
+            {{- fail (printf "%s's ports: endPort is a number from the port's (%d) to 65535" $where $number) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- /*
+              names: exact DNS names, dot-separated parts of a-z, 0-9 and
+              -, each up to 63 characters, 253 in all, two parts at least
+              and the last not all digits (an address isn't a name).
+            */}}
+            {{- if not (or (kindIs "invalid" $option.names) (kindIs "slice" $option.names)) }}
+            {{- fail (printf "%s's names is a list of exact DNS names" $where) }}
+            {{- end }}
+            {{- range $dnsName := $option.names }}
+            {{- if not (kindIs "string" $dnsName) }}
+            {{- fail (printf "%s's names: %v isn't an exact DNS name (it isn't text)" $where $dnsName) }}
+            {{- end }}
+            {{- if or (hasPrefix "." $dnsName) (contains "*" $dnsName) }}
+            {{- fail (printf "%s's names: %s isn't an exact DNS name (no wildcards: CoreDNS answers exactly the name)" $where $dnsName) }}
+            {{- end }}
+            {{- if or (gt (len $dnsName) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $dnsName)) (regexMatch "\\.[0-9]+$" $dnsName) }}
+            {{- fail (printf "%s's names: %s isn't an exact DNS name: dot-separated parts of a-z, 0-9 and -, two at least, each up to 63 characters, and not an address" $where $dnsName) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: PROFILE_DEFAULTS_JSON
               value: {{ $profileDefaults | toJson | quote }}
             {{- with .Values.admin.url }}

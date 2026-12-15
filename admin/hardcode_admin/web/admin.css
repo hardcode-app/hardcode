@@ -243,6 +243,23 @@ textarea {
     border-color: rgba(56, 189, 248, .3);
 }
 
+/* A profile's direct egress: paths the proxy doesn't see, coloured as the
+   ssh entries it can't inspect are. */
+.badge.direct {
+    color: #c084fc;
+    border-color: rgba(192, 132, 252, .35);
+}
+
+/* The egress options' boxes in the settings and the new-profile dialog, one a line, as close as the language picker's. */
+.egress-choices {
+    display: flex;
+    flex-direction: column;
+}
+
+.egress-choices .check {
+    padding-bottom: 4px;
+}
+
 .group-head {
     display: flex;
     align-items: baseline;

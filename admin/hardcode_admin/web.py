@@ -24,7 +24,10 @@ a forward publishes a server in the sandbox, with no token, to whoever
 reaches its host, and the shared list reaches every profile. So is a
 profile's access option: which of the chart's named sets of Ingress
 annotations its Ingresses get (``profileDefaults.access``), which a member
-sees by its name or description, never its annotations.
+sees by its name or description, never its annotations. And so are its
+egress options: the chart's direct paths to services in the cluster, not
+through the proxy (``profileDefaults.egress``), which a member sees by
+their descriptions, names and ports, never their peers.
 
 In declarative mode (the chart's ``admin.declarative``) the chart's values
 are the only source of a profile's configuration. Every write of a
@@ -130,6 +133,9 @@ MAX_FORWARDS = 20
 # The Secrets a profile's VS Code container takes its environment from, at
 # most: the CRD's maxItems on spec.envFrom.
 MAX_ENV_FROM = 20
+
+# A profile's egress options, at most: the CRD's maxItems on spec.egress.
+MAX_EGRESS = 20
 
 # The header the page's background refresh sends: such a request isn't
 # activity, so it doesn't hold off the session's idle timeout.
@@ -257,6 +263,7 @@ ADMIN_ONLY_ON_CREATE = {
     "vscodeHost": "the VS Code host",
     "owner": "the owner",
     "access": "the access option",
+    "egress": "the egress options",
 }
 
 # The endpoints (their views' names) that write a Profile's spec, or the
@@ -497,6 +504,21 @@ def catalogue_entry(lang: langs.Lang) -> dict:
     del entry["enabled"]
 
     return entry
+
+
+def egress_option_view(option: manifests.EgressOption) -> dict:
+    """
+    One of the chart's egress options, as the page shows it: its name, its
+    description, the names its profile's CoreDNS answers for it, and its
+    ports (``{port, protocol}``, with ``endPort`` for a range). Never its
+    peers, which select pods in the cluster by their labels.
+    """
+    return {
+        "name": option.name,
+        "description": option.description,
+        "names": list(option.names),
+        "ports": copy.deepcopy(option.ports),
+    }
 
 
 class AdminApi:
@@ -929,7 +951,9 @@ class AdminApi:
         UI or with kubectl before the switch, it carries on running.
         ``access`` is the name of its own access option (``""`` for the
         chart's default), which a copy of it starts with in the page's
-        dialog.
+        dialog, and ``egress`` the names of its own egress options, as its
+        spec has them. ``direct`` names those it has: each a path out of the
+        sandbox the proxy doesn't see.
         """
         spec = manifests.effective_spec(profile, self.defaults)
         entries = allowlist.effective(spec["allowlist"], spec["languages"], self.shared_allowlists())
@@ -961,6 +985,8 @@ class AdminApi:
             "owner": self.owner_of(profile),
             "outsideDeployment": self.declarative and not manifests.in_release(profile, self.release),
             "access": str((profile.get("spec") or {}).get("access") or ""),
+            "egress": manifests.chosen_egress(profile.get("spec") or {}),
+            "direct": spec["egress"],
         }
 
     def vscode_access(self, profile: dict) -> dict:
@@ -1023,6 +1049,26 @@ class AdminApi:
             "problem": problem,
         }
 
+    def egress_view(self, profile: dict) -> list[dict]:
+        """
+        The egress options a profile names (``spec.egress``), as its page
+        shows them, in its order: each it gets as ``egress_option_view``
+        says it, with ``problem`` empty, and each it doesn't with
+        ``problem`` saying why (``manifests.effective_egress``) and nothing
+        else. Never an option's peers: a member sees this.
+        """
+        found, left_out = manifests.effective_egress(profile.get("spec") or {}, self.defaults)
+        given = {option.name: option for option in found}
+
+        views = []
+        for name in manifests.chosen_egress(profile.get("spec") or {}):
+            if name in given:
+                views.append({**egress_option_view(given[name]), "problem": ""})
+            else:
+                views.append({"name": name, "description": "", "names": [], "ports": [], "problem": left_out[name]})
+
+        return views
+
     @staticmethod
     def check_access_kept(asked: dict, written: dict) -> None:
         """
@@ -1051,6 +1097,50 @@ class AdminApi:
 
         if wanted and kept != wanted:
             raise HttpError(500, f"envFrom: {manifests.CRD_WITHOUT_ENV_FROM}; the profile was written without it")
+
+    @staticmethod
+    def check_egress_kept(asked: dict, written: dict) -> None:
+        """
+        Refuse (500) a write that gave a profile egress options (*asked*'s
+        ``egress``) the API server didn't keep (*written*): its Profile CRD
+        is older than the chart, and drops spec.egress, so the profile
+        would quietly be without them.
+        """
+        wanted = asked.get("egress")
+        kept = (written.get("spec") or {}).get("egress")
+
+        if wanted and kept != wanted:
+            raise HttpError(500, f"egress: {manifests.CRD_WITHOUT_EGRESS}; the profile was written without it")
+
+    def egress_names(self, value: object, kept: Sequence[str] = ()) -> Optional[list[str]]:
+        """
+        A profile's egress options from a request, as an admin picks them:
+        a list of the chart's options by name, each once, in the order
+        given; ``None``, which takes the field away, for an empty list or
+        ``None``. 400 for anything else, or a name the chart doesn't have,
+        but for one of *kept*, those the profile names already: the
+        settings keep one the chart no longer has ticked (it is left out
+        meanwhile) until an admin unticks it, and saving them changes
+        nothing of it.
+        """
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+            raise HttpError(400, "egress is a list of this cluster's egress options, by name")
+        if len(value) > MAX_EGRESS:
+            raise HttpError(400, f"egress: at most {MAX_EGRESS} options")
+
+        options = manifests.egress_options(self.chart_defaults)
+        names = list(dict.fromkeys(name.strip() for name in value if name.strip()))
+
+        for name in names:
+            if name not in options and name not in kept:
+                raise HttpError(
+                    400,
+                    f"egress: {name} isn't one of this cluster's egress options (the chart's profileDefaults.egress.options)",
+                )
+
+        return names or None
 
     def access_option_name(self, value: object) -> Optional[str]:
         """
@@ -2111,9 +2201,11 @@ class AdminApi:
         cluster serves none), and whether the profiles are defined by the
         deployment (``declarative``). An admin's has the chart's access
         options (``accessOptions``: each one's name and description, never
-        its annotations), the default one's name (``accessDefault``), and
-        what keeps every profile from having one (``crdProblem``: a CRD that
-        can't keep spec.access; ``""`` when nothing does).
+        its annotations), the default one's name (``accessDefault``), what
+        keeps every profile from having one (``crdProblem``: a CRD that
+        can't keep spec.access; ``""`` when nothing does), and the chart's
+        egress options (``egressOptions``: ``egress_option_view``'s, never
+        their peers).
         """
         try:
             user = self.require("full")
@@ -2125,6 +2217,7 @@ class AdminApi:
             {"name": option.name, "description": option.description}
             for option in manifests.access_options(self.chart_defaults).values()
         ]
+        egress = [egress_option_view(option) for option in manifests.egress_options(self.chart_defaults).values()]
 
         return self.respond(
             {
@@ -2139,6 +2232,7 @@ class AdminApi:
                 "accessOptions": options if admin else None,
                 "accessDefault": manifests.access_default(self.chart_defaults) if admin else None,
                 "crdProblem": self.crd_problem() if admin else None,
+                "egressOptions": egress if admin else None,
             }
         )
 
@@ -2177,14 +2271,16 @@ class AdminApi:
         provided ones it switches off; the provided entries follow its
         languages by themselves.
 
-        An admin may give it an ``owner``, an account's email, and an
-        ``access`` option (``access_option_name``); a copy never takes its
-        source's, so that an empty choice is the chart's default, as the
-        dialog says, nor its ``envFrom``, whose Secrets are labelled for the
-        source alone. A member's is their own,
-        and only as many as their rights allow; they copy only their own
-        profiles, and only what they may set themselves (``MEMBER_COPIED``),
-        and can't give it an image, a host, an owner or an access option.
+        An admin may give it an ``owner``, an account's email, an
+        ``access`` option (``access_option_name``) and ``egress`` options
+        (``egress_names``); a copy never takes its source's, so that an
+        empty choice is the chart's default, as the dialog says, and its
+        direct paths are the ones the dialog shows chosen, nor its
+        ``envFrom``, whose Secrets are labelled for the source alone. A
+        member's is their own, and only as many as their rights allow; they
+        copy only their own profiles, and only what they may set themselves
+        (``MEMBER_COPIED``), and can't give it an image, a host, an owner,
+        an access option or egress options.
 
         With the chart's host templates, a name they make no host name of is
         refused: its VS Code host, or a forward's it would have (the chart's,
@@ -2231,6 +2327,7 @@ class AdminApi:
 
         owner = self.owner_email(data.get("owner")) if admin else user["email"]
         access = self.access_option_name(data.get("access")) if admin else None
+        egress = self.egress_names(data.get("egress")) if admin else None
         source = self.own_profile(user, str(data["from"])) if data.get("from") else None
 
         # Counted and created under one lock: two of a member's at once
@@ -2258,6 +2355,7 @@ class AdminApi:
                 spec.pop("vscodeToken", None)
                 spec.pop("owner", None)
                 spec.pop("access", None)
+                spec.pop("egress", None)
 
                 # Nor its source's Secrets: each is labelled for one
                 # profile, and the copy could use none of them.
@@ -2275,6 +2373,8 @@ class AdminApi:
                 spec["owner"] = owner
             if access:
                 spec["access"] = access
+            if egress:
+                spec["egress"] = egress
 
             if languages is not None:
                 spec["languages"] = languages
@@ -2289,6 +2389,7 @@ class AdminApi:
             created = self.k8s.create(profiles_path(self.namespace), profile)
 
         self.check_access_kept(spec, created)
+        self.check_egress_kept(spec, created)
         return self.respond(self.summarise(created), 201)
 
     def show_profile(self, name: str):
@@ -2313,7 +2414,7 @@ class AdminApi:
         may have none. Its ``forwards`` are ``forwards_view``'s. ``prune``
         is the Docker sidecar's clean-up of unused images and build cache,
         with the chart's default (``prune_view``). ``accessOption`` is
-        ``access_option_view``'s.
+        ``access_option_view``'s, and ``egress`` ``egress_view``'s.
         """
         user = self.require("full")
         profile = self.own_profile(user, name)
@@ -2343,6 +2444,7 @@ class AdminApi:
                 "lan": self.lan_view(profile),
                 "access": self.vscode_access(profile),
                 "accessOption": self.access_option_view(profile),
+                "egress": self.egress_view(profile),
                 "forwards": self.forwards_view(profile),
                 "requests": requests,
                 "builtInResources": manifests.built_in_resources(self.defaults),
@@ -2364,18 +2466,19 @@ class AdminApi:
 
         An admin may also give the profile an ``owner`` (an account's email;
         empty: nobody's) and an ``access`` option (``access_option_name``;
-        empty: the chart's default), and change the VS Code container's and
-        the Docker sidecar's memory limits (``memoryLimit``:
+        empty: the chart's default), and its ``egress`` options
+        (``egress_names``; empty: none), and change the VS Code container's
+        and the Docker sidecar's memory limits (``memoryLimit``:
         ``memory_limit_patch``), and the Secrets it takes environment
         variables from (``envFrom``: ``env_from``). A member may change only
         ``MEMBER_EDITABLE``.
         """
         user = self.require("full")
-        self.own_profile(user, name)
+        profile = self.own_profile(user, name)
         data = self.body()
 
         if not is_admin(user):
-            fields = (*EDITABLE_FIELDS, "owner", "memoryLimit", "access")
+            fields = (*EDITABLE_FIELDS, "owner", "memoryLimit", "access", "egress")
             refused = [field for field in fields if field in data and field not in MEMBER_EDITABLE]
             if refused:
                 raise HttpError(403, f"only an admin can change {', '.join(refused)}")
@@ -2385,6 +2488,9 @@ class AdminApi:
             spec["owner"] = self.owner_email(data["owner"])
         if "access" in data:
             spec["access"] = self.access_option_name(data["access"])
+        if "egress" in data:
+            kept = manifests.chosen_egress(profile.get("spec") or {})
+            spec["egress"] = self.egress_names(data["egress"], kept)
 
         chosen = data.get("languages")
         languages = self.language_keys(chosen) if chosen is not None else None
@@ -2407,6 +2513,7 @@ class AdminApi:
                 updated = self.k8s.merge_patch(self.profile_path(name), self.versioned(profile, {"spec": patch}))
                 self.check_access_kept(patch, updated)
                 self.check_env_from_kept(patch, updated)
+                self.check_egress_kept(patch, updated)
                 restarts = manifests.restarts(profile, updated, self.defaults)
                 return self.respond({**self.summarise(updated), **self.restarting(restarts, updated)})
             except ApiError as error:

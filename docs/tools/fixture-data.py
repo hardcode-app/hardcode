@@ -73,6 +73,34 @@ DEFAULTS = {
             },
         },
     },
+    # Direct paths to services in the cluster: the dev SQL Server, which
+    # team-a has, and the analytics database, which nobody has yet.
+    "egress": {
+        "options": {
+            "mssql": {
+                "description": "The dev cluster's SQL Server",
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "mssql"}},
+                        "podSelector": {"matchLabels": {"app": "mssql"}},
+                    },
+                ],
+                "ports": [{"port": 1433, "protocol": "TCP"}],
+                "names": ["mssql.mssql.svc.cluster.local"],
+            },
+            "analytics": {
+                "description": "The analytics PostgreSQL (read replica)",
+                "to": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "analytics"}},
+                        "podSelector": {"matchLabels": {"app": "postgres", "role": "replica"}},
+                    },
+                ],
+                "ports": [{"port": 5432, "protocol": "TCP"}],
+                "names": ["replica.analytics.svc.cluster.local"],
+            },
+        },
+    },
     # The chart's shared list: the company's package mirror, which every
     # profile has from the deployment.
     "sharedAllowlist": "artifacts.ourcompany.example    # the company's package mirror\n",
@@ -244,7 +272,17 @@ def summarise(obj: dict) -> dict:
         "ssh": sum(1 for entry in enabled if entry.flag == "ssh"),
         "vscodeHost": spec["vscodeHost"],
         "owner": obj["spec"].get("owner", ""),
+        "egress": manifests.chosen_egress(obj["spec"]),
+        "direct": spec["egress"],
     }
+
+
+def egress_option_view(option: manifests.EgressOption) -> dict:
+    """
+    One of the chart's egress options as the admin API shows it (the
+    admin's ``web.egress_option_view``, which needs Flask): never its peers.
+    """
+    return {"name": option.name, "description": option.description, "names": option.names, "ports": option.ports}
 
 
 def device_host() -> devices.Host:
@@ -402,6 +440,8 @@ def main(stage: Path) -> None:
             "forwards": [{"name": "django", "port": 9000}, {"name": "storybook", "enabled": False}],
             # Its tokens from a Secret labelled for it.
             "envFrom": [{"secret": "team-a-dev"}],
+            # The dev database, directly.
+            "egress": ["mssql"],
         },
         "Ready",
         "",
@@ -473,6 +513,10 @@ def main(stage: Path) -> None:
             "own": "priya",
             "problem": "",
         },
+        "egress": [
+            {**egress_option_view(option), "problem": ""}
+            for option in manifests.effective_egress(team_a["spec"], INHERITED)[0]
+        ],
         "forwards": [
             {
                 **forward,
@@ -511,6 +555,7 @@ def main(stage: Path) -> None:
             for name, option in DEFAULTS["access"]["options"].items()
         ],
         "accessDefault": DEFAULTS["access"]["default"],
+        "egressOptions": [egress_option_view(option) for option in manifests.egress_options(DEFAULTS).values()],
         "member": {"email": MEMBER, "rights": MEMBER_RIGHTS},
         "otpauth": otpauth,
         "secret": TOTP_SECRET,

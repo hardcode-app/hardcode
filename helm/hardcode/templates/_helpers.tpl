@@ -138,3 +138,35 @@ app.kubernetes.io/component: admin
 {{- end }}
 {{- join "\n" $expanded }}
 {{- end -}}
+
+{{- /*
+  "yes" when the text given is a label's key as the API server takes it,
+  and nothing otherwise: a name of up to 63 letters, digits, -, _ and .,
+  starting and ending with a letter or a digit, after a DNS subdomain and
+  a "/" when it has a prefix (kubernetes.io/metadata.name). It is the
+  operator's manifests.is_label_key; tests/helm.py checks that they agree.
+*/ -}}
+{{- define "hardcode.isLabelKey" -}}
+{{- $parts := splitList "/" . }}
+{{- $name := last $parts }}
+{{- $good := regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" $name }}
+{{- if gt (len $parts) 2 }}
+{{- $good = false }}
+{{- end }}
+{{- if eq (len $parts) 2 }}
+{{- $prefix := first $parts }}
+{{- if or (gt (len $prefix) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $prefix)) }}
+{{- $good = false }}
+{{- end }}
+{{- end }}
+{{- if $good }}yes{{ end }}
+{{- end -}}
+
+{{- /*
+  "yes" when the value given is a label's value as the API server takes
+  it, and nothing otherwise: text, empty or as a label's name is
+  (manifests.is_label_value).
+*/ -}}
+{{- define "hardcode.isLabelValue" -}}
+{{- if and (kindIs "string" .) (or (eq . "") (regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" .)) }}yes{{ end }}
+{{- end -}}

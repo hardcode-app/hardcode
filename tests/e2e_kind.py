@@ -66,6 +66,7 @@ PROFILE_RESOURCES = [
     "configmap/e2e-allowlist",
     "configmap/e2e-vscode-extensions",
     "configmap/e2e-proxy-ca-cert",
+    "configmap/e2e-coredns",
     "service/e2e-squid",
     "service/e2e-dns",
     "service/e2e-vscode",

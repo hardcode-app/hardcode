@@ -418,6 +418,20 @@ function outsideDeploymentBadge(profile) {
   return ` <span class="badge bad" title="${esc(why)}">not in the deployment's values</span>`;
 }
 
+/**
+ * A profile's egress options for the list of profiles: a badge naming
+ * those it has, each a path out of the sandbox to a service in the
+ * cluster that the proxy doesn't see; nothing without any.
+ */
+function directBadge(profile) {
+  if (!(profile.direct || []).length) {
+    return '';
+  }
+
+  const why = "Reaches these services in the cluster directly, not through the proxy: the allowlist doesn't apply to that traffic, and Blocked traffic doesn't show it";
+  return ` <span class="badge direct" title="${esc(why)}">direct: ${esc(profile.direct.join(', '))}</span>`;
+}
+
 /** The same on the profile's own page: what it means, and what to do about it. */
 function outsideDeploymentNote(profile) {
   if (!profile.outsideDeployment) {
@@ -542,7 +556,7 @@ function profilesView() {
   const rows = matching
     .map(
       (profile) => `<tr class="clickable" data-open="${esc(profile.name)}">
-    <td><b class="mono">${esc(profile.name)}</b>${owner(profile)}</td><td>${phasePill(profile)}${outsideDeploymentBadge(profile)}<div class="muted small">${esc(profile.message)}</div></td>
+    <td><b class="mono">${esc(profile.name)}</b>${owner(profile)}</td><td>${phasePill(profile)}${outsideDeploymentBadge(profile)}${directBadge(profile)}<div class="muted small">${esc(profile.message)}</div></td>
     <td>${languageBadges(profile.languages)}</td>
     <td class="mono small nowrap">${esc(profile.image)}</td><td class="nowrap">${profile.entries} <span class="muted small">(${profile.rw} rw · ${profile.ssh} ssh)</span></td>
     <td class="muted small nowrap">${esc((profile.createdAt || '').slice(0, 10))}</td></tr>`,
@@ -1004,6 +1018,7 @@ function allowlistTab(profile) {
       ${allowlistForm()}
       ${waitingRequestsCard(profile)}
       ${lanCard(profile)}
+      ${directCard(profile)}
       <div class="card" style="padding:0"><table><thead><tr><th></th><th>Entry</th><th>Type / access</th><th>Note</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
@@ -1098,6 +1113,41 @@ function lanCard(profile) {
       <p class="muted small">The proxy refuses names that point inside your own network. A name listed here may reach the address shown, and nothing else on your network.</p>
       ${lanForm()}
       <table><thead><tr><th>Name</th><th>Address</th><th>State</th><th class="actions">${check}</th></tr></thead><tbody>${rows || empty}</tbody></table></div>`;
+}
+
+/** An egress option's ports, in a few words: 1433/TCP, or 8000-8010/TCP for a range. */
+function egressPorts(option) {
+  return option.ports.map((port) => `${port.port}${port.endPort ? `-${port.endPort}` : ''}/${port.protocol}`).join(', ');
+}
+
+/**
+ * The allowlist tab's card of the profile's egress options: the services
+ * in the cluster it reaches directly, not through the proxy, each with the
+ * names to reach it by and its ports, and each it names but doesn't get,
+ * saying why. Nothing without any.
+ */
+function directCard(profile) {
+  const options = profile.egress || [];
+  if (!options.length) {
+    return '';
+  }
+
+  const rows = options
+    .map((option) => {
+      if (option.problem) {
+        return `<tr><td class="mono">${esc(option.name)}</td><td colspan="3" class="muted small">Left out: ${esc(option.problem)}.</td></tr>`;
+      }
+
+      return (
+        `<tr><td class="mono">${esc(option.name)}</td><td class="small">${esc(option.description)}</td>` +
+        `<td class="mono small">${esc(option.names.join(' ') || 'none')}</td><td class="mono small nowrap">${esc(egressPorts(option))}</td></tr>`
+      );
+    })
+    .join('');
+
+  return `<div class="card" style="margin-bottom:14px"><h2>Direct, not through the proxy</h2>
+      <p class="muted small">This profile reaches these services in the cluster directly, from its VS Code container and its Docker containers, by the names and on the ports shown. The proxy doesn't see that traffic: this allowlist doesn't apply to it, and Blocked traffic doesn't show it. An admin chooses them, from the cluster's.</p>
+      <table><thead><tr><th>Option</th><th>What it is</th><th>Names</th><th>Ports</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 /**
@@ -1460,7 +1510,65 @@ function accessSetting(profile) {
   return `<div class="k">Access (Ingress)</div><div><select id="st-access">${accessOptionChoices(own)}</select> <span class="muted small">(who may reach its VS Code and forwards)</span></div>`;
 }
 
-/** An admin's settings of a profile: who owns it, its image, its host and who may reach it, its home volume, its Docker sidecar and its clean-up, the memory limits, and the Secrets its VS Code container takes its environment from. */
+/**
+ * Boxes for the cluster's egress options, those named in *chosen* ticked,
+ * each marked with *attribute* (data-<attribute>="<name>"); and one for
+ * each name in *chosen* the cluster doesn't have, ticked, saying it is
+ * left out, so that saving keeps it or unticking takes it away.
+ */
+function egressBoxes(chosen, attribute) {
+  const options = state.me.egressOptions || [];
+  const box = (name, label, checked) =>
+    `<label class="check"><input type="checkbox" data-${attribute}="${esc(name)}" ${checked ? 'checked' : ''}> ${esc(label)}</label>`;
+
+  const known = options.map((option) => {
+    const label = option.description ? `${option.name}: ${option.description}` : option.name;
+    return box(option.name, label, chosen.includes(option.name));
+  });
+  const gone = chosen
+    .filter((name) => !options.some((option) => option.name === name))
+    .map((name) => box(name, `${name} (not one of the cluster's: left out)`, true));
+
+  return `<div class="egress-choices">${known.concat(gone).join('')}</div>`;
+}
+
+/** The names of the egress options ticked among the boxes marked *attribute* inside *container*. */
+function tickedEgress(container, attribute) {
+  const key = attribute.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+  return [...container.querySelectorAll(`[data-${attribute}]`)].filter((box) => box.checked).map((box) => box.dataset[key]);
+}
+
+/**
+ * The settings' egress options: an admin's choice of the cluster's direct
+ * paths to services in it. None while the cluster has no egress options
+ * and the profile names none.
+ */
+function egressSetting(profile) {
+  const chosen = profile.egress.map((option) => option.name);
+  if (!(state.me.egressOptions || []).length && !chosen.length) {
+    return '';
+  }
+
+  return `<div class="k">Direct egress</div><div>${egressBoxes(chosen, 'egress')}<div class="muted small">Services in the cluster it reaches directly, not through the proxy, which doesn't see that traffic. A change restarts nothing.</div></div>`;
+}
+
+/**
+ * The egress options ticked in the settings, when they differ from the
+ * profile's; undefined when they don't, so that saving the form sends
+ * nothing for them.
+ */
+function changedEgress() {
+  const ticked = tickedEgress($('#view'), 'egress');
+  const was = state.profile.egress.map((option) => option.name);
+
+  if ([...ticked].sort().join() === [...was].sort().join()) {
+    return undefined;
+  }
+
+  return ticked;
+}
+
+/** An admin's settings of a profile: who owns it, its image, its host and who may reach it, its direct egress, its home volume, its Docker sidecar and its clean-up, the memory limits, and the Secrets its VS Code container takes its environment from. */
 function adminSettings(profile) {
   const spec = profile.spec;
   const effective = spec.effective;
@@ -1469,6 +1577,7 @@ function adminSettings(profile) {
       <div class="k">Image</div><div><input type="text" class="mono" id="st-image" value="${esc(spec.image || '')}" placeholder="${esc(effective.image)}" style="width:100%"></div>
       <div class="k">VS Code host (Ingress)</div><div>${hostSetting(profile)}</div>
       ${accessSetting(profile)}
+      ${egressSetting(profile)}
       <div class="k">Home volume</div><div><input type="text" class="mono" id="st-home" value="${esc((spec.home && spec.home.size) || '')}" placeholder="${esc(effective.home.size)}" style="width:120px"> <span class="muted small">(an existing volume is grown when its StorageClass allows; it can't shrink)</span></div>
       <div class="k">Docker sidecar</div><div><label class="check"><input type="checkbox" id="st-docker" ${effective.docker.enabled ? 'checked' : ''}> enabled (privileged container)</label></div>
       <div class="k">Docker clean-up</div><div>${pruneSetting(profile)}</div>
@@ -1593,6 +1702,19 @@ function readOnlySettings(profile) {
     access = `<div class="k">Access</div><div class="small">${esc(option.description || option.name)}</div>`;
   }
 
+  // Its egress options, by their descriptions: each a path the proxy
+  // doesn't see.
+  let direct = '';
+  if (profile.egress.length) {
+    const words = profile.egress.map((option) => {
+      if (option.problem) {
+        return `${option.name} (left out)`;
+      }
+      return option.description ? `${option.name}: ${option.description}` : option.name;
+    });
+    direct = `<div class="k">Direct egress</div><div class="small">${esc(words.join('; '))} <span class="muted">(not through the proxy)</span></div>`;
+  }
+
   let owner = '';
   if (isAdmin()) {
     owner = `<div class="k">Owner</div><div class="small">${esc(profile.owner || 'nobody (admins only)')}</div>`;
@@ -1608,6 +1730,7 @@ function readOnlySettings(profile) {
   return `${owner}<div class="k">Image</div><div class="mono small">${esc(effective.image)}</div>
       <div class="k">VS Code host</div><div class="mono small">${esc(host)}</div>
       ${access}
+      ${direct}
       <div class="k">Home volume</div><div class="mono small">${esc(effective.home.size)}</div>
       <div class="k">Docker sidecar</div><div class="small">${effective.docker.enabled ? 'on' : 'off'}</div>
       <div class="k">Docker clean-up</div><div class="small">${esc(profile.prune.words)}</div>
@@ -2026,12 +2149,17 @@ function newProfileAdminFields() {
     ? `<div class="field"><label>Access (who may reach it through the Ingress)</label><select id="np-access">${accessOptionChoices('')}</select></div>`
     : '';
 
+  const egress = (state.me.egressOptions || []).length
+    ? `<div class="field"><label>Direct egress (services in the cluster, not through the proxy)</label><div id="np-egress">${egressBoxes([], 'np-egress')}</div></div>`
+    : '';
+
   const host = hostTemplate()
     ? `<div class="field"><label>VS Code address</label><div class="mono small" id="np-address"></div></div>`
     : `<div class="field"><label>VS Code host for an Ingress (optional)</label><input type="text" class="mono" id="np-host" placeholder="team-a.code.example.com"></div>`;
 
   return `<div class="field"><label>Owner</label><select id="np-owner">${ownerOptions('')}</select></div>
     ${access}
+    ${egress}
     <div class="field"><label>VS Code image (optional)</label><input type="text" class="mono" id="np-image" placeholder="registry.example.com/hardcode/vscode:1.0"></div>
     ${host}`;
 }
@@ -2069,10 +2197,16 @@ function newProfileModal() {
         box.checked = starting.includes(box.dataset.pick);
       });
 
+      const source = state.profiles.find((candidate) => candidate.name === field('#np-from').value);
       const access = field('#np-access');
       if (access) {
-        const source = state.profiles.find((candidate) => candidate.name === field('#np-from').value);
         access.innerHTML = accessOptionChoices(source ? source.access : '');
+      }
+
+      // The direct paths too: a copy starts with its source's.
+      const egress = field('#np-egress');
+      if (egress) {
+        egress.innerHTML = egressBoxes(source ? source.egress || [] : [], 'np-egress');
       }
     };
     field('#np-from').onchange = pickStarting;
@@ -2100,6 +2234,9 @@ function newProfileModal() {
         }
         if (field('#np-access')) {
           body.access = field('#np-access').value;
+        }
+        if (field('#np-egress')) {
+          body.egress = tickedEgress(card, 'np-egress');
         }
       }
 
@@ -2723,6 +2860,11 @@ const actions = {
     const access = $('#st-access');
     if (access && access.value !== state.profile.accessOption.own) {
       body.access = access.value;
+    }
+
+    const egress = changedEgress();
+    if (egress !== undefined) {
+      body.egress = egress;
     }
 
     // The sidecar's box and its clean-up are drawn from the effective

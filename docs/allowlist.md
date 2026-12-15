@@ -134,7 +134,11 @@ approve the new one, and the command prints a warning.
 Only exact names can be added (no `.wildcard`), and only addresses inside
 your network. Two kinds of address are never allowed, whatever the name:
 your own computer, and the sandbox's own network. On Kubernetes, an
-administrator switches this on first ([Kubernetes](kubernetes.md)).
+administrator switches this on first ([Kubernetes](kubernetes.md)), and
+a service in the cluster itself, such as a dev database, isn't a name on
+your network: the cluster's setup offers it as an egress option, a path
+that doesn't go through the proxy, which an administrator gives the
+profile ([egress options](kubernetes.md#services-in-the-cluster-egress-options)).
 
 ## Stop allowing something
 

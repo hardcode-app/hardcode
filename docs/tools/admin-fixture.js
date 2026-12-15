@@ -14,7 +14,8 @@
  * links to it, with `#request/<id>` after the address. `&template=` gives
  * the chart's host template (`hardcode-{name}.example.com`), which names
  * every profile's VS Code host. The cluster serves forwards, at the hosts
- * the fixture's forwardHostTemplate makes, and has access options.
+ * the fixture's forwardHostTemplate makes, and has access options and
+ * egress options (team-a has one).
  * `&declarative=1` is a cluster whose deployment defines the profiles
  * (the chart's admin.declarative): its requests carry the lines an admin
  * adds to the deployment's values.
@@ -46,9 +47,9 @@
       const forwardHostTemplate = data.forwardHostTemplate;
       if (me && member) {
         const rights = data.member.rights;
-        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights, mail: true, vscodeHostTemplate, forwardHostTemplate, declarative, accessOptions: null, accessDefault: null });
+        return json({ email: data.member.email, namespace: 'sandbox', role: 'member', rights, mail: true, vscodeHostTemplate, forwardHostTemplate, declarative, accessOptions: null, accessDefault: null, egressOptions: null });
       }
-      return json(me && { ...me, forwardHostTemplate, accessOptions: data.accessOptions, accessDefault: data.accessDefault });
+      return json(me && { ...me, forwardHostTemplate, accessOptions: data.accessOptions, accessDefault: data.accessDefault, egressOptions: data.egressOptions });
     }
 
     if (path === '/api/login') {

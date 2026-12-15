@@ -138,6 +138,51 @@ ACCESS_ANNOTATIONS = ("ingressAnnotations", "forwardIngressAnnotations")
 # The keys profileDefaults.access has, as the chart checks it.
 ACCESS_SETTINGS = ("default", "options")
 
+# An egress option's name: a DNS label, as the chart checks the names of
+# profileDefaults.egress.options and the CRD the items of spec.egress.
+EGRESS_OPTION_NAME = ACCESS_OPTION_NAME
+
+# The keys profileDefaults.egress has, and those of each of its options,
+# as the chart checks them.
+EGRESS_SETTINGS = ("options",)
+EGRESS_OPTION_KEYS = ("description", "to", "ports", "names")
+
+# What an egress option's NetworkPolicy peers may be: a namespaceSelector,
+# a podSelector, or both. Never an ipBlock: a Service's address is
+# rewritten to a pod's before the policy is checked, so an ipBlock on it
+# never matches, and an address outside the cluster is a lan line's.
+EGRESS_PEER_KEYS = ("namespaceSelector", "podSelector")
+
+# A label selector's keys, and the operators of its matchExpressions.
+SELECTOR_KEYS = ("matchLabels", "matchExpressions")
+SELECTOR_EXPRESSION_KEYS = ("key", "operator", "values")
+SELECTOR_OPERATORS = ("In", "NotIn", "Exists", "DoesNotExist")
+# The operators that take values, at least one; the others take none.
+SELECTOR_OPERATORS_WITH_VALUES = ("In", "NotIn")
+
+# A label's name (a key's part after any prefix) and a label's value, as
+# the API server takes them: up to 63 letters, digits, -, _ and ., the
+# first and the last a letter or a digit. A value may also be empty.
+LABEL_NAME = re.compile(r"[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+# A key's prefix, before its "/": a DNS subdomain, up to 253 characters.
+LABEL_PREFIX = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
+LABEL_PREFIX_MAX = 253
+LABEL_WORDS = "up to 63 letters, digits, -, _ and ., starting and ending with a letter or a digit"
+
+# The keys of an egress option's port, and the protocols it may name.
+EGRESS_PORT_KEYS = ("port", "protocol", "endPort")
+EGRESS_PROTOCOLS = ("TCP", "UDP", "SCTP")
+
+# Where the profile's CoreDNS reads its configuration from, and the files
+# there: the top, which takes in the Corefile the allowlist is rendered
+# into (render-allowlist's, in the generated volume) and the server blocks
+# of the profile's egress options' names. CoreDNS's reload, which the
+# rendered Corefile switches on, reads them every two seconds, and a change
+# of either reaches a running CoreDNS without a restart.
+COREDNS_CONFIG = "/etc/hardcode/coredns"
+COREDNS_TOP = "Corefile"
+COREDNS_DIRECT = "direct.server"
+
 # On a profile the chart renders (profiles[]): the Helm release it comes
 # from. The chart writes it, so it is there whatever applies the rendered
 # chart (helm itself, Argo CD, helm template | kubectl apply), unlike
@@ -161,6 +206,13 @@ CRD_WITHOUT_ACCESS = (
 # admin gave a profile's environment.
 CRD_WITHOUT_ENV_FROM = (
     "the cluster's Profile CRD is older than this chart (it has no spec.envFrom): "
+    "apply the chart's CRD with kubectl apply -f crds/"
+)
+
+# What the admin says when the cluster's Profile CRD dropped the egress
+# options an admin gave a profile.
+CRD_WITHOUT_EGRESS = (
+    "the cluster's Profile CRD is older than this chart (it has no spec.egress): "
     "apply the chart's CRD with kubectl apply -f crds/"
 )
 
@@ -352,6 +404,10 @@ class Names:
 
     @property
     def coredns(self) -> str:
+        """
+        CoreDNS's Deployment, its NetworkPolicy, and the ConfigMap of its
+        own configuration (``COREDNS_CONFIG``).
+        """
         return f"{self.profile}-coredns"
 
     @property
@@ -757,6 +813,486 @@ def forward_ingress_annotations(defaults: Optional[dict], option: Optional[Acces
         annotations.update(option.forward_ingress_annotations)
 
     return annotations
+
+
+@dataclass(frozen=True)
+class EgressOption:
+    """
+    One of the chart's egress options (``profileDefaults.egress.options``):
+    a path from a profile's VS Code pod straight to a service in the
+    cluster (a database, say), not through the proxy, for protocols an HTTP
+    proxy can't carry.
+
+    ``to`` are its NetworkPolicy peers (selectors only), ``ports`` its
+    ports, each ``{port, protocol}`` with ``endPort`` for a range, and
+    ``names`` the exact DNS names the profile's CoreDNS answers for it from
+    the cluster's DNS. ``description`` is what the admin UI shows.
+    """
+
+    name: str
+    description: str = ""
+    to: list = field(default_factory=list)
+    ports: list = field(default_factory=list)
+    names: list = field(default_factory=list)
+
+
+def _whole_number(value: Any) -> Optional[int]:
+    """
+    *value* as a whole number, as JSON or Helm may carry one (``1433`` or
+    ``1433.0``); ``None`` for anything else, text and true included.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+
+    return None
+
+
+def is_label_key(key: Any) -> bool:
+    """
+    Whether *key* is a label's key as the API server takes it: a name
+    (``LABEL_NAME``), after a DNS subdomain and a "/" when it has a prefix
+    (``kubernetes.io/metadata.name``).
+    """
+    if not isinstance(key, str):
+        return False
+
+    prefix, slash, name = key.rpartition("/")
+    if slash and (len(prefix) > LABEL_PREFIX_MAX or not LABEL_PREFIX.fullmatch(prefix)):
+        return False
+
+    return bool(LABEL_NAME.fullmatch(name))
+
+
+def is_label_value(value: Any) -> bool:
+    """
+    Whether *value* is a label's value as the API server takes it: empty,
+    or as a label's name is (``LABEL_NAME``).
+    """
+    return isinstance(value, str) and (value == "" or bool(LABEL_NAME.fullmatch(value)))
+
+
+def _selector_problem(where: str, selector: Any) -> str:
+    """
+    What keeps *selector* from being a label selector the API server
+    takes, as the chart says it, *where* naming it (``mssql's to: a peer's
+    podSelector``); ``""`` when nothing does. Its labels' keys and values
+    are the API server's (``is_label_key``, ``is_label_value``), and so are
+    its expressions': In and NotIn with values, Exists and DoesNotExist
+    with none. A policy it refused would hold up the profile's whole
+    reconcile.
+    """
+    if not isinstance(selector, dict):
+        return f"{where} is a label selector (matchLabels, matchExpressions)"
+
+    for key in selector:
+        if key not in SELECTOR_KEYS:
+            return f"{where} has matchLabels and matchExpressions, not {key}"
+
+    labels = selector.get("matchLabels")
+    if labels is not None and not _is_annotations(labels):
+        return f"{where}'s matchLabels is a map of labels, each a name and a text"
+
+    for label, value in (labels or {}).items():
+        if not is_label_key(label):
+            return (
+                f"{where}'s matchLabels: {label!r} isn't a label's key ({LABEL_WORDS}, after a DNS name and / if any)"
+            )
+        if not is_label_value(value):
+            return f"{where}'s matchLabels: {label}'s value {value!r} isn't a label's value (empty, or {LABEL_WORDS})"
+
+    expressions = selector.get("matchExpressions")
+    if expressions is None:
+        return ""
+    if not isinstance(expressions, list):
+        return f"{where}'s matchExpressions is a list of {{key, operator, values}}"
+
+    for expression in expressions:
+        if not isinstance(expression, dict) or set(expression) - set(SELECTOR_EXPRESSION_KEYS):
+            return f"{where}'s matchExpressions is a list of {{key, operator, values}}"
+
+        values = expression.get("values")
+        good_values = values is None or (isinstance(values, list) and all(isinstance(text, str) for text in values))
+        if not isinstance(expression.get("key"), str) or expression.get("operator") not in SELECTOR_OPERATORS:
+            return f"{where}'s matchExpressions: each has a key and an operator ({', '.join(SELECTOR_OPERATORS)})"
+        if not good_values:
+            return f"{where}'s matchExpressions: each one's values are a list of texts"
+
+        if not is_label_key(expression["key"]):
+            return f"{where}'s matchExpressions: {expression['key']!r} isn't a label's key ({LABEL_WORDS})"
+
+        # In and NotIn compare with their values; Exists and DoesNotExist
+        # take none. The API server refuses anything else.
+        wants_values = expression["operator"] in SELECTOR_OPERATORS_WITH_VALUES
+        if wants_values and not values:
+            return f"{where}'s matchExpressions: In and NotIn need values"
+        if not wants_values and values:
+            return f"{where}'s matchExpressions: Exists and DoesNotExist take no values"
+
+        for value in values or []:
+            if not is_label_value(value):
+                return f"{where}'s matchExpressions: {value!r} isn't a label's value (empty, or {LABEL_WORDS})"
+
+    return ""
+
+
+def _selects_by_labels(selector: dict) -> bool:
+    """
+    Whether a label selector narrows anything: ``{}`` is every pod, or
+    every namespace.
+    """
+    return bool(selector.get("matchLabels") or selector.get("matchExpressions"))
+
+
+def _egress_peer_problem(name: str, peer: Any) -> str:
+    """
+    What keeps *peer* from being one of egress option *name*'s ``to``
+    peers, as the chart says it; ``""`` when nothing does. A peer has a
+    namespaceSelector, a podSelector or both, and at least one of them
+    selects by labels: a peer of empty selectors alone would be every pod
+    of the profile's namespace (the other profiles') or of the cluster.
+    """
+    if not isinstance(peer, dict) or not peer:
+        return f"{name}'s to: each peer has a namespaceSelector, a podSelector or both"
+
+    for key in peer:
+        if key == "ipBlock":
+            return (
+                f"{name}'s to: a peer can't be an ipBlock: policy sees a Service's pods, not its address, "
+                "so select them by namespaceSelector and podSelector (an address outside the cluster is a lan line's)"
+            )
+        if key not in EGRESS_PEER_KEYS:
+            return f"{name}'s to: a peer has namespaceSelector and podSelector, not {key}"
+
+    for key, selector in peer.items():
+        problem = _selector_problem(f"{name}'s to: a peer's {key}", selector)
+        if problem:
+            return problem
+
+    if not any(_selects_by_labels(selector) for selector in peer.values()):
+        return (
+            f"{name}'s to: a peer selects by labels (matchLabels or matchExpressions): "
+            "empty selectors alone are every pod of the namespace, or of the cluster"
+        )
+
+    return ""
+
+
+def _egress_port(name: str, port: Any) -> tuple[Optional[dict], str]:
+    """
+    One of egress option *name*'s ports as the NetworkPolicy gets it
+    (``{port, protocol}``, TCP unless it says, with ``endPort`` for a
+    range), and what keeps it from being one, as the chart says it (``""``
+    when nothing does). A port is a number: a rule with none would be
+    every port.
+    """
+    if not isinstance(port, dict):
+        return None, f"{name}'s ports: each is {{port, protocol, endPort}}, e.g. {{port: 1433, protocol: TCP}}"
+
+    for key in port:
+        if key not in EGRESS_PORT_KEYS:
+            return None, f"{name}'s ports: a port has port, protocol and endPort, not {key}"
+
+    number = _whole_number(port.get("port"))
+    if number is None or not 1 <= number <= 65535:
+        return None, f"{name}'s ports: each has a port, a number from 1 to 65535"
+
+    protocol = port.get("protocol")
+    if protocol is not None and protocol not in EGRESS_PROTOCOLS:
+        return None, f"{name}'s ports: a port's protocol is TCP, UDP or SCTP, not {protocol}"
+
+    rule = {"port": number, "protocol": protocol or "TCP"}
+
+    if port.get("endPort") is not None:
+        end = _whole_number(port["endPort"])
+        if end is None or not number <= end <= 65535:
+            return None, f"{name}'s ports: endPort is a number from the port's ({number}) to 65535"
+
+        rule["endPort"] = end
+
+    return rule, ""
+
+
+def dns_name_problem(value: Any) -> str:
+    """
+    What keeps *value* from being an exact DNS name an egress option's
+    ``names`` may list, in words that finish "… isn't an exact DNS name
+    (...)"; ``""`` when nothing does. Dot-separated parts of a-z, 0-9 and
+    -, two at least, the last not all digits (an address isn't a name),
+    and no wildcard: CoreDNS answers exactly that name.
+    """
+    if not isinstance(value, str):
+        return "it isn't text"
+    if value.startswith(".") or "*" in value:
+        return "no wildcards: CoreDNS answers exactly the name"
+
+    problem = host_problem(value)
+    if problem:
+        return problem
+
+    # The whole of it, as the chart's check: HOST_PATTERN's $ also matches
+    # before a final newline, which would end up in CoreDNS's configuration.
+    if not HOST_PATTERN.fullmatch(value):
+        return "it isn't dot-separated parts of a-z, 0-9 and -"
+
+    if value.rsplit(".", 1)[-1].isdigit():
+        return "an address isn't a name"
+
+    return ""
+
+
+def egress_option_problem(name: Any, settings: Any) -> str:
+    """
+    What keeps *settings* from being the chart's egress option *name*, as
+    the chart says it (``""`` when nothing does): a name that isn't a DNS
+    label; a key other than description, to, ports and names; no peers
+    (``to``) or a peer that isn't selectors (``_egress_peer_problem``);
+    no ports, or one that isn't a port (``_egress_port``); a name that
+    isn't an exact DNS name (``dns_name_problem``).
+    """
+    if not isinstance(name, str) or not EGRESS_OPTION_NAME.fullmatch(name):
+        return f"{name!r} isn't an option's name: a-z, 0-9 and -, up to 63 characters, not starting or ending with -"
+
+    if not isinstance(settings, dict):
+        return f"{name} is a map of its description, to, ports and names"
+
+    for key in settings:
+        if key not in EGRESS_OPTION_KEYS:
+            return f"{name} has {key}, but an egress option has only description, to, ports and names"
+
+    description = settings.get("description")
+    if description is not None and not isinstance(description, str):
+        return f"{name}'s description is text"
+
+    peers = settings.get("to")
+    if not isinstance(peers, list) or not peers:
+        return f"{name} needs to: the NetworkPolicy peers it reaches (namespaceSelector, podSelector)"
+
+    for peer in peers:
+        problem = _egress_peer_problem(name, peer)
+        if problem:
+            return problem
+
+    ports = settings.get("ports")
+    if not isinstance(ports, list) or not ports:
+        return f"{name} needs ports: an option reaches the ports it lists, never all of them"
+
+    for port in ports:
+        _, problem = _egress_port(name, port)
+        if problem:
+            return problem
+
+    names = settings.get("names")
+    if names is not None and not isinstance(names, list):
+        return f"{name}'s names is a list of exact DNS names"
+
+    for item in names or []:
+        problem = dns_name_problem(item)
+        if problem:
+            return f"{name}'s names: {item} isn't an exact DNS name ({problem})"
+
+    return ""
+
+
+def _egress_option(name: str, settings: dict) -> EgressOption:
+    """
+    The egress option *settings* make, once ``egress_option_problem``
+    finds nothing wrong with them: its ports as the NetworkPolicy gets
+    them, its names each once.
+    """
+    ports = [_egress_port(name, port)[0] for port in settings["ports"]]
+    names = list(dict.fromkeys(settings.get("names") or []))
+
+    return EgressOption(
+        name=name,
+        description=settings.get("description") or "",
+        to=copy.deepcopy(settings["to"]),
+        ports=ports,
+        names=names,
+    )
+
+
+def egress_settings_problem(defaults: Optional[dict] = None) -> str:
+    """
+    What is wrong with the chart's ``profileDefaults.egress`` as a whole,
+    in words a profile's status can say, as the chart would refuse it: not
+    a map, a key other than ``options``, options that aren't a map. ``""``
+    when nothing is, no egress settings at all included.
+    """
+    egress = (defaults or {}).get("egress")
+    if egress is None:
+        return ""
+
+    if not isinstance(egress, dict):
+        return "the chart's profileDefaults.egress isn't a map of options"
+
+    unknown = sorted(str(key) for key in egress if key not in EGRESS_SETTINGS)
+    if unknown:
+        return f"the chart's profileDefaults.egress has {', '.join(unknown)}, which isn't options"
+
+    options = egress.get("options")
+    if options is not None and not isinstance(options, dict):
+        return "the chart's profileDefaults.egress.options isn't a map of options by name"
+
+    return ""
+
+
+def egress_options(defaults: Optional[dict] = None) -> dict[str, EgressOption]:
+    """
+    The chart's egress options (``profileDefaults.egress.options``) by
+    name, in the chart's order; none without any, and none while the
+    egress settings as a whole are wrong (``egress_settings_problem``).
+    One the chart would have refused (``egress_option_problem``) is left
+    out: only a profileDefaults written by other means could have it.
+    """
+    if egress_settings_problem(defaults):
+        return {}
+
+    egress = (defaults or {}).get("egress") or {}
+    options = egress.get("options") or {}
+
+    return {
+        name: _egress_option(name, settings)
+        for name, settings in options.items()
+        if not egress_option_problem(name, settings)
+    }
+
+
+def chosen_egress(spec: dict) -> list[str]:
+    """
+    The egress options a profile's *spec* names (``spec.egress``), each
+    once, in its order; anything that isn't a name is left out, as the CRD
+    refuses it.
+    """
+    listed = spec.get("egress")
+    if not isinstance(listed, list):
+        return []
+
+    return list(dict.fromkeys(item for item in listed if isinstance(item, str) and item))
+
+
+def effective_egress(spec: dict, defaults: Optional[dict] = None) -> tuple[list[EgressOption], dict[str, str]]:
+    """
+    The chart's egress options a profile gets (those its *spec* names that
+    the chart has, in its order), and why each other one it names is left
+    out, by name: one the chart doesn't have (removed from it since, say),
+    one the chart would refuse, or every one while the chart's egress
+    settings as a whole are wrong. Leaving one out takes the path away,
+    which is the safe way to fail: nothing else is held up.
+    """
+    egress = (defaults or {}).get("egress") or {}
+    settings_problem = egress_settings_problem(defaults)
+    given = {} if settings_problem else (egress.get("options") or {})
+    options = egress_options(defaults)
+
+    found = []
+    left_out = {}
+    for name in chosen_egress(spec):
+        if name in options:
+            found.append(options[name])
+        elif settings_problem:
+            left_out[name] = settings_problem
+        elif name in given:
+            left_out[name] = f"the chart's can't be given ({egress_option_problem(name, given[name])})"
+        else:
+            left_out[name] = "it isn't one of the chart's (profileDefaults.egress.options)"
+
+    return found, left_out
+
+
+def egress_left_out_report(left_out: dict[str, str]) -> list[str]:
+    """
+    What a profile's status says of the egress options it names and
+    doesn't get (``effective_egress``'s *left_out*), one sentence each.
+    """
+    return [f"egress option {name} left out: {why}" for name, why in left_out.items()]
+
+
+def allowlist_zones(text: str) -> set[str]:
+    """
+    The DNS zones the allowlist the proxy is given (*text*, the effective
+    spec's ``proxyAllowlist``) makes of its entries: each active entry's
+    host, without its path, port or wildcard dot. Each covers every name
+    under it too, as in the Corefile the renderer writes
+    (images/squid/allowlist-render.sh).
+    """
+    zones = set()
+
+    for item in allowlist.parse(text):
+        if not item.enabled or item.invalid or item.off_line or item.lan_line:
+            continue
+
+        entry = item.entry.lower()
+        host = entry.partition(":")[0] if item.flag == "ssh" else entry.partition("/")[0]
+        zones.add(host.lstrip(".").rstrip("."))
+
+    return zones
+
+
+def _in_zones(name: str, zones: set[str]) -> bool:
+    """
+    Whether one of *zones* answers *name*: the zone itself, or a name
+    under it.
+    """
+    return any(name == zone or name.endswith(f".{zone}") for zone in zones)
+
+
+def direct_names(options: list[EgressOption], answered: set[str]) -> list[str]:
+    """
+    The names the profile's CoreDNS answers for its egress *options*, each
+    once, but those another of its zones (*answered*: the allowlist's, and
+    the proxy's own name) answers already. CoreDNS refuses two server
+    blocks for one zone: it would keep its previous configuration, or not
+    start at all. Such a name resolves through that zone anyway.
+    """
+    names = dict.fromkeys(name for option in options for name in option.names)
+
+    return [name for name in names if not _in_zones(name, answered)]
+
+
+def direct_server_blocks(names: list[str]) -> str:
+    """
+    The CoreDNS server blocks that answer exactly *names* from the
+    cluster's DNS (the CoreDNS pod's own resolv.conf), one each: a name
+    under one of them gets NXDOMAIN, as every other name does. A comment
+    alone without any, which CoreDNS reads as nothing.
+    """
+    lines = ["# Written by the HardCode operator: the names of the profile's egress options."]
+    if not names:
+        lines.append("# None: every name but the allowlist's gets NXDOMAIN.")
+
+    for name in names:
+        # A name under it: one more part, or several, before it.
+        under = "^(?:[^.]+\\.)+" + name.replace(".", "\\.") + "\\.$"
+        lines += [
+            "",
+            f"{name} {{",
+            "    template ANY ANY {",
+            f'        match "{under}"',
+            "        rcode NXDOMAIN",
+            "        fallthrough",
+            "    }",
+            "    forward . /etc/resolv.conf",
+            "    errors",
+            "}",
+        ]
+
+    return "\n".join(lines) + "\n"
+
+
+def coredns_top() -> str:
+    """
+    The top of the profile's CoreDNS configuration: the Corefile the
+    allowlist is rendered into, then the egress options' server blocks.
+    """
+    return (
+        "# Written by the HardCode operator. CoreDNS reloads it, and what it takes in, by itself.\n"
+        "import /etc/coredns/Corefile\n"
+        f"import {COREDNS_CONFIG}/{COREDNS_DIRECT}\n"
+    )
 
 
 def shared_allowlists(defaults: Optional[dict] = None) -> list[allowlist.SharedList]:
@@ -1298,6 +1834,10 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     Ingresses get (``access_option``; empty for none), and
     ``accessProblem`` what keeps it from having one, which leaves it no
     Ingress at all; its annotations aren't here, as members see this.
+    ``egress`` names the egress options it gets (``effective_egress``), a
+    path to each that isn't through the proxy, and ``egressProblems`` says
+    why it doesn't get each other one it names, as its status does
+    (``egress_left_out_report``); their peers aren't here either.
     """
     spec = profile.get("spec") or {}
     own_resources = built_in_resources(defaults)
@@ -1322,6 +1862,7 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
     inherited_lists = shared_allowlists(defaults)
     languages = effective_languages(spec, defaults)
     access, access_problem = access_option(spec, defaults)
+    egress, egress_left_out = effective_egress(spec, defaults)
 
     internal_ranges = pick("internalRanges", fallback="")
     lan_config = lan_settings(defaults)
@@ -1385,6 +1926,8 @@ def effective_spec(profile: dict, defaults: Optional[dict] = None) -> dict:
         "vscodeToken": spec.get("vscodeToken") or "",
         "accessOption": access.name if access else "",
         "accessProblem": access_problem,
+        "egress": [option.name for option in egress],
+        "egressProblems": egress_left_out_report(egress_left_out),
         "forwards": effective_forwards(profile, defaults),
         "networkPolicy": {
             "enabled": pick("networkPolicy", "enabled", fallback=True),
@@ -1562,6 +2105,25 @@ class _Build:
         return access_option(self.profile.get("spec") or {}, self.defaults)[0]
 
     @property
+    def egress_options(self) -> list[EgressOption]:
+        """
+        The egress options the profile gets (``effective_egress``), with
+        their peers, ports and names.
+        """
+        return effective_egress(self.profile.get("spec") or {}, self.defaults)[0]
+
+    @property
+    def direct_names(self) -> list[str]:
+        """
+        The names its CoreDNS answers for its egress options
+        (``direct_names``): all of theirs but those the allowlist's zones,
+        or the proxy's own name, answer already.
+        """
+        answered = allowlist_zones(self.spec["proxyAllowlist"]) | {self.squid_fqdn}
+
+        return direct_names(self.egress_options, answered)
+
+    @property
     def forward_ports(self) -> list[int]:
         """
         The ports of the VS Code pod the forwards reach, each once: two
@@ -1620,12 +2182,14 @@ def _render_allowlist_init(build: _Build) -> dict:
 
 def _config_maps(build: _Build) -> list[dict]:
     """
-    The allowlist, the VS Code extensions the profile wants, and the public
-    half of the profile's proxy CA.
+    The allowlist, the VS Code extensions the profile wants, the public
+    half of the profile's proxy CA, and CoreDNS's own configuration.
 
     The extension list is mounted as a directory, which the kubelet keeps up
     to date in a running pod: the VS Code container watches it and installs
     or removes extensions by itself, so a change doesn't restart the pod.
+    CoreDNS's is too, and CoreDNS reloads it by itself: a change of the
+    profile's egress options restarts nothing.
     """
     spec = build.spec
     wanted = langs.extension_list(spec["languages"], spec["extensions"])
@@ -1648,6 +2212,15 @@ def _config_maps(build: _Build) -> list[dict]:
             "kind": "ConfigMap",
             "metadata": build.meta(build.names.proxy_ca_public, "config"),
             "data": {"ca.pem": build.ctx["caCert"]},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": build.meta(build.names.coredns, "config"),
+            "data": {
+                COREDNS_TOP: coredns_top(),
+                COREDNS_DIRECT: direct_server_blocks(build.direct_names),
+            },
         },
     ]
 
@@ -1748,13 +2321,21 @@ def _dns_service(build: _Build) -> dict:
 
 
 def _coredns_deployment(build: _Build) -> dict:
+    """
+    The profile's filtering CoreDNS. It starts from its own configuration
+    (``COREDNS_CONFIG``, the ConfigMap ``Names.coredns``), which takes in
+    the Corefile render-allowlist writes and the server blocks of the
+    profile's egress options' names: a directory the kubelet keeps up to
+    date, and CoreDNS reloads, so a change of those restarts nothing. A new
+    allowlist restarts it, as ever (the allowlist's hash).
+    """
     spec, names = build.spec, build.names
 
     coredns = {
         "name": "coredns",
         "image": pinned_image(spec, "corednsImage", "coredns.image"),
         "imagePullPolicy": spec["imagePullPolicy"],
-        "args": ["-conf", "/etc/coredns/Corefile"],
+        "args": ["-conf", f"{COREDNS_CONFIG}/{COREDNS_TOP}"],
         "ports": [
             {"name": "dns-udp", "containerPort": 53, "protocol": "UDP"},
             {"name": "dns-tcp", "containerPort": 53, "protocol": "TCP"},
@@ -1769,7 +2350,11 @@ def _coredns_deployment(build: _Build) -> dict:
         },
         "readinessProbe": {"tcpSocket": {"port": "dns-tcp"}, "periodSeconds": 5},
         "resources": spec["corednsResources"],
-        "volumeMounts": [{"name": "generated", "mountPath": "/etc/coredns", "readOnly": True}],
+        "volumeMounts": [
+            {"name": "generated", "mountPath": "/etc/coredns", "readOnly": True},
+            # A directory, not a subPath: only then does a change reach the pod.
+            {"name": "coredns-config", "mountPath": COREDNS_CONFIG, "readOnly": True},
+        ],
     }
 
     return {
@@ -1793,6 +2378,7 @@ def _coredns_deployment(build: _Build) -> dict:
                     "volumes": [
                         {"name": "allowlist", "configMap": {"name": names.allowlist}},
                         {"name": "generated", "emptyDir": {}},
+                        {"name": "coredns-config", "configMap": {"name": names.coredns}},
                     ],
                 },
             },
@@ -2225,6 +2811,9 @@ def _network_policies(build: _Build) -> list[dict]:
     them. A forward's server has no token of its own, and a dev server
     seldom has any sign-in: without peers, every pod in the cluster can
     reach it.
+
+    Each egress option the profile gets adds one egress rule to the VS Code
+    pod's: its peers, on its ports, and nothing else (``_egress_rules``).
     """
     if not build.spec["networkPolicy"]["enabled"]:
         return []
@@ -2260,6 +2849,7 @@ def _network_policies(build: _Build) -> list[dict]:
             "egress": [
                 {"to": [build.pods_of("squid")], "ports": proxy_port},
                 {"to": [build.pods_of("coredns")], "ports": dns_ports},
+                *_egress_rules(build),
             ],
         },
     )
@@ -2289,6 +2879,17 @@ def _network_policies(build: _Build) -> list[dict]:
     )
 
     return [vscode, squid, coredns]
+
+
+def _egress_rules(build: _Build) -> list[dict]:
+    """
+    The VS Code pod's egress rules for its egress options: one each, to the
+    option's peers (selectors, which policy applies to the pods behind a
+    Service, after kube-proxy has rewritten its address), on the option's
+    ports. Not through the proxy: the Docker sidecar shares the pod's
+    network, so its containers have the same path.
+    """
+    return [{"to": copy.deepcopy(option.to), "ports": copy.deepcopy(option.ports)} for option in build.egress_options]
 
 
 def _pin_rules(build: _Build) -> list[dict]:

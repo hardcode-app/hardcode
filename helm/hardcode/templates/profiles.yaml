@@ -12,6 +12,18 @@
 {{- $accessOptions = dict }}
 {{- end }}
 {{- /*
+  The egress options a chart profile may name (profileDefaults.egress.options;
+  operator.yaml checks the rest of them), the same way.
+*/ -}}
+{{- $egress := .Values.profileDefaults.egress | default dict }}
+{{- $egressOptions := dict }}
+{{- if kindIs "map" $egress }}
+{{- $egressOptions = $egress.options | default dict }}
+{{- end }}
+{{- if not (kindIs "map" $egressOptions) }}
+{{- $egressOptions = dict }}
+{{- end }}
+{{- /*
   The fields of a Profile's spec, from the chart's own CRD, the one place
   they are listed: a key of an entry that isn't one (a misspelt acess, say)
   would go into the spec, the API server would drop it as it applies it,
@@ -48,6 +60,31 @@
 {{- if not (hasKey $accessOptions .) }}
 {{- $known := keys $accessOptions | sortAlpha | join ", " | default "none" }}
 {{- fail (printf "profiles: %s's access %s isn't one of profileDefaults.access.options (%s)" $name . $known) }}
+{{- end }}
+{{- end }}
+{{- /*
+  Its egress options, by name, each one the chart has and each once: the
+  operator would leave out one it doesn't have, and the API server refuses
+  a name twice (a set). Refused here, where it is said as the release is
+  deployed.
+*/ -}}
+{{- if not (kindIs "invalid" .egress) }}
+{{- if not (kindIs "slice" .egress) }}
+{{- fail (printf "profiles: %s's egress is a list of egress options' names, e.g. [mssql]" $name) }}
+{{- end }}
+{{- $chosen := list }}
+{{- range $option := .egress }}
+{{- if not (kindIs "string" $option) }}
+{{- fail (printf "profiles: %s's egress lists options' names, as text: %v isn't (quote a name of digits)" $name $option) }}
+{{- end }}
+{{- if not (hasKey $egressOptions $option) }}
+{{- $known := keys $egressOptions | sortAlpha | join ", " | default "none" }}
+{{- fail (printf "profiles: %s's egress %s isn't one of profileDefaults.egress.options (%s)" $name $option $known) }}
+{{- end }}
+{{- if has $option $chosen }}
+{{- fail (printf "profiles: %s's egress names %s twice" $name $option) }}
+{{- end }}
+{{- $chosen = append $chosen $option }}
 {{- end }}
 {{- end }}
 {{- /* Its own allowlist, or the bundled template's: the profile's own
