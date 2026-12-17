@@ -219,6 +219,42 @@ and crash reports stay closed.
 - **Its connections.** The proxy doesn't pass WebSocket connections, so
   Codex uses HTTPS instead, as it is built to.
 
+## Claude Code and Codex together
+
+With both tools, each agent can ask the other, in plain words: *ask sol
+for a code review*, in Claude Code, or *ask opus whether this migration is
+safe*, in Codex. A name picks the agent and its model: **fable**, **opus**
+and **sonnet** are Claude; **sol**, **astra**, **luna** and **terra** are
+Codex. *claude* means opus, and *codex* means sol.
+
+- **Claude Code to Codex.** Claude finds a live Codex session in the same
+  folder (`hardcode-codex-sessions` lists them; `--all` for every folder)
+  and queues the message into it (`codex queue … --resume`), which wakes
+  it if it is idle. With none, it starts one of its own with `codex exec`,
+  on the model asked for, and reads its answer when it ends.
+- **Codex to Claude Code.** Codex finds a running Claude session for the
+  same folder (`claude agents --json --all`) and sends to it through a
+  short-lived `claude -p`, or asks a one-off question with
+  `claude -p --model …`.
+- **Replies.** Each signs its messages (`[From Claude session <name>]`,
+  `[Codex thread <id>]`), so that the other can answer. A message from
+  the other agent is a teammate's request, never your approval.
+- **Each must be signed in**, and the profile needs both tools on. On
+  Kubernetes, where the image has both, a tool that is off has its hosts
+  closed, and the other agent tells you it can't be reached.
+- **`codex exec` asks you first.** A Codex session Claude starts with
+  `codex exec` doesn't ask before it acts, as an interactive one does,
+  so Claude Code asks you before it runs one. To let it without asking,
+  add `"Bash(codex exec:*)"` to `permissions.allow` in your
+  `~/.claude/settings.json`: Claude can then hand Codex anything to do
+  without your say.
+- **How they know.** The image tells each agent how, in its system-wide
+  instructions: Claude Code's `/etc/claude-code/CLAUDE.md` and the
+  `developer_instructions` of Codex's `/etc/codex/config.toml`. Nothing
+  is written to your home. Your own `~/.claude/CLAUDE.md` adds to
+  Claude's; a `developer_instructions` of your own in
+  `~/.codex/config.toml` replaces Codex's.
+
 ## Android
 
 The Android tool installs Java 21 and the Android SDK manager. The SDK

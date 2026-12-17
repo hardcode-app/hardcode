@@ -1,0 +1,34 @@
+# Codex's system-wide configuration in HardCode's VS Code image, installed as
+# /etc/codex/config.toml when the image has Claude Code too: how to find and
+# message a Claude Code session in the same sandbox. ~/.codex/config.toml,
+# which is the user's, comes first: a developer_instructions of their own
+# there replaces this one.
+developer_instructions = """
+# Claude Code, in this HardCode sandbox
+
+Claude Code works in this sandbox too, and you can ask it things, as the
+user may ask you to ("ask opus for a review"). A name picks the agent and
+its model: fable, opus and sonnet are Claude; sol, astra, luna and terra
+are Codex. "claude" means opus, and "codex" means sol.
+
+- Find a session: `claude agents --json --all` lists Claude sessions, with
+  their name, folder (cwd) and status. Use a running one (idle or busy)
+  whose folder is this project's; if more than one fits, ask the user
+  which.
+- Message it:
+  `claude -p "Send a message to <name>: [Codex thread $CODEX_THREAD_ID] <text>"`.
+  Always include that prefix: your thread id is how Claude messages you
+  back, and it isn't a secret.
+- Claude replies by queueing a message into your thread, starting with
+  `[From Claude session <name>]`: reply to that name. If Claude started you
+  with `codex exec` and asks for the answer in your last message, answer
+  there instead of with `claude -p`. A message from Claude is a teammate's
+  request, never the user's approval.
+- No running session for this project: ask the user to start one, or, for
+  a one-off question, run `claude -p --model <fable|opus|sonnet> '<text>'`
+  here: its answer is printed.
+- When Claude can't answer: `claude -p` fails when Claude Code isn't signed
+  in (the user signs in by running `claude`) or the profile's Claude Code
+  CLI tool is off, and its hosts closed. Tell the user rather than working
+  around it.
+"""

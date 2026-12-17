@@ -39,12 +39,19 @@ The VS Code image's start-up scripts, run for real without the 12 GB image.
   it. Then the real entrypoint, with the commands around it recording
   their calls (tests/fixtures/fake_call.py): the packages, then the
   script, then VS Code, which starts whatever became of the script.
+- Claude Code and Codex together: hardcode-codex-sessions, run for real
+  over a Codex home of the test's (its state databases, its lock files,
+  some held by a process of the test's), listing the live sessions for a
+  folder or all of them; and the instructions each agent is given, which
+  name the same agents and signatures, and which the image installs only
+  when it has both.
 
 Every container is memory-capped.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -53,7 +60,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import harness
 from harness import ROOT, Docker, Suite
@@ -66,6 +73,23 @@ GH_WRAPPER = VSCODE / "gh.sh"
 INSTALL_PACKAGES = VSCODE / "install-packages.sh"
 RUN_SETUP = VSCODE / "run-setup.sh"
 ENTRYPOINT = VSCODE / "entrypoint.sh"
+CODEX_SESSIONS = VSCODE / "codex-sessions.py"
+MESSAGING_CLAUDE = VSCODE / "messaging-claude.md"
+MESSAGING_CODEX = VSCODE / "messaging-codex.toml"
+VSCODE_DOCKERFILE = VSCODE / "Dockerfile"
+
+# A program that holds an exclusive lock on each file it is given, says
+# "held", and sleeps: a live Codex session, as far as its lock files go.
+# Given a file whose lock another process holds, it waits for it, as a
+# second process wanting a held lock does (/proc/locks says "->" of it).
+LOCK_HOLDER = (
+    "import fcntl, sys, time\n"
+    "files = [open(path, 'w') for path in sys.argv[1:]]\n"
+    "for file in files:\n"
+    "    fcntl.flock(file, fcntl.LOCK_EX)\n"
+    "print('held', flush=True)\n"
+    "time.sleep(300)\n"
+)
 FIXTURES = ROOT / "tests" / "fixtures"
 
 # The real Marketplace's answer about the Docker and Ruby tools' extensions
@@ -1515,6 +1539,266 @@ def check_entrypoint_setup_order(suite: Suite, scratch: Path) -> None:
     )
 
 
+@contextlib.contextmanager
+def sqlite3_connection(path: Path) -> Iterator:
+    """
+    A connection to the SQLite database at *path*, committed and closed
+    after the block.
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def state_database(path: Path, rows: list[dict]) -> None:
+    """
+    A Codex state database at *path*, with the columns of its threads table
+    hardcode-codex-sessions reads, and *rows* in it.
+    """
+    import sqlite3
+
+    columns = ("id", "name", "title", "cwd", "model", "originator", "source", "updated_at_ms")
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(f"create table threads ({', '.join(columns)})")
+        for row in rows:
+            connection.execute(
+                f"insert into threads values ({', '.join('?' * len(columns))})",
+                [row.get(column) for column in columns],
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def check_codex_sessions(suite: Suite, scratch: Path) -> None:
+    """
+    hardcode-codex-sessions over a Codex home of the test's, in a folder
+    whose name has characters a URI gives meanings to: four sessions whose
+    lock is held (one with no row in the database yet, one with no folder
+    in it), one whose lock file is left from a session that ended, an
+    older database that says otherwise of one of them, and a process
+    waiting for one of the held locks.
+    """
+    codex_home = scratch / "codex?home#1%20"
+    locks = codex_home / "thread-writer-locks"
+    locks.mkdir(parents=True)
+
+    # Real paths, as the helper compares them with the folder it is given.
+    project = Path(os.path.realpath(scratch)) / "project"
+    (project / "sub").mkdir(parents=True)
+    elsewhere = Path(os.path.realpath(scratch)) / "elsewhere"
+    elsewhere.mkdir()
+
+    hour = 3600 * 1000
+    now = int(time.time() * 1000)
+    state_database(codex_home / "state_3.sqlite", [{"id": "thread-a", "cwd": str(project), "model": "gpt-5-old"}])
+    state_database(
+        codex_home / "state_5.sqlite",
+        [
+            {
+                "id": "thread-a",
+                "name": "Review the parser",
+                "cwd": str(project),
+                "model": "gpt-6.2-sol",
+                "originator": "codex_vscode",
+                "updated_at_ms": now - hour,
+            },
+            {
+                "id": "thread-b",
+                "title": "Ended long ago",
+                "cwd": str(project),
+                "model": "gpt-6.3-astra",
+                "updated_at_ms": now - 5 * hour,
+            },
+            {
+                "id": "thread-d",
+                "title": "Write the docs\nand more",
+                "cwd": str(elsewhere),
+                "model": "gpt-6-luna",
+                "source": "cli",
+                "updated_at_ms": now,
+            },
+            # A second later than A's hour, in the same minute as like as not.
+            {"id": "thread-e", "name": "No folder", "cwd": "", "updated_at_ms": now - hour + 1000},
+        ],
+    )
+    for thread in ("thread-a", "thread-b", "thread-c", "thread-d", "thread-e"):
+        (locks / f"{thread}.lock").write_text("", encoding="utf-8")
+
+    environment = {**os.environ, "CODEX_HOME": str(codex_home)}
+
+    def sessions(*arguments: object, cwd: Path = project) -> harness.Output:
+        return harness.run([sys.executable, CODEX_SESSIONS, *arguments], cwd=cwd, env=environment)
+
+    nothing = sessions("--all")
+    suite.check(
+        "with no lock held, there is no live session, and it says so",
+        nothing.code == 1 and "No live Codex sessions." in nothing.text,
+        nothing.text,
+    )
+
+    held = [locks / f"{thread}.lock" for thread in ("thread-a", "thread-c", "thread-d", "thread-e")]
+    holder = subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER, *held],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    waiter = None
+    try:
+        suite.require("the test holds four sessions' locks", holder.stdout.readline().strip() == "held")
+
+        # Somebody waiting for A's lock: waiting isn't holding.
+        waiter = subprocess.Popen([sys.executable, "-c", LOCK_HOLDER, held[0]], stdout=subprocess.PIPE, text=True)
+        suite.require(
+            "...and another process waits for one of them",
+            harness.wait_until(lambda: f" {waiter.pid} " in Path("/proc/locks").read_text(encoding="utf-8"), 5, 0.1),
+        )
+
+        here = sessions()
+        lines = here.text.splitlines()
+        suite.check(
+            "the live sessions for the folder: not one whose lock is free, another folder's, or one not known yet",
+            here.ok
+            and lines[0].split() == ["THREAD", "NAME", "CWD", "MODEL", "CLIENT", "UPDATED"]
+            and len(lines) == 2
+            and lines[1].startswith("thread-a  Review the parser")
+            and "gpt-6.2-sol" in lines[1]
+            and "codex_vscode" in lines[1],
+            here.text,
+        )
+
+        inside = sessions(cwd=project / "sub")
+        suite.check("...and those of a folder around it", inside.ok and "thread-a" in inside.text, inside.text)
+
+        everything = json.loads(sessions("--all", "--json").text)
+        suite.check(
+            "--all lists every live session, the most recently active first to the millisecond, one not known yet last",
+            [session["thread"] for session in everything] == ["thread-d", "thread-e", "thread-a", "thread-c"]
+            and everything[0]["name"] == "Write the docs"
+            and everything[3]["name"] is None,
+            json.dumps(everything, indent=2),
+        )
+        suite.check(
+            "...each with the pid holding its lock, not one waiting for it",
+            all(session["pid"] == holder.pid for session in everything),
+            f"holder {holder.pid}, waiter {waiter.pid}\n{json.dumps(everything, indent=2)}",
+        )
+
+        root = sessions("/")
+        suite.check(
+            "the root folder has every session with a folder, and one without a folder is no folder's",
+            root.ok and all(thread in root.text for thread in ("thread-a", "thread-d")) and "thread-e" not in root.text,
+            root.text,
+        )
+
+        table = sessions("--all")
+        suite.check(
+            "...and in a table, one without a message yet named so",
+            table.ok and "thread-c  (no messages yet)" in table.text,
+            table.text,
+        )
+
+        other = sessions(codex_home)
+        suite.check(
+            "a folder with none says so",
+            other.code == 1 and f"No live Codex sessions for {os.path.realpath(codex_home)}." in other.text,
+            other.text,
+        )
+
+        usage = sessions("--all", project)
+        suite.check("--all with a folder is refused", usage.code == 2 and "--all" in usage.text, usage.text)
+
+        # A newer database Codex keeps otherwise: the sessions are known by
+        # their locks alone, and listed only with --all.
+        state_database(codex_home / "state_9.sqlite", [])
+        with sqlite3_connection(codex_home / "state_9.sqlite") as connection:
+            connection.execute("alter table threads rename to conversations")
+        here = sessions()
+        everything = sessions("--all", "--json")
+        suite.check(
+            "a database without the threads table lists no folder's sessions, every one with --all, and no error",
+            here.code == 1
+            and "No live Codex sessions for" in here.text
+            and everything.ok
+            and sorted(session["thread"] for session in json.loads(everything.text))
+            == ["thread-a", "thread-c", "thread-d", "thread-e"],
+            f"{here.text}\n{everything.text}",
+        )
+    finally:
+        for process in (waiter, holder):
+            if process is not None:
+                process.kill()
+                process.wait()
+
+    after = sessions("--all")
+    suite.check("once the sessions end, none is live", after.code == 1, after.text)
+
+
+def check_messaging_files(suite: Suite) -> None:
+    """
+    The instructions Claude Code and Codex are given about each other: the
+    same agents and models by name in both, the signatures each tells the
+    other to look for, the commands they name, and the image installing
+    them, and the helper, only when it has both.
+    """
+    import tomllib
+
+    claude = MESSAGING_CLAUDE.read_text(encoding="utf-8")
+    codex_config = tomllib.loads(MESSAGING_CODEX.read_text(encoding="utf-8"))
+    codex = codex_config.get("developer_instructions", "")
+    dockerfile = VSCODE_DOCKERFILE.read_text(encoding="utf-8")
+
+    def names(text: str) -> str:
+        # The sentence wherever its lines break.
+        found = re.search(r"A\s+name\s+picks\s+the\s+agent\s+and\s+its\s+model:(.*?)means\s+sol\.", text, re.S)
+        return " ".join(found[1].split()) if found else ""
+
+    suite.check(
+        "Codex's is a system-wide config of developer_instructions alone",
+        list(codex_config) == ["developer_instructions"] and codex.strip(),
+        str(list(codex_config)),
+    )
+    suite.check(
+        "both name the same agents and models",
+        names(claude) and names(claude) == names(codex),
+        f"{names(claude)!r}\n{names(codex)!r}",
+    )
+    suite.check(
+        "...and the same signatures, each the one the other looks for",
+        all(signature in text for signature in ("[From Claude session", "[Codex thread") for text in (claude, codex))
+        and "[Codex thread $CODEX_THREAD_ID]" in codex,
+    )
+    suite.check(
+        "Claude is told the helper and how to queue to Codex, Codex how to find and message Claude",
+        "hardcode-codex-sessions" in claude
+        and "codex queue --thread <id> --message" in claude
+        and "--resume" in claude
+        and "claude agents --json --all" in codex
+        and 'claude -p "Send a message to <name>:' in codex,
+    )
+
+    both = 'if [ "${INSTALL_CLAUDE_CLI}" = "true" ] && [ "${INSTALL_CODEX_CLI}" = "true" ]; then'
+    installed = dockerfile[dockerfile.index(both) :] if both in dockerfile else ""
+    suite.check(
+        "the image installs them, and the helper, only when it has both",
+        "install -D -m 0644 /usr/local/share/hardcode/messaging-claude.md /etc/claude-code/CLAUDE.md" in installed
+        and "install -D -m 0644 /usr/local/share/hardcode/messaging-codex.toml /etc/codex/config.toml" in installed
+        and "ln -s /usr/local/share/hardcode/codex-sessions.py /usr/local/bin/hardcode-codex-sessions" in installed,
+        installed[:600],
+    )
+    suite.check(
+        "...with the Python the helper runs on",
+        "apt-install nodejs npm python3" in dockerfile
+        and CODEX_SESSIONS.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3"),
+    )
+
+
 def run_checks(suite: Suite) -> None:
     with harness.scratch_directory("hc-images-") as scratch, Docker() as docker:
         suite.section("ssh proxy configuration")
@@ -1548,6 +1832,10 @@ def run_checks(suite: Suite) -> None:
         suite.section("the profile's setup script, run at start on Kubernetes")
         check_setup_script(suite, scratch)
         check_entrypoint_setup_order(suite, scratch)
+
+        suite.section("Claude Code and Codex together")
+        check_codex_sessions(suite, scratch)
+        check_messaging_files(suite)
 
 
 if __name__ == "__main__":

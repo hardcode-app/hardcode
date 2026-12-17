@@ -313,7 +313,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     if [ "${INSTALL_CODEX_CLI}" = "true" ]; then \
-      apt-install nodejs npm \
+      # python3 for hardcode-codex-sessions (below), which Claude Code finds
+      # Codex's sessions with; npm's node-gyp needs it anyway.
+      apt-install nodejs npm python3 \
       # The whole package, not its binary alone: Codex runs a background
       # server (codex app-server), which it starts from its package.
       && npm install --global --prefix /usr/local "@openai/codex@${CODEX_VERSION}" \
@@ -394,6 +396,22 @@ COPY --chmod=0755 gh.sh /usr/local/bin/gh
 # and then runs the profile's setup script, bounded, with the other.
 COPY --chmod=0755 install-packages.sh /usr/local/bin/hardcode-install-packages
 COPY --chmod=0755 run-setup.sh /usr/local/bin/hardcode-run-setup
+
+# Claude Code and Codex, when the image has both, can ask each other things
+# (docs/vscode-image.md, "Claude Code and Codex together"): each is told
+# how in its system-wide instructions, never a file of the home's, which
+# is the user's. Claude Code reads /etc/claude-code/CLAUDE.md; Codex the
+# developer_instructions of /etc/codex/config.toml, below the user's own
+# ~/.codex/config.toml. hardcode-codex-sessions lists Codex's live sessions
+# for Claude Code to message.
+COPY --chmod=0644 messaging-claude.md messaging-codex.toml /usr/local/share/hardcode/
+COPY --chmod=0755 codex-sessions.py /usr/local/share/hardcode/codex-sessions.py
+RUN if [ "${INSTALL_CLAUDE_CLI}" = "true" ] && [ "${INSTALL_CODEX_CLI}" = "true" ]; then \
+      install -D -m 0644 /usr/local/share/hardcode/messaging-claude.md /etc/claude-code/CLAUDE.md \
+      && install -D -m 0644 /usr/local/share/hardcode/messaging-codex.toml /etc/codex/config.toml \
+      && ln -s /usr/local/share/hardcode/codex-sessions.py /usr/local/bin/hardcode-codex-sessions; \
+    fi \
+ && rm /usr/local/share/hardcode/messaging-claude.md /usr/local/share/hardcode/messaging-codex.toml
 
 # ---------------------------------------------------------------------------
 # Everything below is installed into the user's home. On first start Docker

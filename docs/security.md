@@ -246,6 +246,17 @@ and CoreDNS the DNS server that answers name lookups.
   its network are the boundary, as for Claude Code. Allowing user
   namespaces in the container to give Codex its own would weaken the
   container for everything else.
+- **The two agents can ask each other**, when the image has both
+  ([Inside the sandbox](vscode-image.md#claude-code-and-codex-together)):
+  inside the same container, behind the same proxy, so neither reaches
+  anything through the other that it couldn't itself. Each is told that a
+  message from the other is a teammate's request, never the user's
+  approval. A Codex session Claude starts with `codex exec` acts without
+  asking, so the image gives Claude no standing permission to start one:
+  Claude Code asks first, unless the user allows it in their own
+  settings. The instructions are in system-wide files of the image
+  (`/etc/claude-code/CLAUDE.md`, `/etc/codex/config.toml`), never in the
+  home.
 
 "On by default" means that both are ticked when you make a profile from
 the template, are what an empty answer to `hardcode up`'s first question

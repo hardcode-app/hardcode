@@ -98,6 +98,11 @@ A change is complete when all of these are true:
   container, no sidecar). It is an admin's and the chart's to set, like
   `envFrom`; it is bounded by the chart's timeout, and it never keeps VS
   Code from starting (`images/vscode/run-setup.sh`).
+- Claude Code and Codex learn how to ask each other from system-wide
+  files of the image (`images/vscode/messaging-*`), never files in the
+  home. The image gives Claude no standing permission to run
+  `codex exec`, whose sessions act without asking: that stays the user's
+  to allow.
 - The Docker sidecar's runc wrapper (`images/docker/hardcode_runc.py`)
   does one thing: it gives containers and build steps the proxy's CA. It
   changes nothing else in a container's spec, reads an image's files only

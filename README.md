@@ -61,7 +61,8 @@ There are three ways to run it:
   of your own for anything else (on Kubernetes, a setup script run as the
   sandbox starts).
 - **Coding agents ready to go.** Claude Code and Codex, installed and working
-  through the proxy.
+  through the proxy, and able to ask each other ("ask sol for a code
+  review").
 - **Docker inside.** A rootless Docker daemon per sandbox, behind the same
   allowlist: containers you start can't get around it. HTTPS works in
   containers and image builds with no changes to your Dockerfiles.
