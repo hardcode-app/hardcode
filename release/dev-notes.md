@@ -1,6 +1,6 @@
 A development build of `main` at {{commit}}, for testing: not a release.
-The next development build replaces it. `hardcode --version` and the app's
-sidebar say `{{version}} (dev, {{commit}})`.
+It stays until five newer development builds have been published.
+`hardcode --version` and the app's sidebar say `{{version}} (dev, {{commit}})`.
 
 Nothing here is signed, and the app doesn't update itself: install the next
 build by hand. A newer development build's `.deb` or `.rpm` installs over

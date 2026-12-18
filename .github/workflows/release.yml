@@ -7,9 +7,9 @@
 # with all of it, the source, latest.json for the app's updater, checksums
 # and notes. A manual run from main, and a nightly one when main has moved
 # since the last, is a development build of the same, marked with its
-# commit (release/release.py dev): a dev-N prerelease, which the next one
-# replaces, the images' edge and sha-<commit> tags, and an X.Y.Z-dev.N
-# chart. Everything published is attested: GitHub's record that this
+# commit (release/release.py dev): a dev-N prerelease, the newest five of
+# which are kept, the images' edge and sha-<commit> tags, and an
+# X.Y.Z-dev.N chart. Everything published is attested: GitHub's record that this
 # workflow built it, from this commit. A manual run from another branch builds everything and publishes
 # nothing. Linux builds happen in the build image
 # (images/build), like everything else. Each description ends with the
@@ -35,8 +35,8 @@ permissions:
 
 jobs:
   # Whether to build: a nightly run only when main has moved since the last
-  # development build, the newest dev-N prerelease, whose tag names its
-  # commit; any other run always.
+  # development build, the dev-N prerelease with the highest run number,
+  # whose tag names its commit; any other run always.
   # Every other job waits on the version job, which waits on this.
   changed:
     name: Changed since the last development build
@@ -53,9 +53,13 @@ jobs:
           build=true
 
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # The dev-N tags, the highest N last (several are kept).
             tag="$(
               gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
-                --jq '[.[] | select(.tagName | test("^dev-[0-9]+$"))][0].tagName // ""' 2>/dev/null || true
+                --jq '.[].tagName | select(test("^dev-[0-9]+$"))' 2>/dev/null \
+                | sort -t- -k2,2n \
+                | tail -n 1 \
+                || true
             )"
             last=""
             if [ -n "$tag" ]; then
@@ -683,9 +687,9 @@ jobs:
             "${prerelease[@]}"
 
   # A development build (a manual or nightly run from main): a dev-N
-  # prerelease with everything the run built, replacing the last one. A
-  # prerelease is never GitHub's latest release, so the app's updater never
-  # offers it.
+  # prerelease with everything the run built, kept with the four before it;
+  # older ones are retired. A prerelease is never GitHub's latest release,
+  # so the app's updater never offers it.
   dev-release:
     name: Development build
     if: needs.version.outputs.dev == 'true'
@@ -751,12 +755,16 @@ jobs:
           subject-path: dist/dev/*
       # A tag of its own each time, dev-<run>: a published release's tag is
       # never used again once releases are immutable. The new build first,
-      # then the ones before it go, so there is always one.
-      - name: Publish, then retire the last development build
+      # then all but the newest KEEP by run number go, this one among those
+      # kept, so that a cluster can go back to one it ran (the Helm
+      # repository keeps their charts too: release.py's DEV_BUILDS_KEPT,
+      # which tests/release.py checks KEEP against).
+      - name: Publish, then retire all but the newest development builds
         if: steps.current.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: dev-${{ github.run_number }}
+          KEEP: 5
         run: |
           gh release create "$TAG" dist/dev/* \
             --repo "$GITHUB_REPOSITORY" \
@@ -766,8 +774,11 @@ jobs:
             --title "Development build ($COMMIT)" \
             --notes-file dist/dev-notes.md
 
+          # The dev-N tags, the highest N first; those after the first KEEP.
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
             --jq '.[].tagName | select(test("^dev-[0-9]+$"))' \
+            | sort -t- -k2,2nr \
+            | tail -n "+$((KEEP + 1))" \
             | while read -r old; do
                 if [ "$old" != "$TAG" ]; then
                   gh release delete "$old" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
@@ -779,8 +790,8 @@ jobs:
   # run's chart and the images it names can be pulled (public), without
   # waiting for the desktop app's builds. This run's chart is served from
   # Pages beside the index, every published release's from its release; a
-  # development build's chart replaces the other development builds', as its
-  # release retires theirs.
+  # development build's chart joins the newest four of the others, as its
+  # release retires the rest.
   helm-repo:
     name: Helm repository
     needs: [version, chart, public]

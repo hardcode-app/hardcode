@@ -738,8 +738,8 @@ def run_with_gh(script: str, variables: dict) -> tuple[subprocess.CompletedProce
 
 
 def check_nightly(suite: Suite) -> None:
-    release = workflow("release.yml")
-    jobs = release["jobs"]
+    definition = workflow("release.yml")
+    jobs = definition["jobs"]
 
     # Every job but the check waits on the version job, which waits on the
     # check: skipping the version job skips the build.
@@ -752,7 +752,7 @@ def check_nightly(suite: Suite) -> None:
 
     suite.check(
         "a nightly run is scheduled; every job waits on the version job, which waits on the check",
-        len(release["on"]["schedule"]) == 1
+        len(definition["on"]["schedule"]) == 1
         and jobs["version"]["needs"] == "changed"
         and jobs["version"]["if"] == "needs.changed.outputs.build == 'true'"
         and not not_waiting,
@@ -772,6 +772,22 @@ def check_nightly(suite: Suite) -> None:
         }
         done, _ = run_with_gh(script, variables)
         return done.stdout.strip() if done.returncode == 0 else done.stderr
+
+    # Several development builds are kept: the last is the highest run
+    # number, in whatever order GitHub lists them.
+    several = {
+        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_SHA": head,
+        "FAKE_RELEASE_LIST": "dev-9\ndev-12\ndev-10\ndev-11\ndev-8",
+        "FAKE_DEV_COMMIT": head,
+    }
+    _, several_calls = run_with_gh(script, several)
+    asked = [call for call in several_calls if "/git/ref/tags/" in call]
+    suite.check(
+        "...the last development build being the one with the highest run number",
+        len(asked) == 1 and "/git/ref/tags/dev-12 " in asked[0] + " ",
+        str(several_calls),
+    )
 
     decisions = {
         "nightly, main unchanged": decided("schedule", head),
@@ -795,7 +811,8 @@ def check_nightly(suite: Suite) -> None:
 
     # The development build's publishing, against the stand-in for gh.
     current = step(jobs["dev-release"], "Still main's newest")["run"]
-    publish = step(jobs["dev-release"], "Publish, then retire the last development build")["run"]
+    publishing = step(jobs["dev-release"], "Publish, then retire all but the newest development builds")
+    publish = publishing["run"]
     variables = {"GITHUB_SHA": head, "COMMIT": head[:7], "CHART": "0.1.0-dev.9"}
 
     moved, moved_calls = run_with_gh(current, {**variables, "FAKE_MAIN_COMMIT": "b" * 40})
@@ -809,15 +826,37 @@ def check_nightly(suite: Suite) -> None:
         f"main moved: {moved.stdout} {moved_calls}\nmain current: {still.stdout}",
     )
 
-    published, calls = run_with_gh(publish, {**variables, "TAG": "dev-9", "FAKE_RELEASE_LIST": "dev-9\ndev-8\ndev-7"})
+    suite.check(
+        "the development builds kept are as many as the Helm repository's index keeps",
+        str(publishing["env"]["KEEP"]) == str(release.DEV_BUILDS_KEPT) and release.DEV_BUILDS_KEPT == 5,
+        f"KEEP {publishing['env']['KEEP']}, DEV_BUILDS_KEPT {release.DEV_BUILDS_KEPT}",
+    )
+
+    # Seven listed, in no order: the five with the highest run numbers stay,
+    # this one among them.
+    listed = "dev-9\ndev-3\ndev-12\ndev-8\ndev-11\ndev-7\ndev-10"
+    environment = {**variables, "TAG": "dev-12", "KEEP": str(release.DEV_BUILDS_KEPT), "FAKE_RELEASE_LIST": listed}
+    published, calls = run_with_gh(publish, environment)
     releases = [call for call in calls if call.startswith(("release create", "release delete"))]
     suite.check(
-        "...under a tag of its own, dev-<run>, before the ones it replaces are retired",
+        "...under a tag of its own, dev-<run>, before all but the newest five are retired, by run number",
         published.returncode == 0
-        and releases[0].startswith("release create dev-9 ")
-        and sorted(call.split()[2] for call in releases[1:]) == ["dev-7", "dev-8"]
+        and releases[0].startswith("release create dev-12 ")
+        and sorted(call.split()[2] for call in releases[1:]) == ["dev-3", "dev-7"]
         and all(call.startswith("release delete") and "--cleanup-tag" in call for call in releases[1:]),
         "\n".join(calls) + published.stderr,
+    )
+
+    # Fewer than that: none goes. And this one never does, even unlisted.
+    few = {**environment, "FAKE_RELEASE_LIST": "dev-11\ndev-10"}
+    _, few_calls = run_with_gh(publish, few)
+    crowded = {**environment, "TAG": "dev-4", "FAKE_RELEASE_LIST": listed}
+    _, crowded_calls = run_with_gh(publish, crowded)
+    suite.check(
+        "...none while fewer are published, and never the build being published",
+        not any(call.startswith("release delete") for call in few_calls)
+        and not any(call.startswith("release delete dev-4 ") for call in crowded_calls),
+        "\n".join(few_calls + crowded_calls),
     )
 
 
@@ -1068,7 +1107,7 @@ def check_helm_index(suite: Suite) -> None:
 
         # This run's chart, which no release carries yet: indexed first, at
         # the site's address, and served beside the index; a development
-        # build's in place of the other development builds'.
+        # build's beside the other development builds kept.
         site = "https://example-owner.github.io/hardcode"
         built = scratch / "built"
         built.mkdir()
@@ -1081,20 +1120,61 @@ def check_helm_index(suite: Suite) -> None:
         entries = {entry["version"]: entry for entry in index["entries"]["hardcode"]}
         suite.check(
             "this run's chart, which no release carries yet, is indexed first, at the site's address, beside the index",
-            indexed == ["1.2.5-dev.8", "1.2.3"]
+            indexed == ["1.2.5-dev.8", "1.2.4-dev.7", "1.2.3"]
             and entries["1.2.5-dev.8"]["urls"] == [f"{site}/hardcode-1.2.5-dev.8.tgz"]
             and entries["1.2.5-dev.8"]["digest"] == hashlib.sha256(charts["1.2.5-dev.8"]).hexdigest()
             and (early / "hardcode-1.2.5-dev.8.tgz").read_bytes() == charts["1.2.5-dev.8"],
             f"indexed {indexed}; {json.dumps(entries.get('1.2.5-dev.8'), default=str)[:300]}",
         )
         suite.check(
-            "...a development build's in place of the other development build's, which its release retires",
-            sorted(entries) == ["1.2.3", "1.2.5-dev.8"]
-            and entries["1.2.3"]["urls"] == [f"{download}/v1.2.3/hardcode-1.2.3.tgz"],
+            "...a development build's beside the development build before it, where its release keeps it",
+            sorted(entries) == ["1.2.3", "1.2.4-dev.7", "1.2.5-dev.8"]
+            and entries["1.2.3"]["urls"] == [f"{download}/v1.2.3/hardcode-1.2.3.tgz"]
+            and entries["1.2.4-dev.7"]["urls"] == [f"{download}/dev-7/hardcode-1.2.4-dev.7.tgz"],
             str(sorted(entries)),
         )
         read = helm_reads(early, scratch / "helm-early")
-        suite.check("...and Helm reads it as helm repo add does", read == ["1.2.3", "1.2.5-dev.8"], str(read))
+        suite.check(
+            "...and Helm reads it as helm repo add does",
+            read == ["1.2.3", "1.2.4-dev.7", "1.2.5-dev.8"],
+            str(read),
+        )
+
+        # Six development builds published before this one, newest first as
+        # GitHub lists them: this run's and the newest four of them stay,
+        # the five releases the dev-release job keeps, by run number.
+        older = [f"1.2.4-dev.{number}" for number in (7, 6, 5, 4, 3, 2)]
+        for version in older:
+            charts.setdefault(version, package_chart(scratch, version))
+        many = [
+            {"tag_name": f"dev-{version.rsplit('.', 1)[1]}", "draft": False, "prerelease": True, "assets": [
+                {"name": f"hardcode-{version}.tgz",
+                 "browser_download_url": f"{download}/dev-{version.rsplit('.', 1)[1]}/hardcode-{version}.tgz"},
+            ]}
+            for version in older
+        ] + [release_item for release_item in releases if release_item["tag_name"] != "dev-7"]  # fmt: skip
+
+        def fetch_many(url: str, headers: dict) -> tuple[int, dict, bytes]:
+            if url.startswith("https://api.github.com/repos/Example-Owner/hardcode/releases?"):
+                page = int(re.search(r"page=(\d+)$", url).group(1))
+                return 200, {}, json.dumps(many if page == 1 else []).encode()
+            return fetch(url, headers)
+
+        kept = scratch / "pages-kept"
+        indexed = release.helm_index(REPOSITORY, kept, fetch_many, chart=built / "hardcode-1.2.5-dev.8.tgz", site=site)
+        suite.check(
+            "a development build's chart joins the newest four of the others, the five the releases keep",
+            indexed == ["1.2.5-dev.8", "1.2.4-dev.7", "1.2.4-dev.6", "1.2.4-dev.5", "1.2.4-dev.4", "1.2.3"],
+            str(indexed),
+        )
+        suite.check(
+            "...whatever order they are listed in, by run number",
+            [name for name, _ in release.newest_dev_builds(
+                [("hardcode-1.2.4-dev.3.tgz", "c"), ("hardcode-1.2.3.tgz", "r"), ("hardcode-1.2.4-dev.12.tgz", "a"),
+                 ("hardcode-1.2.4-dev.9.tgz", "b")],
+                2,
+            )] == ["hardcode-1.2.3.tgz", "hardcode-1.2.4-dev.12.tgz", "hardcode-1.2.4-dev.9.tgz"],
+        )  # fmt: skip
 
         tagged = scratch / "pages-tagged"
         indexed = release.helm_index(REPOSITORY, tagged, fetch, chart=built / "hardcode-1.2.6.tgz", site=site)

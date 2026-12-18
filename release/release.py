@@ -38,10 +38,11 @@ The steps of a release that aren't a build: the release workflow
     release/release.py helm-index --repository OWNER/REPO [--chart FILE --site URL] OUT
         OUT/index.yaml, the Helm repository's index (GitHub Pages serves it,
         for helm repo add): the chart of every published release, and of
-        the development build, each where its release keeps it, indexed by
-        helm repo index; with --chart, this run's chart too, which no
-        release carries yet, copied into OUT and indexed at the site's URL;
-        GITHUB_TOKEN, when set, goes to GitHub's API alone
+        the development builds kept (the newest five), each where its
+        release keeps it, indexed by helm repo index; with --chart, this
+        run's chart too, which no release carries yet, copied into OUT and
+        indexed at the site's URL; GITHUB_TOKEN, when set, goes to GitHub's
+        API alone
 
 Standard library only: it runs in the build image and on the macOS and
 Windows runners alike.
@@ -165,6 +166,16 @@ RELEASES_API = "https://api.github.com/repos/{repository}/releases?per_page=100&
 # The chart a release carries: hardcode-<version>.tgz, the version a
 # release's (X.Y.Z) or a development build's (X.Y.Z-dev.N).
 CHART_ASSET = re.compile(r"^hardcode-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)\.tgz$")
+
+# A development build's chart: hardcode-X.Y.Z-dev.N.tgz, N its run's number.
+DEV_CHART = re.compile(r"^hardcode-\d+\.\d+\.\d+-dev\.(\d+)\.tgz$")
+
+# How many development builds stay published, the newest by run number:
+# the dev-release job retires the others as it publishes one, and the Helm
+# repository's index keeps the charts of those it keeps, so that a cluster
+# can go back to one it ran. The workflow's step has this number as KEEP
+# (tests/release.py checks that they agree).
+DEV_BUILDS_KEPT = 5
 
 # One HTTPS GET, given the URL and the headers: the status, the headers
 # (their names in lower case) and the body. Tests stand in for it.
@@ -700,6 +711,29 @@ def published_charts(repository: str, fetch: Fetch = _fetch, token: str = "") ->
         page += 1
 
 
+def newest_dev_builds(charts: list[tuple[str, str]], count: int) -> list[tuple[str, str]]:
+    """
+    *charts* (each a file's name and where it is downloaded from) with only
+    the newest *count* development builds' charts, by run number; every
+    release's stays. In their order.
+    """
+    numbers = []
+    for name, _ in charts:
+        found = DEV_CHART.match(name)
+        if found:
+            numbers.append(int(found[1]))
+
+    kept = set(sorted(numbers, reverse=True)[:count])
+
+    newest = []
+    for name, url in charts:
+        found = DEV_CHART.match(name)
+        if found is None or int(found[1]) in kept:
+            newest.append((name, url))
+
+    return newest
+
+
 def helm_index(
     repository: str,
     out: Path,
@@ -721,8 +755,9 @@ def helm_index(
     *site*, the address *out* is served from, so that it can be installed
     before the rest of its release is built. A release that already
     carries a chart of its name keeps it: that one is indexed, once. A
-    development build's chart of this run's replaces the other development
-    builds', which its release retires as it is published.
+    development build's chart of this run's joins the newest of the other
+    development builds' (``newest_dev_builds``), ``DEV_BUILDS_KEPT`` in
+    all, as its release retires the others as it is published.
 
     A development build's chart (X.Y.Z-dev.N) is in it while its build is
     published; Helm installs it only when asked (``--devel``, or its
@@ -740,10 +775,10 @@ def helm_index(
         if chart.name not in {name for name, _ in charts}:
             own = chart
 
-    # A development build's chart replaces the other development builds':
-    # its release retires theirs as it is published (the dev-release job).
-    if own is not None and "-dev." in own.name:
-        charts = [(name, url) for name, url in charts if "-dev." not in name]
+    # A development build's chart joins the newest of the others: its
+    # release retires the rest as it is published (the dev-release job).
+    if own is not None and DEV_CHART.match(own.name):
+        charts = newest_dev_builds(charts, DEV_BUILDS_KEPT - 1)
 
     if not charts and own is None:
         raise ReleaseError(f"no published release of {repository} carries a chart")

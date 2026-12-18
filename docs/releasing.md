@@ -67,8 +67,9 @@ the chart of every published release, and of the development build, and
 has `helm repo index` list each at its own release's download address,
 with its sha256. The run's own chart, which no release carries yet, is
 served from Pages beside the index until the next run lists it at its
-release instead; a development build's replaces the other development
-builds', as its release retires theirs. If the rest of the run fails,
+release instead. A development build's joins the newest four of the
+other development builds', the five whose releases are kept, so that a
+cluster can be taken back to one it ran. If the rest of the run fails,
 its chart stays in the index until the next run, without a release of
 its own.
 
@@ -162,7 +163,7 @@ build publishes:
 
 | | Where |
 |---|---|
-| The app, the `hardcode` command, its Python package, the chart | a **`dev-N` prerelease** on the Releases page (N is the run's number), with `SHA256SUMS`, attested like a release's files. Each development build publishes itself at its own commit under its own tag, since an immutable release's tag is never used again, and then deletes the ones before it, so there is always one |
+| The app, the `hardcode` command, its Python package, the chart | a **`dev-N` prerelease** on the Releases page (N is the run's number), with `SHA256SUMS`, attested like a release's files. Each development build publishes itself at its own commit under its own tag, since an immutable release's tag is never used again, and then deletes all but the newest five, by run number, itself among them: a cluster can go back to any of those, whose charts the Helm repository keeps too |
 | The images | `ghcr.io/<owner>/hardcode-{vscode,squid,gateway,admin,docker}`, tagged `sha-<commit>` and `edge` (the newest development build); never `latest`, which is a release's |
 | The chart | `oci://ghcr.io/<owner>/charts/hardcode`, and the Helm repository, version `X.Y.Z-dev.N` (the checkout's version, which is the next release's, and the run's number), pointing at the `sha-<commit>` images. Helm takes it only when asked: `--devel`, or its exact version |
 
