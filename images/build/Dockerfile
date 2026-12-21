@@ -46,12 +46,12 @@ RUN apt-get update \
 ARG KIND_VERSION=0.33.0
 ARG KIND_SHA256_AMD64=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 ARG KIND_SHA256_ARM64=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
-ARG KUBECTL_VERSION=1.37.3
-ARG KUBECTL_SHA256_AMD64=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
-ARG KUBECTL_SHA256_ARM64=da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f
-ARG HELM_VERSION=4.3.2
-ARG HELM_SHA256_AMD64=d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
-ARG HELM_SHA256_ARM64=df31cb61680ef728f82c770e5280dd565617bee6b039d37e85c677288be4bbb0
+ARG KUBECTL_VERSION=1.37.4
+ARG KUBECTL_SHA256_AMD64=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+ARG KUBECTL_SHA256_ARM64=266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871
+ARG HELM_VERSION=4.3.3
+ARG HELM_SHA256_AMD64=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+ARG HELM_SHA256_ARM64=4df87b2eb63600185b960efb3eb16524e4cc50a0165555943639fae4ca462637
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -89,8 +89,8 @@ RUN set -eu; \
 # The Tauri CLI, for the installers: the project's release binary for amd64,
 # checksum-pinned; other architectures build the same version from crates.io,
 # and so do the release's macOS and Windows builds (release.yml reads it here).
-ARG TAURI_CLI_VERSION=2.13.0
-ARG TAURI_CLI_SHA256_AMD64=b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a
+ARG TAURI_CLI_VERSION=2.13.1
+ARG TAURI_CLI_SHA256_AMD64=a7ce5f42f83c7c6d943b64497969a36d496ca7a10f5be1c4e231e4c29684a245
 RUN set -eu; \
     if [ "$(dpkg --print-architecture)" = amd64 ]; then \
       release="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}"; \
